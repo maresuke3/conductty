@@ -103,6 +103,10 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      - name: Setup MSVC environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: Build release binaries
         run: cargo build --release --target ${{ matrix.target }} --bin conductty --bin conductty-server
 

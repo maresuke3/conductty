@@ -2010,11 +2010,8 @@ impl ApplicationHandler<UserEvent> for App {
             #[allow(unused_mut)]
             let mut attrs = WindowAttributes::default()
                 .with_title("conductty")
-                .with_transparent(transparent);
-            #[cfg(not(target_os = "windows"))]
-            {
-                attrs = attrs.with_window_icon(load_window_icon(32));
-            }
+                .with_transparent(transparent)
+                .with_window_icon(load_window_icon(32));
             #[cfg(target_os = "windows")]
             if transparent {
                 use winit::platform::windows::WindowAttributesExtWindows;
@@ -5627,7 +5624,6 @@ fn load_saved_workspace_names() -> Option<Vec<String>> {
     serde_json::from_str(&raw).ok()
 }
 
-#[cfg(not(target_os = "windows"))]
 fn load_window_icon(size: u32) -> Option<winit::window::Icon> {
     let bytes = include_bytes!("../../../assets/app-icon-256.png");
     let img = image::load_from_memory(bytes).ok()?.resize_exact(
