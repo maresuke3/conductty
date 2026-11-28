@@ -8,6 +8,7 @@ use crate::grid::{Cell, Color, ColorOverrides, CursorStyle, DEFAULT_PALETTE};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    #[serde(deserialize_with = "deserialize_include_compat")]
     pub include: Option<String>,
     pub features: FeaturesConfig,
     pub appearance: AppearanceConfig,
@@ -485,11 +486,59 @@ fn resolve_home_dir() -> Option<PathBuf> {
     }
 }
 
+fn deserialize_include_compat<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum IncludeValue {
+        One(String),
+        Many(Vec<String>),
+    }
+
+    match Option::<IncludeValue>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(IncludeValue::One(s)) => Ok(Some(s)),
+        Some(IncludeValue::Many(list)) => Ok(list.into_iter().next()),
+    }
+}
+
+fn merge_plugins_array(base: &mut Vec<toml::Value>, overlay: Vec<toml::Value>) {
+    for item in overlay {
+        let overlay_id = item
+            .as_table()
+            .and_then(|t| t.get("id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(id) = overlay_id
+            && let Some(existing) = base.iter_mut().find(|b| {
+                b.as_table()
+                    .and_then(|t| t.get("id"))
+                    .and_then(|v| v.as_str())
+                    == Some(id.as_str())
+            })
+        {
+            merge_toml(existing, item);
+            continue;
+        }
+        base.push(item);
+    }
+}
+
 fn merge_toml(base: &mut toml::Value, overlay: toml::Value) {
     match (base, overlay) {
         (toml::Value::Table(base_map), toml::Value::Table(overlay_map)) => {
             for (k, v) in overlay_map {
                 if k == "include" {
+                    continue;
+                }
+                if k == "plugins"
+                    && let (Some(toml::Value::Array(base_arr)), toml::Value::Array(overlay_arr)) =
+                        (base_map.get_mut(&k), &v)
+                {
+                    merge_plugins_array(base_arr, overlay_arr.clone());
                     continue;
                 }
                 if let Some(existing) = base_map.get_mut(&k) {
@@ -531,6 +580,130 @@ fn resolve_include_path(base_dir: &Path, inc: &str) -> Result<PathBuf, String> {
     }
 }
 
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star_p, mut star_t) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn expand_glob_from(
+    current: &Path,
+    components: &[&str],
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let Some((&head, tail)) = components.split_first() else {
+        if current.is_file() {
+            out.push(current.to_path_buf());
+        }
+        return Ok(());
+    };
+    if !head.contains('*') && !head.contains('?') {
+        let next = current.join(head);
+        if next.exists() {
+            return expand_glob_from(&next, tail, out);
+        }
+        return Ok(());
+    }
+    let Ok(entries) = std::fs::read_dir(current) else {
+        return Ok(());
+    };
+    let mut children: Vec<(String, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            glob_match(head, &name).then(|| (name, e.path()))
+        })
+        .collect();
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, path) in children {
+        expand_glob_from(&path, tail, out)?;
+    }
+    Ok(())
+}
+
+fn resolve_include_paths(base_dir: &Path, inc: &str) -> Result<Vec<PathBuf>, String> {
+    let resolved = resolve_include_path(base_dir, inc)?;
+    if !inc.contains('*') && !inc.contains('?') {
+        return Ok(vec![resolved]);
+    }
+    // glob パターンは先頭の非ワイルドカード親ディレクトリから順に展開する
+    let mut prefix = PathBuf::new();
+    let mut glob_comps: Vec<String> = Vec::new();
+    let mut in_glob = false;
+    for comp in resolved.components() {
+        let s = comp.as_os_str().to_string_lossy();
+        if !in_glob && !s.contains('*') && !s.contains('?') {
+            prefix.push(comp);
+        } else {
+            in_glob = true;
+            glob_comps.push(s.into_owned());
+        }
+    }
+    let comp_refs: Vec<&str> = glob_comps.iter().map(String::as_str).collect();
+    let mut matches = Vec::new();
+    expand_glob_from(&prefix, &comp_refs, &mut matches)?;
+    Ok(matches)
+}
+
+fn extract_include_specs(val: &toml::Value) -> Result<Vec<String>, String> {
+    let Some(inc_val) = val.get("include") else {
+        return Ok(Vec::new());
+    };
+    match inc_val {
+        toml::Value::String(s) => Ok(vec![s.clone()]),
+        toml::Value::Array(arr) => arr
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| "config include array must contain only strings".to_string())
+            })
+            .collect(),
+        _ => Err("config include must be a string or an array of strings".to_string()),
+    }
+}
+
+fn load_included_base(
+    specs: &[String],
+    base_dir: &Path,
+    depth: u8,
+    target_os: TargetOs,
+    visited: &mut HashSet<PathBuf>,
+) -> Result<Option<toml::Value>, String> {
+    let mut merged: Option<toml::Value> = None;
+    for spec in specs {
+        for resolved in resolve_include_paths(base_dir, spec)? {
+            let loaded = load_toml_with_include_inner(&resolved, depth + 1, target_os, visited)?;
+            match &mut merged {
+                Some(base) => merge_toml(base, loaded),
+                None => merged = Some(loaded),
+            }
+        }
+    }
+    Ok(merged)
+}
+
 fn apply_os_overrides(
     val: &mut toml::Value,
     target_os: TargetOs,
@@ -550,19 +723,14 @@ fn apply_os_overrides(
             continue;
         };
         if depth < 5
-            && let (Some(dir), Some(inc)) = (
-                base_dir,
-                section
-                    .get("include")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-            )
+            && let Some(dir) = base_dir
         {
-            let resolved = resolve_include_path(dir, &inc)?;
-            let mut included =
-                load_toml_with_include_inner(&resolved, depth + 1, target_os, visited)?;
-            merge_toml(&mut included, section);
-            section = included;
+            let specs = extract_include_specs(&section)?;
+            if let Some(mut included) = load_included_base(&specs, dir, depth, target_os, visited)?
+            {
+                merge_toml(&mut included, section);
+                section = included;
+            }
         }
         merge_toml(val, section);
     }
@@ -674,13 +842,12 @@ fn load_toml_with_include_inner(
         .map_err(|e| format!("config parse error ({}): {e}", path.display()))?;
 
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    if depth < 5
-        && let Some(inc) = val.get("include").and_then(|v| v.as_str())
-    {
-        let resolved = resolve_include_path(base_dir, inc)?;
-        let mut base = load_toml_with_include_inner(&resolved, depth + 1, target_os, visited)?;
-        merge_toml(&mut base, val);
-        val = base;
+    if depth < 5 {
+        let specs = extract_include_specs(&val)?;
+        if let Some(mut base) = load_included_base(&specs, base_dir, depth, target_os, visited)? {
+            merge_toml(&mut base, val);
+            val = base;
+        }
     }
     apply_os_overrides(&mut val, target_os, Some(base_dir), depth + 1, visited)?;
     visited.remove(&canonical);
@@ -1560,5 +1727,96 @@ windows_default_prog = ["wsl.exe", "--cd", "~"]
         let v: toml::Value = toml::from_str(&updated).expect("valid toml");
         assert_eq!(v["appearance"]["theme"].as_str(), Some("Dracula"));
         assert_eq!(v["features"]["right_drawer"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn include_array_glob_and_plugin_id_merge() {
+        let dir = std::env::temp_dir().join("conductty_test_include_glob_plugins");
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins_dir = dir.join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        std::fs::write(dir.join("base.toml"), "[appearance]\nfont_size = 15.0\n").unwrap();
+        std::fs::write(
+            plugins_dir.join("01_github.toml"),
+            r#"[[plugins]]
+id = "github"
+name = "GitHub"
+category = "tasks"
+command = "conductty-plugin-github"
+enabled = true
+
+[plugins.config]
+limit = 15
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugins_dir.join("02_docs.toml"),
+            r#"[[plugins]]
+id = "docs"
+name = "Docs"
+category = "docs"
+command = "conductty-plugin-docs"
+enabled = true
+
+[plugins.config]
+limit = 30
+default_dir = "~/notes"
+
+[[plugins]]
+id = "slack"
+name = "Slack"
+category = "chat"
+command = "conductty-plugin-slack"
+enabled = true
+"#,
+        )
+        .unwrap();
+
+        let entry = dir.join("config.conductty");
+        std::fs::write(
+            &entry,
+            r#"include = ["base.toml", "plugins/*.toml", "missing/*.toml"]
+
+[[plugins]]
+id = "github"
+enabled = false
+
+[plugins.config]
+limit = 25
+
+[os.windows]
+[[os.windows.plugins]]
+id = "slack"
+enabled = false
+"#,
+        )
+        .unwrap();
+
+        let val = load_toml_with_include_for_os(&entry, 0, TargetOs::Windows).unwrap();
+        let cfg: AppConfig = val.try_into().unwrap();
+        assert_eq!(cfg.appearance.font_size, 15.0);
+        assert_eq!(cfg.plugins.len(), 3);
+
+        let github = cfg.plugins.iter().find(|p| p.id == "github").unwrap();
+        assert!(!github.enabled);
+        assert_eq!(github.command, "conductty-plugin-github");
+        assert_eq!(
+            github.config.get("limit").and_then(|v| v.as_integer()),
+            Some(25)
+        );
+
+        let docs = cfg.plugins.iter().find(|p| p.id == "docs").unwrap();
+        assert!(docs.enabled);
+        assert_eq!(
+            docs.config.get("default_dir").and_then(|v| v.as_str()),
+            Some("~/notes")
+        );
+
+        let slack = cfg.plugins.iter().find(|p| p.id == "slack").unwrap();
+        assert!(!slack.enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

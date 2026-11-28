@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+
+APP_BIN="/Applications/Conductty.app/Contents/MacOS"
+BIN_DIR="/usr/local/bin"
+
+mkdir -p "${BIN_DIR}"
+ln -sf "${APP_BIN}/conductty" "${BIN_DIR}/conductty"
+ln -sf "${APP_BIN}/conductty-server" "${BIN_DIR}/conductty-server"
+
+if command -v xattr >/dev/null 2>&1; then
+  xattr -dr com.apple.quarantine "/Applications/Conductty.app" 2>/dev/null || true
+fi
+
+exit 0

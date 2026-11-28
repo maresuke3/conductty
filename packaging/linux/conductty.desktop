@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Conductty
+Comment=Lightweight GPU Terminal Emulator with Workspace & GitHub Drawers
+Exec=conductty
+Icon=conductty
+Terminal=false
+Categories=System;TerminalEmulator;Utility;
+Keywords=terminal;shell;pty;gpu;
+StartupWMClass=conductty

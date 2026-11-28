@@ -38,10 +38,10 @@ Ghostty 互換の操作感に加え、**左Drawer（`Master Space` / Workspace �
 [GitHub Releases](https://github.com/maresuke3/conductty/releases) からお使いの OS / アーキテクチャ向けのインストーラーまたはアーカイブをダウンロードしてください。
 
 - **Windows**: `conductty-*-x86_64-pc-windows-msvc-setup.exe`（推奨・`%LOCALAPPDATA%\Programs\Conductty` へ配置、スタートメニュー登録・`PATH` 追加・アンインストーラー付き）またはポータブル版 `.zip`
-- **macOS**: `.dmg`（または `.tar.gz`）
-- **Linux**: `.tar.gz`
+- **macOS**: `Conductty-*-<arch>.pkg`（推奨・`/Applications/Conductty.app` へ配置し `/usr/local/bin/conductty` も登録）または `.tar.gz`
+- **Linux**: `conductty-*-x86_64-unknown-linux-gnu.deb`（Debian/Ubuntu 系向け、`sudo apt install ./conductty-*.deb` で導入）、または `.tar.gz`（展開後に `./install.sh` で `~/.local/bin` とデスクトップエントリへ導入、`./uninstall.sh` で削除）
 
-> **macOS での初回起動について**: 本アプリは Apple の公証（Notarization）を行わずアドホック署名のみで配布しているため、ブラウザから `.dmg` をダウンロードして `/Applications/Conductty.app` へコピーしたあと、ターミナルで以下を実行して検疫属性を解除してください。
+> **macOS での初回起動について**: 本アプリは Apple の公証（Notarization）を行わずアドホック署名のみで配布しているため、`.pkg` インストーラーが Gatekeeper に止められる場合は「右クリック → 開く」または `sudo installer -pkg Conductty-*.pkg -target /` で導入してください。もし未解除の状態でアプリ起動時に警告が出た場合は、以下で検疫属性を解除できます。
 >
 > ```bash
 > xattr -cr /Applications/Conductty.app
@@ -241,7 +241,7 @@ git push origin v0.1.0
 # Windows のみビルド・リリース
 git tag v0.1.0-windows && git push origin v0.1.0-windows
 
-# macOS (.dmg / .tar.gz) のみビルド・リリース
+# macOS (.pkg / .tar.gz) のみビルド・リリース
 git tag v0.1.0-macos && git push origin v0.1.0-macos
 
 # Linux のみビルド・リリース
@@ -262,7 +262,7 @@ gh workflow run release.yml -f tag=v0.1.0 -f platform=linux
 
 macOS 向けには Apple Developer Program による有償の署名・公証を行わず、**アドホック署名 + Homebrew Tap（Cask）** による配布方針とします。
 
-- **Tap リポジトリ構成**: `maresuke3/homebrew-tap`（`Casks/conductty.rb`）を用意し、`aarch64-apple-darwin` / `x86_64-apple-darwin` の `.dmg` と `SHA256SUMS*.txt` に合わせて更新する（将来的にはリリースワークフローから自動 PR / 更新を連携）。
+- **Tap リポジトリ構成**: `maresuke3/homebrew-tap`（`Casks/conductty.rb`）を用意し、`aarch64-apple-darwin` / `x86_64-apple-darwin` の `.pkg`（または `.tar.gz`）と `SHA256SUMS*.txt` に合わせて更新する（将来的にはリリースワークフローから自動 PR / 更新を連携）。
 - **ユーザー向け導入手順**: `--no-quarantine` オプション付きでインストールすることで、手動の `xattr -cr` を不要にします。
 
 ```bash

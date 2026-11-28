@@ -120,9 +120,51 @@ jobs:
           cp "target/${{ matrix.target }}/release/conductty" "dist/${STAGE}/"
           cp "target/${{ matrix.target }}/release/conductty-server" "dist/${STAGE}/"
           cp config.conductty.template README.md "dist/${STAGE}/"
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            cp packaging/linux/install.sh packaging/linux/uninstall.sh packaging/linux/conductty.desktop "dist/${STAGE}/"
+            cp assets/app-icon-256.png "dist/${STAGE}/conductty.png"
+            chmod +x "dist/${STAGE}/install.sh" "dist/${STAGE}/uninstall.sh"
+          fi
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
 
-      - name: Package macOS .app and .dmg
+      - name: Package Linux .deb installer
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          TAG="${{ needs.plan.outputs.tag }}"
+          BASE_VER="${TAG#v}"
+          BASE_VER="${BASE_VER%-linux}"
+          DEB_DIR="dist/deb-${{ matrix.target }}"
+          rm -rf "${DEB_DIR}"
+          mkdir -p \
+            "${DEB_DIR}/usr/bin" \
+            "${DEB_DIR}/usr/share/applications" \
+            "${DEB_DIR}/usr/share/icons/hicolor/256x256/apps" \
+            "${DEB_DIR}/usr/share/doc/conductty"
+          install -d -m 755 "${DEB_DIR}/DEBIAN"
+
+          install -m 755 "target/${{ matrix.target }}/release/conductty" "${DEB_DIR}/usr/bin/conductty"
+          install -m 755 "target/${{ matrix.target }}/release/conductty-server" "${DEB_DIR}/usr/bin/conductty-server"
+          install -m 644 packaging/linux/conductty.desktop "${DEB_DIR}/usr/share/applications/conductty.desktop"
+          install -m 644 assets/app-icon-256.png "${DEB_DIR}/usr/share/icons/hicolor/256x256/apps/conductty.png"
+          install -m 644 README.md config.conductty.template "${DEB_DIR}/usr/share/doc/conductty/"
+
+          printf '%s\n' \
+            "Package: conductty" \
+            "Version: ${BASE_VER}" \
+            "Section: x11" \
+            "Priority: optional" \
+            "Architecture: amd64" \
+            "Maintainer: Conductty <https://github.com/maresuke3/conductty>" \
+            "Depends: libc6, libx11-6, libxkbcommon0, libfontconfig1" \
+            "Description: Lightweight GPU terminal emulator with workspace and GitHub drawers" \
+            " Conductty is a GPU-accelerated terminal emulator with Ghostty-compatible" \
+            " keybindings, workspace management, and GitHub/Docs plugin drawers." \
+            > "${DEB_DIR}/DEBIAN/control"
+
+          dpkg-deb --build --root-owner-group "${DEB_DIR}" "dist/conductty-${TAG}-${{ matrix.target }}.deb"
+
+      - name: Package macOS .app and .pkg
         if: runner.os == 'macOS'
         shell: bash
         run: |
@@ -165,13 +207,24 @@ jobs:
           chmod +x "${APP_DIR}/Contents/MacOS/"*
           codesign --force --deep --sign - "${APP_DIR}"
 
-          STAGE_DIR="dist/dmg-${{ matrix.target }}"
-          rm -rf "${STAGE_DIR}"
-          mkdir -p "${STAGE_DIR}"
-          cp -R "${APP_DIR}" "${STAGE_DIR}/"
-          ln -s /Applications "${STAGE_DIR}/Applications"
+          PKG_SCRIPTS="dist/pkg-scripts-${{ matrix.target }}"
+          rm -rf "${PKG_SCRIPTS}"
+          mkdir -p "${PKG_SCRIPTS}"
+          cp packaging/macos/postinstall "${PKG_SCRIPTS}/postinstall"
+          chmod +x "${PKG_SCRIPTS}/postinstall"
 
-          hdiutil create -volname "Conductty" -srcfolder "${STAGE_DIR}" -ov -format UDZO "dist/Conductty-${TAG}-${{ matrix.target }}.dmg"
+          pkgbuild \
+            --root "${APP_DIR}" \
+            --install-location "/Applications/Conductty.app" \
+            --identifier "dev.conductty.app" \
+            --version "${BASE_VER}" \
+            --scripts "${PKG_SCRIPTS}" \
+            "dist/Conductty-component-${{ matrix.target }}.pkg"
+
+          productbuild \
+            --package "dist/Conductty-component-${{ matrix.target }}.pkg" \
+            "dist/Conductty-${TAG}-${{ matrix.target }}.pkg"
+          rm -f "dist/Conductty-component-${{ matrix.target }}.pkg"
 
       - name: Package artifacts (Windows)
         if: matrix.archive == 'zip'
@@ -223,7 +276,8 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.zip
-            dist/*.dmg
+            dist/*.pkg
+            dist/*.deb
             dist/*.exe
 
   release:
@@ -242,7 +296,7 @@ jobs:
         run: |
           cd dist
           shopt -s nullglob
-          FILES=(*.tar.gz *.zip *.dmg *.exe)
+          FILES=(*.tar.gz *.zip *.pkg *.deb *.exe)
           if [ ${#FILES[@]} -gt 0 ]; then
             sha256sum "${FILES[@]}" > "${{ needs.plan.outputs.sums }}"
           fi
@@ -255,6 +309,7 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.zip
-            dist/*.dmg
+            dist/*.pkg
+            dist/*.deb
             dist/*.exe
             dist/SHA256SUMS*.txt
