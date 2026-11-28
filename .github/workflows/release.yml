@@ -189,6 +189,33 @@ jobs:
           Copy-Item "config.conductty.template", "README.md" "dist/$stage/"
           Compress-Archive -Path "dist/$stage/*" -DestinationPath "dist/$stage.zip" -Force
 
+      - name: Build Windows installer (Inno Setup)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.plan.outputs.tag }}"
+          $baseVer = $tag.TrimStart('v') -replace '-windows$', ''
+          $stage = "conductty-$tag-${{ matrix.target }}"
+          $setupName = "$stage-setup"
+
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue)?.Source
+          if (-not $iscc) {
+            $defaultIscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultIscc) {
+              $iscc = $defaultIscc
+            } else {
+              choco install innosetup -y --no-progress
+              $iscc = $defaultIscc
+            }
+          }
+
+          & $iscc `
+            "/DAppVersion=$baseVer" `
+            "/DStageDir=$(Resolve-Path "dist/$stage")" `
+            "/DOutputDir=$(Resolve-Path "dist")" `
+            "/DOutputBaseFilename=$setupName" `
+            "packaging/windows/conductty.iss"
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -197,6 +224,7 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
             dist/*.dmg
+            dist/*.exe
 
   release:
     name: Create GitHub Release
@@ -214,7 +242,7 @@ jobs:
         run: |
           cd dist
           shopt -s nullglob
-          FILES=(*.tar.gz *.zip *.dmg)
+          FILES=(*.tar.gz *.zip *.dmg *.exe)
           if [ ${#FILES[@]} -gt 0 ]; then
             sha256sum "${FILES[@]}" > "${{ needs.plan.outputs.sums }}"
           fi
@@ -228,4 +256,5 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
             dist/*.dmg
+            dist/*.exe
             dist/SHA256SUMS*.txt

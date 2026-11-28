@@ -35,7 +35,11 @@ Ghostty 互換の操作感に加え、**左Drawer（`Master Space` / Workspace �
 
 ### リリースバイナリから導入
 
-[GitHub Releases](https://github.com/maresuke3/conductty/releases) からお使いの OS / アーキテクチャ向けのアーカイブ（`conductty` / `conductty-server`、macOS は `.dmg`）をダウンロードして配置してください。
+[GitHub Releases](https://github.com/maresuke3/conductty/releases) からお使いの OS / アーキテクチャ向けのインストーラーまたはアーカイブをダウンロードしてください。
+
+- **Windows**: `conductty-*-x86_64-pc-windows-msvc-setup.exe`（推奨・`%LOCALAPPDATA%\Programs\Conductty` へ配置、スタートメニュー登録・`PATH` 追加・アンインストーラー付き）またはポータブル版 `.zip`
+- **macOS**: `.dmg`（または `.tar.gz`）
+- **Linux**: `.tar.gz`
 
 > **macOS での初回起動について**: 本アプリは Apple の公証（Notarization）を行わずアドホック署名のみで配布しているため、ブラウザから `.dmg` をダウンロードして `/Applications/Conductty.app` へコピーしたあと、ターミナルで以下を実行して検疫属性を解除してください。
 >
