@@ -427,6 +427,8 @@ struct App {
     last_sound_at: Option<std::time::Instant>,
     /// ペインごとにユーザーが最後にキー入力を送った時刻（入力直後の誤鳴動を防ぐ）
     last_user_input_at: HashMap<PaneId, std::time::Instant>,
+    /// タスク完了後にまだ人間がフォーカスを当てていないペイン（フォーカスするまで DONE を維持）
+    agent_unseen_done: std::collections::HashSet<PaneId>,
     clipboard: Option<arboard::Clipboard>,
     browser: Option<EmbeddedBrowser>,
     pending_browser_url: Option<String>,
@@ -1292,7 +1294,9 @@ impl App {
                 }
                 if !watching {
                     self.bell_pending.insert(pane_id);
-                    self.play_bell_sound();
+                    if self.config.features.bell_sound {
+                        self.play_bell_sound();
+                    }
                 }
             }
             let note_seq = notification.as_ref().map_or(seen_note, |n| n.0);
@@ -1307,6 +1311,12 @@ impl App {
         }
         if self.window_focused {
             self.bell_pending.remove(&focused);
+            if self.agent_unseen_done.remove(&focused)
+                && let Some(st) = self.agent_states.get_mut(&focused)
+                && st.status == AgentStatus::Done
+            {
+                st.status = AgentStatus::Waiting;
+            }
         }
     }
 
@@ -1617,6 +1627,7 @@ impl App {
         self.agent_states.remove(&pane_id);
         self.last_agent_grid_gen.remove(&pane_id);
         self.last_user_input_at.remove(&pane_id);
+        self.agent_unseen_done.remove(&pane_id);
         self.mux_last_sizes.remove(&pane_id);
         self.kitty_textures.retain(|(pid, _), _| *pid != pane_id);
     }
@@ -1682,13 +1693,25 @@ impl App {
                         continue;
                     };
                     let (lines, hash) = snapshot_visible_lines(&snap);
-                    if let Some(detected) = detect_pane_agent(&lines, hash, now_ms, prev) {
+                    if let Some(mut detected) = detect_pane_agent(&lines, hash, now_ms, prev) {
+                        let watching = self.window_focused && pane_id == focused;
                         let became_ask = detected.status == AgentStatus::Ask
                             && prev.is_none_or(|p| p.status != AgentStatus::Ask);
                         let became_finished = prev
                             .is_some_and(|p| p.status == AgentStatus::Running)
                             && matches!(detected.status, AgentStatus::Done | AgentStatus::Waiting);
-                        let watching = self.window_focused && pane_id == focused;
+
+                        if watching
+                            || matches!(detected.status, AgentStatus::Running | AgentStatus::Ask)
+                        {
+                            self.agent_unseen_done.remove(&pane_id);
+                        } else if became_finished {
+                            self.agent_unseen_done.insert(pane_id);
+                        }
+                        if self.agent_unseen_done.contains(&pane_id) {
+                            detected.status = AgentStatus::Done;
+                        }
+
                         let just_interacted = watching
                             && self.last_user_input_at.get(&pane_id).is_some_and(|t| {
                                 t.elapsed() < std::time::Duration::from_millis(1500)
@@ -1697,6 +1720,9 @@ impl App {
                             should_ring = true;
                         }
                         if !watching && (became_ask || became_finished) {
+                            if self.config.features.bell {
+                                self.bell_pending.insert(pane_id);
+                            }
                             let title = if became_ask {
                                 format!("{} - Ask", detected.kind.label())
                             } else {
@@ -1716,7 +1742,7 @@ impl App {
         }
         self.agent_states = next_states;
         self.last_agent_grid_gen = next_gens;
-        if should_ring && self.config.features.bell {
+        if should_ring && self.config.features.bell_sound {
             self.play_bell_sound();
         }
         if let Some((title, body)) = notify_msg {
@@ -1727,7 +1753,7 @@ impl App {
                 window
                     .request_user_attention(Some(winit::window::UserAttentionType::Informational));
             }
-            if self.config.features.desktop_notifications {
+            if self.config.features.agent_desktop_notifications {
                 self.show_notification(&title, &body);
             }
         }
@@ -5805,14 +5831,22 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 fn play_notification_sound() {
     #[cfg(target_os = "windows")]
     {
-        #[link(name = "user32")]
+        #[link(name = "winmm")]
         unsafe extern "system" {
-            fn MessageBeep(u_type: u32) -> i32;
+            fn PlaySoundW(
+                psz_sound: *const u8,
+                hmod: *mut core::ffi::c_void,
+                fdw_sound: u32,
+            ) -> i32;
         }
-        // MB_ICONASTERISK (0x40): Windows 標準のシステム通知音
-        unsafe {
-            let _ = MessageBeep(0x0000_0040);
-        }
+        // SND_SYNC (0x0) | SND_NODEFAULT (0x2) | SND_MEMORY (0x4)
+        const SND_FLAGS: u32 = 0x0000_0004 | 0x0000_0002;
+        std::thread::spawn(|| {
+            let wav = build_chime_wav();
+            unsafe {
+                let _ = PlaySoundW(wav.as_ptr(), core::ptr::null_mut(), SND_FLAGS);
+            }
+        });
     }
     #[cfg(target_os = "macos")]
     {
@@ -5833,6 +5867,37 @@ fn play_notification_sound() {
                 .spawn();
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn build_chime_wav() -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 22_050;
+    const DURATION_MS: u32 = 220;
+    let total_samples = (SAMPLE_RATE * DURATION_MS / 1000) as usize;
+    let data_bytes = (total_samples * 2) as u32;
+    let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    buf.extend_from_slice(b"WAVEfmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    buf.extend_from_slice(&1u16.to_le_bytes()); // Mono
+    buf.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    buf.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    buf.extend_from_slice(&2u16.to_le_bytes());
+    buf.extend_from_slice(&16u16.to_le_bytes());
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+    let half = total_samples / 2;
+    for i in 0..total_samples {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let freq = if i < half { 880.0 } else { 1174.66 };
+        let local_t = (i % half) as f32 / half as f32;
+        let env = (local_t * 12.0).min(1.0) * (1.0 - local_t).powf(1.5);
+        let sample = ((2.0 * std::f32::consts::PI * freq * t).sin() * env * 9000.0) as i16;
+        buf.extend_from_slice(&sample.to_le_bytes());
+    }
+    buf
 }
 
 fn open_url(url: &str) {
@@ -6738,6 +6803,7 @@ fn main() {
         last_notification_at: None,
         last_sound_at: None,
         last_user_input_at: HashMap::new(),
+        agent_unseen_done: std::collections::HashSet::new(),
         clipboard: arboard::Clipboard::new().ok(),
         browser: None,
         pending_browser_url: None,

@@ -31,6 +31,10 @@ copy_on_select = true
 desktop_notifications = true
 # ベル (BEL) が鳴ったら、ウィンドウにフォーカスが無ければ Dock のアイコンで知らせ、見ていないタブに 🔔 を付ける
 bell = true
+# ベル / AI Agent の Ask・完了時に通知音を鳴らす（既定: false）
+bell_sound = false
+# AI Agent の Ask・完了時に OS の通知センターへ通知を出す（既定: false）
+agent_desktop_notifications = false
 
 [appearance]
 font_families = ["Cica", "FiraCode Nerd Font", "Fira Code"]

@@ -104,6 +104,10 @@ pub struct FeaturesConfig {
     pub desktop_notifications: bool,
     /// ベル (BEL) が鳴ったら、Dock のアイコンで知らせ、見ていないタブに 🔔 を付ける
     pub bell: bool,
+    /// ベル / AI Agent の Ask・完了時に通知音を鳴らす（既定: false）
+    pub bell_sound: bool,
+    /// AI Agent の Ask・完了時に OS の通知センターへデスクトップ通知を出す（既定: false）
+    pub agent_desktop_notifications: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -292,6 +296,8 @@ impl Default for FeaturesConfig {
             copy_on_select: true,
             desktop_notifications: true,
             bell: true,
+            bell_sound: false,
+            agent_desktop_notifications: false,
         }
     }
 }
