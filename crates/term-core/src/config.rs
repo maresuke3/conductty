@@ -148,6 +148,8 @@ pub struct ThemeColorsConfig {
 pub struct KeybindsConfig {
     pub prefix: String,
     pub new_tab: String,
+    pub next_tab: String,
+    pub prev_tab: String,
     pub new_workspace: String,
     pub split_right: String,
     pub split_down: String,
@@ -322,6 +324,8 @@ impl Default for KeybindsConfig {
         Self {
             prefix: "ctrl+b".to_string(),
             new_tab: "ctrl+t".to_string(),
+            next_tab: "ctrl+tab, prefix+n".to_string(),
+            prev_tab: "ctrl+shift+tab, prefix+p".to_string(),
             new_workspace: "ctrl+shift+t".to_string(),
             split_right: "alt+d".to_string(),
             split_down: "alt+shift+d".to_string(),

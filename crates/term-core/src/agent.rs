@@ -172,11 +172,20 @@ fn is_ask_line(lower: &str) -> bool {
         || lower.contains("[y/n/a]")
         || lower.contains("allow once")
         || lower.contains("allow for this session")
+        || lower.contains("allow this tool")
         || lower.contains("do you want to proceed")
-        || lower.contains("do you want to")
         || lower.contains("press enter to continue")
+        || lower.contains("enter to confirm")
+        || lower.contains("enter to select")
+        || lower.contains("space to select")
+        || lower.contains("esc to cancel")
         || lower.contains("select an option")
         || lower.contains("waiting for your")
+        || lower.contains("yes, allow")
+        || lower.contains("yes, proceed")
+        || lower.contains("yes, and don't ask")
+        || lower.contains("type your own")
+        || lower.contains("confirmation required")
 }
 
 fn is_running_line(raw: &str, lower: &str) -> bool {
@@ -273,39 +282,44 @@ pub fn detect_pane_agent(
         return None;
     }
 
-    // 末尾がシェルプロンプトに戻っている（または直近で /quit / /exit 実行済み）なら停止扱いとして非表示にする
+    // 末尾がシェルプロンプトに戻っている（または直近で /quit / /exit 実行済み）なら停止扱いとして非表示にする。
+    // ただし直前までエージェントが稼働中で、末尾周辺にまだ TUI 要素が残っている場合は誤判定を防ぐ。
     let tail_start = lines.len().saturating_sub(6);
     let tail = &lines[tail_start..];
     if let Some(last) = tail.last() {
         let lower_last = last.to_lowercase();
-        if is_shell_prompt(last)
-            || tail
-                .iter()
-                .rev()
-                .take(3)
-                .any(|l| l.trim() == "/quit" || l.trim() == "/exit")
-            || lower_last.contains("goodbye")
-        {
+        let explicit_exit = tail
+            .iter()
+            .rev()
+            .take(3)
+            .any(|l| matches!(l.trim(), "/quit" | "/exit"))
+            || lower_last.contains("goodbye");
+        let returned_to_shell = is_shell_prompt(last)
+            && (prev.is_none()
+                || (!has_active_agent_ui(tail) && !tail.iter().any(|l| contains_tui_box_char(l))));
+        if explicit_exit || returned_to_shell {
             return None;
         }
     }
 
-    // 最後のシェルプロンプト行より後の範囲だけを見て過去の出力による誤検知を防ぐ
-    let active_start = lines
-        .iter()
-        .rposition(|l| is_shell_prompt(l))
-        .map(|i| i + 1)
-        .unwrap_or(0);
+    // 最後のシェルプロンプト行より後の範囲だけを見て過去の出力による誤検知を防ぐ。
+    // すでにエージェント稼働中 (prev.is_some()) の場合は、出力内の `$` 等で途中分断されないよう全体を維持する。
+    let active_start = if prev.is_some() {
+        0
+    } else {
+        lines
+            .iter()
+            .rposition(|l| is_shell_prompt(l))
+            .map(|i| i + 1)
+            .unwrap_or(0)
+    };
     let active_lines = &lines[active_start..];
     if active_lines.is_empty() {
         return None;
     }
 
     let kind = detect_explicit_agent_kind(active_lines)
-        .or_else(|| {
-            prev.filter(|_| has_active_agent_ui(active_lines))
-                .map(|p| p.kind)
-        })
+        .or_else(|| prev.map(|p| p.kind))
         .or_else(|| detect_fallback_agent_kind(active_lines))?;
 
     let last_changed_ms = match prev {
@@ -313,18 +327,34 @@ pub fn detect_pane_agent(
         _ => now_ms,
     };
 
-    let active_tail_start = active_lines.len().saturating_sub(6);
+    let active_tail_start = active_lines.len().saturating_sub(12);
     let active_tail = &active_lines[active_tail_start..];
 
     let mut status = None;
     let mut summary_line: Option<&str> = None;
 
-    for line in active_tail.iter().rev() {
+    // 末尾 3 行でまさにスピナー等が動いているなら、上の行の過去テキストで Ask に誤爆しないよう Running を優先する
+    let bottom_start = active_tail.len().saturating_sub(3);
+    for line in active_tail[bottom_start..].iter().rev() {
         let lower = line.to_lowercase();
-        if is_ask_line(&lower) {
-            status = Some(AgentStatus::Ask);
+        if is_running_line(line, &lower) {
+            status = Some(AgentStatus::Running);
             summary_line = Some(line.as_str());
             break;
+        }
+    }
+
+    if status.is_none() {
+        for line in active_tail.iter().rev() {
+            if is_agent_prompt(line) {
+                continue;
+            }
+            let lower = line.to_lowercase();
+            if is_ask_line(&lower) {
+                status = Some(AgentStatus::Ask);
+                summary_line = Some(line.as_str());
+                break;
+            }
         }
     }
 
@@ -476,5 +506,36 @@ mod tests {
         let continued = detect_pane_agent(&scrolled, 601, 2000, Some(&initial)).unwrap();
         assert_eq!(continued.kind, AgentKind::Codex);
         assert_eq!(continued.status, AgentStatus::Running);
+    }
+
+    #[test]
+    fn keeps_active_agent_across_ask_and_scrolled_output_until_shell_exit() {
+        let initial = detect_pane_agent(
+            &["Claude Code v1.0".to_string(), "⠋ Thinking...".to_string()],
+            700,
+            1000,
+            None,
+        )
+        .unwrap();
+
+        // バナーがスクロールアウトし、Ask の選択肢や出力だけでもリストから消えないこと
+        let ask_lines = vec![
+            "Run command: ls -la".to_string(),
+            "Enter to confirm · Esc to cancel".to_string(),
+            "1. Yes".to_string(),
+            "2. No".to_string(),
+        ];
+        let ask = detect_pane_agent(&ask_lines, 701, 2000, Some(&initial)).unwrap();
+        assert_eq!(ask.kind, AgentKind::ClaudeCode);
+        assert_eq!(ask.status, AgentStatus::Ask);
+
+        // 大量出力中に一時的にスピナー等が見えなくても稼働中として維持されること
+        let output_lines = vec![
+            "Compiling crate v0.1.0".to_string(),
+            "Finished dev target".to_string(),
+        ];
+        let running = detect_pane_agent(&output_lines, 702, 2500, Some(&ask)).unwrap();
+        assert_eq!(running.kind, AgentKind::ClaudeCode);
+        assert_eq!(running.status, AgentStatus::Running);
     }
 }

@@ -81,6 +81,8 @@ pub mod kitty_flags {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     NewTab,
+    NextTab,
+    PrevTab,
     SplitRight,
     SplitDown,
     ToggleZoom,
@@ -255,6 +257,8 @@ impl InputRouter {
             (&kb.toggle_right_drawer, Action::ToggleRightDrawer),
             (&kb.go_to, Action::OpenGoTo),
             (&kb.new_tab, Action::NewTab),
+            (&kb.next_tab, Action::NextTab),
+            (&kb.prev_tab, Action::PrevTab),
             (&kb.new_workspace, Action::NewWorkspace),
             (&kb.split_right, Action::SplitRight),
             (&kb.split_down, Action::SplitDown),
@@ -1603,6 +1607,36 @@ mod tests {
         assert_eq!(
             custom_router.route(&enter, &ctx),
             InputDecision::Execute(Action::DrawerOpen)
+        );
+    }
+
+    #[test]
+    fn next_and_prev_tab_bindings_work() {
+        let mut router = InputRouter::from_config(&AppConfig::default());
+        let ctx = MockCtx { has_right: false };
+        let ctrl_tab = KeyEvent {
+            code: KeyCode::Tab,
+            mods: mods(true, false, false),
+            left_alt: false,
+            unshifted: None,
+            base_layout: None,
+            kind: KeyEventKind::Press,
+        };
+        let ctrl_shift_tab = KeyEvent {
+            code: KeyCode::Tab,
+            mods: mods(true, false, true),
+            left_alt: false,
+            unshifted: None,
+            base_layout: None,
+            kind: KeyEventKind::Press,
+        };
+        assert_eq!(
+            router.route(&ctrl_tab, &ctx),
+            InputDecision::Execute(Action::NextTab)
+        );
+        assert_eq!(
+            router.route(&ctrl_shift_tab, &ctx),
+            InputDecision::Execute(Action::PrevTab)
         );
     }
 }

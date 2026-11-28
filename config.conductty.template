@@ -73,6 +73,8 @@ window_padding_balance = true
 [keybinds]
 prefix = "ctrl+b"
 new_tab = "ctrl+t"
+next_tab = "ctrl+tab, prefix+n"
+prev_tab = "ctrl+shift+tab, prefix+p"
 new_workspace = "prefix+w"
 split_right = "prefix+v"
 split_down = "prefix+-"

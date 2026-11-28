@@ -423,6 +423,10 @@ struct App {
     bell_pending: std::collections::HashSet<PaneId>,
     /// 最後にデスクトップの通知を出した時刻（出しすぎないため）
     last_notification_at: Option<std::time::Instant>,
+    /// 最後に通知音を鳴らした時刻（連続鳴動を防ぐ）
+    last_sound_at: Option<std::time::Instant>,
+    /// ペインごとにユーザーが最後にキー入力を送った時刻（入力直後の誤鳴動を防ぐ）
+    last_user_input_at: HashMap<PaneId, std::time::Instant>,
     clipboard: Option<arboard::Clipboard>,
     browser: Option<EmbeddedBrowser>,
     pending_browser_url: Option<String>,
@@ -1288,6 +1292,7 @@ impl App {
                 }
                 if !watching {
                     self.bell_pending.insert(pane_id);
+                    self.play_bell_sound();
                 }
             }
             let note_seq = notification.as_ref().map_or(seen_note, |n| n.0);
@@ -1316,6 +1321,19 @@ impl App {
         }
         self.last_notification_at = Some(now);
         show_desktop_notification(if title.is_empty() { "conductty" } else { title }, body);
+    }
+
+    /// 1 秒に 1 回まで通知音を鳴らす
+    fn play_bell_sound(&mut self) {
+        let now = std::time::Instant::now();
+        if self
+            .last_sound_at
+            .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(1))
+        {
+            return;
+        }
+        self.last_sound_at = Some(now);
+        play_notification_sound();
     }
 
     fn pane_modes(&self, pane_id: PaneId) -> TerminalModes {
@@ -1598,6 +1616,7 @@ impl App {
         self.panes.remove(&pane_id);
         self.agent_states.remove(&pane_id);
         self.last_agent_grid_gen.remove(&pane_id);
+        self.last_user_input_at.remove(&pane_id);
         self.mux_last_sizes.remove(&pane_id);
         self.kitty_textures.retain(|(pid, _), _| *pid != pane_id);
     }
@@ -1609,8 +1628,11 @@ impl App {
         self.last_agent_scan = std::time::Instant::now();
         let now_ms = self.agent_scan_start.elapsed().as_millis() as u64;
         let grace_ms = term_core::agent::AGENT_RUNNING_GRACE.as_millis() as u64;
+        let focused = self.manager.active_tab().focused_pane;
         let mut next_states = HashMap::new();
         let mut next_gens = HashMap::new();
+        let mut should_ring = false;
+        let mut notify_msg: Option<(String, String)> = None;
 
         for ws in &self.manager.workspaces {
             for tab in &ws.tabs {
@@ -1661,6 +1683,32 @@ impl App {
                     };
                     let (lines, hash) = snapshot_visible_lines(&snap);
                     if let Some(detected) = detect_pane_agent(&lines, hash, now_ms, prev) {
+                        let became_ask = detected.status == AgentStatus::Ask
+                            && prev.is_none_or(|p| p.status != AgentStatus::Ask);
+                        let became_finished = prev
+                            .is_some_and(|p| p.status == AgentStatus::Running)
+                            && matches!(detected.status, AgentStatus::Done | AgentStatus::Waiting);
+                        let watching = self.window_focused && pane_id == focused;
+                        let just_interacted = watching
+                            && self.last_user_input_at.get(&pane_id).is_some_and(|t| {
+                                t.elapsed() < std::time::Duration::from_millis(1500)
+                            });
+                        if (became_ask && !just_interacted) || (!watching && became_finished) {
+                            should_ring = true;
+                        }
+                        if !watching && (became_ask || became_finished) {
+                            let title = if became_ask {
+                                format!("{} - Ask", detected.kind.label())
+                            } else {
+                                format!("{} - Done", detected.kind.label())
+                            };
+                            let body = if detected.summary.is_empty() {
+                                ws.name.clone()
+                            } else {
+                                format!("{}: {}", ws.name, detected.summary)
+                            };
+                            notify_msg = Some((title, body));
+                        }
                         next_states.insert(pane_id, detected);
                     }
                 }
@@ -1668,6 +1716,35 @@ impl App {
         }
         self.agent_states = next_states;
         self.last_agent_grid_gen = next_gens;
+        if should_ring && self.config.features.bell {
+            self.play_bell_sound();
+        }
+        if let Some((title, body)) = notify_msg {
+            if !self.window_focused
+                && self.config.features.bell
+                && let Some(window) = &self.window
+            {
+                window
+                    .request_user_attention(Some(winit::window::UserAttentionType::Informational));
+            }
+            if self.config.features.desktop_notifications {
+                self.show_notification(&title, &body);
+            }
+        }
+    }
+
+    fn step_tab(&mut self, delta: isize) {
+        let ws = self.manager.active_workspace();
+        let len = ws.tabs.len();
+        if len <= 1 {
+            return;
+        }
+        let next = (ws.active_tab as isize + delta).rem_euclid(len as isize) as usize;
+        if self.config.features.multiplexer_mode {
+            self.send_mux_action(MuxRequest::SwitchTab { idx: next });
+        } else {
+            self.manager.switch_tab(next);
+        }
     }
 
     fn handle_action(&mut self, action: Action) {
@@ -1694,6 +1771,14 @@ impl App {
                     self.send_mux_action(MuxRequest::SpawnPane {
                         kind: SpawnKind::NewTab,
                     });
+                    return;
+                }
+                Action::NextTab => {
+                    self.step_tab(1);
+                    return;
+                }
+                Action::PrevTab => {
+                    self.step_tab(-1);
                     return;
                 }
                 Action::NewWorkspace => {
@@ -1843,6 +1928,8 @@ impl App {
                     self.manager.add_tab(new_id);
                 }
             }
+            Action::NextTab => self.step_tab(1),
+            Action::PrevTab => self.step_tab(-1),
             Action::ToggleRightDrawer => {
                 if !self.config.features.right_drawer {
                     self.router.mode = InputMode::Normal;
@@ -2688,6 +2775,8 @@ impl ApplicationHandler<UserEvent> for App {
                             self.keys_sent_to_pty.insert(event.physical_key);
                             self.suppress_next_ime_commit = false;
                             let focused = self.manager.active_tab().focused_pane;
+                            self.last_user_input_at
+                                .insert(focused, std::time::Instant::now());
                             if self.config.features.multiplexer_mode {
                                 let _ = self.rt.block_on(send_request(
                                     DEFAULT_MUX_SERVER_ADDR,
@@ -2725,6 +2814,8 @@ impl ApplicationHandler<UserEvent> for App {
                 self.sync_focus_events();
                 self.apply_clipboard_writes();
                 self.handle_pane_signals();
+                // ウィンドウが隠れていても別タブ・別ワークスペース・他アプリ作業中の通知を止めない
+                self.refresh_agent_states();
                 let title = self
                     .pane_title_and_cwd(self.manager.active_tab().focused_pane)
                     .0
@@ -2747,7 +2838,6 @@ impl ApplicationHandler<UserEvent> for App {
                 self.last_redraw_at = std::time::Instant::now();
                 self.pending_redraw_deadline = None;
                 self.pending_occluded_redraw = false;
-                self.refresh_agent_states();
                 let cursor_look = self.cursor_look();
                 let hovered_link = self.hovered_link.clone();
                 let area = self.terminal_area();
@@ -2934,20 +3024,24 @@ impl ApplicationHandler<UserEvent> for App {
                                     .inner_margin(12.0),
                             )
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.heading(
-                                        egui::RichText::new("Workspaces")
-                                            .color(pal.fg),
-                                    );
-                                });
-                                ui.separator();
+                                let footer_h = 34.0;
+                                let total_body_h = (ui.available_height() - footer_h).max(160.0);
+                                let top_h = (total_body_h * 0.5).max(80.0);
 
-                                let footer_h = 32.0;
-                                let avail_h = (ui.available_height() - footer_h).max(80.0);
-                                egui::ScrollArea::vertical()
-                                    .max_height(avail_h)
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| {
+                                ui.allocate_ui(egui::vec2(ui.available_width(), top_h), |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.heading(
+                                            egui::RichText::new("Workspaces").color(pal.fg),
+                                        );
+                                    });
+                                    ui.separator();
+
+                                    let ws_scroll_h = ui.available_height().max(40.0);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("left_drawer_workspaces")
+                                        .max_height(ws_scroll_h)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
                                     for (idx, (name, tab_count, active_t, pane_count)) in
                                         ws_summaries.iter().enumerate()
                                     {
@@ -3058,8 +3152,13 @@ impl ApplicationHandler<UserEvent> for App {
                                         ui.add_space(4.0);
                                     }
 
-                                    ui.add_space(6.0);
-                                    ui.separator();
+                                    });
+                                });
+
+                                ui.separator();
+
+                                let bottom_h = (ui.available_height() - footer_h).max(80.0);
+                                ui.allocate_ui(egui::vec2(ui.available_width(), bottom_h), |ui| {
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             egui::RichText::new(format!(
@@ -3079,6 +3178,12 @@ impl ApplicationHandler<UserEvent> for App {
                                         }
                                     });
                                     ui.add_space(4.0);
+                                    let agents_scroll_h = ui.available_height().max(40.0);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("left_drawer_agents")
+                                        .max_height(agents_scroll_h)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
                                     if agent_entries.is_empty() {
                                         ui.label(
                                             egui::RichText::new("No active agents detected")
@@ -3176,6 +3281,7 @@ impl ApplicationHandler<UserEvent> for App {
                                             ui.add_space(4.0);
                                         }
                                     }
+                                    });
                                 });
 
                                 ui.separator();
@@ -4126,6 +4232,8 @@ impl ApplicationHandler<UserEvent> for App {
                                 "Panes & Tabs",
                                 vec![
                                     ("New Tab", kb_snapshot.new_tab.clone()),
+                                    ("Next Tab", kb_snapshot.next_tab.clone()),
+                                    ("Prev Tab", kb_snapshot.prev_tab.clone()),
                                     ("New Workspace", kb_snapshot.new_workspace.clone()),
                                     ("Split Right", kb_snapshot.split_right.clone()),
                                     ("Split Down", kb_snapshot.split_down.clone()),
@@ -4488,6 +4596,8 @@ impl ApplicationHandler<UserEvent> for App {
                         self.agent_scan_start + std::time::Duration::from_millis(expiry_ms + 300),
                     );
                 }
+                // 非表示・非フォーカス時でもエージェント状態遷移（Ask/完了通知）を検知する
+                self.refresh_agent_states();
                 // カーソルが点滅するなら、表示と非表示が切り替わる時刻に描き直す
                 let focused = self.manager.active_tab().focused_pane;
                 if self.window_focused && self.cursor_look().for_pane(&self.pane_modes(focused)).1 {
@@ -5660,8 +5770,69 @@ fn show_desktop_notification(title: &str, body: &str) {
     let _ = Command::new("notify-send")
         .args(["--", title, body])
         .spawn();
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = r#"
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null
+$t = [System.Security.SecurityElement]::Escape($env:CONDUCTTY_NOTIFY_TITLE)
+$b = [System.Security.SecurityElement]::Escape($env:CONDUCTTY_NOTIFY_BODY)
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+$xml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$t</text><text>$b</text></binding></visual></toast>")
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show($toast)
+"#;
+        let _ = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                script,
+            ])
+            .env("CONDUCTTY_NOTIFY_TITLE", title)
+            .env("CONDUCTTY_NOTIFY_BODY", body)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let _ = (title, body);
+}
+
+fn play_notification_sound() {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MessageBeep(u_type: u32) -> i32;
+        }
+        // MB_ICONASTERISK (0x40): Windows 標準のシステム通知音
+        unsafe {
+            let _ = MessageBeep(0x0000_0040);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("afplay")
+            .arg("/System/Library/Sounds/Glass.aiff")
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // 環境に応じて利用可能なサウンド再生コマンドを試す
+        if Command::new("canberra-gtk-play")
+            .args(["-i", "message-new-instant"])
+            .spawn()
+            .is_err()
+        {
+            let _ = Command::new("paplay")
+                .arg("/usr/share/sounds/freedesktop/stereo/complete.oga")
+                .spawn();
+        }
+    }
 }
 
 fn open_url(url: &str) {
@@ -6565,6 +6736,8 @@ fn main() {
         pane_signals_seen: HashMap::new(),
         bell_pending: std::collections::HashSet::new(),
         last_notification_at: None,
+        last_sound_at: None,
+        last_user_input_at: HashMap::new(),
         clipboard: arboard::Clipboard::new().ok(),
         browser: None,
         pending_browser_url: None,
