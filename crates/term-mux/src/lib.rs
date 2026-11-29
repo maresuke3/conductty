@@ -10,7 +10,7 @@ pub const DEFAULT_IPC_ADDR: &str = "127.0.0.1:47321";
 pub const DEFAULT_MUX_SERVER_ADDR: &str = "127.0.0.1:47322";
 /// conductty-server とアプリでやり取りするデータの版。GridSnapshot などの形を変えたら上げる
 /// 2: セルの色を番号・既定色のまま送るようにした
-pub const MUX_PROTOCOL_VERSION: u32 = 2;
+pub const MUX_PROTOCOL_VERSION: u32 = 3;
 pub const MAX_IPC_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_IPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -247,6 +247,17 @@ pub enum MuxRequest {
         cols: usize,
         rows: usize,
     },
+    ScrollPane {
+        pane_id: PaneId,
+        delta: isize,
+    },
+    JumpToPrompt {
+        pane_id: PaneId,
+        delta: isize,
+    },
+    ResetScroll {
+        pane_id: PaneId,
+    },
     SpawnPane {
         kind: SpawnKind,
     },
@@ -451,6 +462,25 @@ mod tests {
         let mut reader2 = BufReader::new(std::io::Cursor::new(valid));
         let line = read_bounded_line(&mut reader2, 64).await.unwrap().unwrap();
         assert_eq!(line.trim(), "{\"type\":\"ping\"}");
+    }
+
+    #[test]
+    fn roundtrips_scroll_requests_json() {
+        for req in [
+            MuxRequest::ScrollPane {
+                pane_id: 7,
+                delta: -3,
+            },
+            MuxRequest::JumpToPrompt {
+                pane_id: 7,
+                delta: -1,
+            },
+            MuxRequest::ResetScroll { pane_id: 7 },
+        ] {
+            let line = serde_json::to_string(&req).unwrap();
+            let decoded: MuxRequest = serde_json::from_str(&line).unwrap();
+            assert_eq!(serde_json::to_string(&decoded).unwrap(), line);
+        }
     }
 
     #[test]

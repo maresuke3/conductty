@@ -274,6 +274,52 @@ impl ServerState {
                 }
                 MuxResponse::Ok { delivered_to: 1 }
             }
+            MuxRequest::ScrollPane { pane_id, delta } => {
+                if let Some(pane) = self.panes.get(&pane_id) {
+                    if let Ok(mut g) = pane.grid.lock() {
+                        if delta > 0 {
+                            g.scroll_up(delta as usize);
+                        } else if delta < 0 {
+                            g.scroll_down((-delta) as usize);
+                        }
+                    }
+                    MuxResponse::State {
+                        manager: self.manager.clone(),
+                        snapshots: self.collect_snapshots(),
+                    }
+                } else {
+                    MuxResponse::Error {
+                        message: format!("pane {pane_id} not found"),
+                    }
+                }
+            }
+            MuxRequest::JumpToPrompt { pane_id, delta } => {
+                if let Some(pane) = self.panes.get(&pane_id) {
+                    if let Ok(mut g) = pane.grid.lock() {
+                        g.jump_to_prompt(delta);
+                    }
+                    MuxResponse::State {
+                        manager: self.manager.clone(),
+                        snapshots: self.collect_snapshots(),
+                    }
+                } else {
+                    MuxResponse::Error {
+                        message: format!("pane {pane_id} not found"),
+                    }
+                }
+            }
+            MuxRequest::ResetScroll { pane_id } => {
+                if let Some(pane) = self.panes.get(&pane_id) {
+                    if let Ok(mut g) = pane.grid.lock() {
+                        g.reset_scroll();
+                    }
+                    MuxResponse::Ok { delivered_to: 1 }
+                } else {
+                    MuxResponse::Error {
+                        message: format!("pane {pane_id} not found"),
+                    }
+                }
+            }
             MuxRequest::SpawnPane { kind } => {
                 let focused_id = self.manager.active_tab().focused_pane;
                 let (base_cols, base_rows) = self

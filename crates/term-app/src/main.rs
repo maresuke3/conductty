@@ -401,6 +401,9 @@ struct App {
     cell_size: (f32, f32),
     selection: Option<PaneSelection>,
     selecting: bool,
+    wheel_pixel_acc: f64,
+    wheel_line_acc: f64,
+    copy_toast: Option<(String, std::time::Instant)>,
     /// アプリへマウスを報告しているときに押しているボタン（ドラッグの報告に使う）
     mouse_button_down: Option<CoreMouseButton>,
     /// 最後にマウスの動きを報告したセル。同じセルの中の動きは送らない
@@ -1063,13 +1066,21 @@ impl App {
                 .ok()
                 .map(|g| g.extract_text(start, end))
                 .unwrap_or_default()
+        } else if self.config.features.multiplexer_mode
+            && let Some(snap) = self.mux_snapshots.get(&pane_id)
+        {
+            snap.extract_text(start, end)
         } else {
             String::new()
         };
         if !text.is_empty()
             && let Some(cb) = &mut self.clipboard
+            && cb.set_text(text).is_ok()
         {
-            let _ = cb.set_text(text);
+            self.copy_toast = Some(("Copied to clipboard".to_string(), std::time::Instant::now()));
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
         }
     }
 
@@ -1082,7 +1093,26 @@ impl App {
         {
             let normalized = text.replace("\r\n", "\n");
             let focused = self.manager.active_tab().focused_pane;
-            if let Some(pane) = self.panes.get_mut(&focused) {
+            if self.config.features.multiplexer_mode {
+                let bracketed = self
+                    .mux_snapshots
+                    .get(&focused)
+                    .is_some_and(|s| s.bracketed_paste);
+                let payload = if bracketed {
+                    let mut p = Vec::with_capacity(normalized.len() + 12);
+                    p.extend_from_slice(b"\x1b[200~");
+                    p.extend_from_slice(normalized.as_bytes());
+                    p.extend_from_slice(b"\x1b[201~");
+                    p
+                } else {
+                    normalized.into_bytes()
+                };
+                let _ = self.rt.block_on(send_request(
+                    DEFAULT_MUX_SERVER_ADDR,
+                    &MuxRequest::ResetScroll { pane_id: focused },
+                ));
+                self.write_pane_bytes(focused, payload);
+            } else if let Some(pane) = self.panes.get_mut(&focused) {
                 let bracketed = if let Ok(mut g) = pane.grid.lock() {
                     g.reset_scroll();
                     g.bracketed_paste
@@ -2070,10 +2100,13 @@ impl App {
                 self.paste_clipboard();
             }
             Action::JumpToPrompt(delta) => {
-                // shortcut: マルチプレクサのときは server のスクロールバックを動かせないので何もしない。
-                //           server でのスクロールに対応するときに、MuxRequest を足して同じことをする
                 let focused = self.manager.active_tab().focused_pane;
-                if let Some(pane) = self.panes.get(&focused)
+                if self.config.features.multiplexer_mode {
+                    self.send_mux_action(MuxRequest::JumpToPrompt {
+                        pane_id: focused,
+                        delta: delta as isize,
+                    });
+                } else if let Some(pane) = self.panes.get(&focused)
                     && let Ok(mut g) = pane.grid.lock()
                 {
                     g.jump_to_prompt(delta as isize);
@@ -2482,7 +2515,14 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     (MouseButton::Left, ElementState::Released) if self.selecting => {
                         self.selecting = false;
-                        if self.config.features.copy_on_select {
+                        if let Some((_, start, end)) = self.selection
+                            && start == end
+                        {
+                            self.selection = None;
+                            if let Some(window) = &self.window {
+                                window.request_redraw();
+                            }
+                        } else if self.config.features.copy_on_select {
                             self.copy_selection();
                         }
                     }
@@ -2490,14 +2530,28 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.go_to_open || self.keybind_hints_open {
+                    return;
+                }
                 let area = self.terminal_area();
-                if self.cursor_pos.x >= area.x && self.cursor_pos.x < area.x + area.width {
+                if self.cursor_pos.x >= area.x
+                    && self.cursor_pos.x < area.x + area.width
+                    && self.cursor_pos.y >= area.y
+                    && self.cursor_pos.y < area.y + area.height
+                {
+                    let consume = |acc: &mut f64, d: f64| -> i32 {
+                        *acc += d;
+                        let n = acc.trunc() as i32;
+                        *acc -= n as f64;
+                        n
+                    };
                     let (ticks, lines) = match delta {
                         MouseScrollDelta::LineDelta(_, y) => {
-                            (y.round() as i32, y.round() as i32 * 3)
+                            let t = consume(&mut self.wheel_line_acc, y as f64);
+                            (t, t * 3)
                         }
                         MouseScrollDelta::PixelDelta(pos) => {
-                            let n = (pos.y / 16.0).round() as i32;
+                            let n = consume(&mut self.wheel_pixel_acc, pos.y / 16.0);
                             (n, n)
                         }
                     };
@@ -2529,8 +2583,14 @@ impl ApplicationHandler<UserEvent> for App {
                         };
                         self.write_pane_bytes(pane_id, key.repeat(lines.unsigned_abs() as usize));
                     } else if lines != 0 {
-                        let focused = self.manager.active_tab().focused_pane;
-                        if let Some(pane) = self.panes.get(&focused)
+                        let target =
+                            hovered.unwrap_or_else(|| self.manager.active_tab().focused_pane);
+                        if self.config.features.multiplexer_mode {
+                            self.send_mux_action(MuxRequest::ScrollPane {
+                                pane_id: target,
+                                delta: lines as isize,
+                            });
+                        } else if let Some(pane) = self.panes.get(&target)
                             && let Ok(mut g) = pane.grid.lock()
                         {
                             if lines > 0 {
@@ -2806,6 +2866,10 @@ impl ApplicationHandler<UserEvent> for App {
                             if self.config.features.multiplexer_mode {
                                 let _ = self.rt.block_on(send_request(
                                     DEFAULT_MUX_SERVER_ADDR,
+                                    &MuxRequest::ResetScroll { pane_id: focused },
+                                ));
+                                let _ = self.rt.block_on(send_request(
+                                    DEFAULT_MUX_SERVER_ADDR,
                                     &MuxRequest::WriteBytes {
                                         pane_id: focused,
                                         bytes,
@@ -2875,6 +2939,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let pane_mode_active = self.pane_mode_active;
                 let go_to_open = self.go_to_open;
                 let keybind_hints_open = self.keybind_hints_open;
+                let copy_toast = self.copy_toast.clone();
                 let mut hints_scroll_offset = self.keybind_hints_scroll_offset;
                 let mut hints_max_scroll = self.keybind_hints_max_scroll;
                 let kb_snapshot = if keybind_hints_open {
@@ -4378,6 +4443,40 @@ impl ApplicationHandler<UserEvent> for App {
                                 .max(0.0);
                             });
                     }
+                    if let Some((ref msg, started)) = copy_toast {
+                        let elapsed = started.elapsed().as_secs_f32();
+                        let duration = 1.6_f32;
+                        let fade = 0.35_f32;
+                        if elapsed < duration {
+                            let alpha = if elapsed > duration - fade {
+                                ((duration - elapsed) / fade).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            let bg = pal.card.gamma_multiply(alpha * 0.95);
+                            let border = pal.accent.gamma_multiply(alpha * 0.75);
+                            let text_color = pal.fg.gamma_multiply(alpha);
+                            egui::Area::new(egui::Id::NULL.with("copy_toast"))
+                                .order(egui::Order::Foreground)
+                                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -28.0))
+                                .interactable(false)
+                                .show(ui.ctx(), |ui| {
+                                    egui::Frame::NONE
+                                        .fill(bg)
+                                        .stroke(egui::Stroke::new(1.0, border))
+                                        .corner_radius(8.0)
+                                        .inner_margin(egui::Margin::symmetric(14, 7))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!("✓ {msg}"))
+                                                    .size(13.0)
+                                                    .strong()
+                                                    .color(text_color),
+                                            );
+                                        });
+                                });
+                        }
+                    }
                 });
 
                 self.cell_size = computed_cell_size;
@@ -4635,6 +4734,23 @@ impl ApplicationHandler<UserEvent> for App {
                         );
                     self.pending_redraw_deadline =
                         Some(self.pending_redraw_deadline.map_or(next, |d| d.min(next)));
+                }
+                if let Some((_, started)) = self.copy_toast {
+                    let duration = std::time::Duration::from_millis(1600);
+                    let fade_start = std::time::Duration::from_millis(1250);
+                    let elapsed = started.elapsed();
+                    if elapsed >= duration {
+                        self.copy_toast = None;
+                        need_redraw = true;
+                    } else {
+                        let next = if elapsed < fade_start {
+                            started + fade_start
+                        } else {
+                            std::time::Instant::now() + std::time::Duration::from_millis(33)
+                        };
+                        self.pending_redraw_deadline =
+                            Some(self.pending_redraw_deadline.map_or(next, |d| d.min(next)));
+                    }
                 }
                 if need_redraw && let Some(w) = &self.window {
                     w.request_redraw();
@@ -5198,7 +5314,13 @@ fn render_grid_snapshot(
     cursor: CursorLook,
     hovered_link: Option<&str>,
 ) {
-    let sel_range = selection.map(|(_, a, b)| if a <= b { (a, b) } else { (b, a) });
+    let sel_range = selection.map(|(_, a, b)| {
+        if (a.1, a.0) <= (b.1, b.0) {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    });
     // セルの色は番号・既定色のまま届くので、ここで今のテーマ（OSC で変えた色を含む）の色に決める
     let theme = &theme.with_overrides(&snap.color_overrides);
     // OSC 11 で背景色を変えたときは、ウィンドウの背景の上からペインを塗る
@@ -5213,7 +5335,9 @@ fn render_grid_snapshot(
         );
     }
     let cell_bg = |c: usize| snap.cells.get(c).and_then(|cell| theme.cell_colors(cell).1);
-    let is_selected = |pos: (usize, usize)| sel_range.is_some_and(|(s, e)| pos >= s && pos <= e);
+    let is_selected = |(row, col): (usize, usize)| {
+        sel_range.is_some_and(|(s, e)| (row, col) >= (s.1, s.0) && (row, col) <= (e.1, e.0))
+    };
     // cursor-text があるときは Ghostty と同じく、塗りつぶしたカーソルの上に文字をその色で描く
     let (cursor_style, blinking) = cursor.for_pane(&snap.modes);
     // フォーカスの無いペインは Ghostty と同じく枠だけのカーソルにし、点滅もさせない
@@ -6790,6 +6914,9 @@ fn main() {
         cell_size: (10.0, 22.0),
         selection: None,
         selecting: false,
+        wheel_pixel_acc: 0.0,
+        wheel_line_acc: 0.0,
+        copy_toast: None,
         mouse_button_down: None,
         mouse_last_cell: None,
         focus_reported: None,

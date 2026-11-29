@@ -154,6 +154,51 @@ pub struct GridSnapshot {
     pub notification: Option<(u64, String, String)>,
 }
 
+impl GridSnapshot {
+    /// スナップショットの選択範囲 `(start_col, start_row)..=(end_col, end_row)` の文字列を抽出する。
+    pub fn extract_text(&self, a: (usize, usize), b: (usize, usize)) -> String {
+        extract_text_with(self.cols, self.rows, a, b, |col, row| {
+            self.cells.get(row * self.cols + col)
+        })
+    }
+}
+
+fn extract_text_with<'a, F>(
+    cols: usize,
+    rows: usize,
+    a: (usize, usize),
+    b: (usize, usize),
+    cell_at: F,
+) -> String
+where
+    F: Fn(usize, usize) -> Option<&'a Cell>,
+{
+    let ((sc, sr), (ec, er)) = if (a.1, a.0) <= (b.1, b.0) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let mut lines = Vec::new();
+    for row in sr..=er.min(rows.saturating_sub(1)) {
+        let c_start = if row == sr { sc } else { 0 };
+        let c_end = if row == er {
+            ec.min(cols.saturating_sub(1))
+        } else {
+            cols.saturating_sub(1)
+        };
+        let mut line = String::new();
+        for col in c_start..=c_end {
+            if let Some(cell) = cell_at(col, row)
+                && cell.ch != '\0'
+            {
+                line.push(cell.ch);
+            }
+        }
+        lines.push(line.trim_end().to_string());
+    }
+    lines.join("\n")
+}
+
 /// マウスの報告の範囲 (CSI ?9 / ?1000 / ?1002 / ?1003 h)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum MouseTracking {
@@ -754,6 +799,7 @@ impl TerminalGrid {
                     // 代替画面のスタックは入るたびに空から始める
                     self.kitty_keyboard[1].clear();
                 }
+                self.reset_scroll();
                 self.modes.alt_screen = true;
                 self.sync_kitty_keyboard();
             }
@@ -926,6 +972,9 @@ impl TerminalGrid {
     /// プロンプトか入力の印があるひと続きの行の、最初の行をプロンプトとみなす
     /// NOTE: zle がプロンプトを描き直すと、印が入力に変わることがあるため、入力の行もまとめて数える
     pub fn jump_to_prompt(&mut self, delta: isize) {
+        if self.alt_screen.is_some() {
+            return;
+        }
         let history = self.scrollback.len();
         let total = history + self.rows;
         let is_prompt_line = |line: usize| {
@@ -952,10 +1001,17 @@ impl TerminalGrid {
             }
         }
         // 画面の中のプロンプトなら、いちばん下まで戻す（スクロールしていない状態）
-        self.scroll_offset = history.saturating_sub(top);
+        let next = history.saturating_sub(top);
+        if next != self.scroll_offset {
+            self.scroll_offset = next;
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
     pub fn scroll_up(&mut self, lines: usize) {
+        if self.alt_screen.is_some() {
+            return;
+        }
         let next = (self.scroll_offset + lines).min(self.scrollback.len());
         if next != self.scroll_offset {
             self.scroll_offset = next;
@@ -983,7 +1039,7 @@ impl TerminalGrid {
         if col >= self.cols || row >= self.rows {
             return None;
         }
-        if self.scroll_offset == 0 {
+        if self.scroll_offset == 0 || self.alt_screen.is_some() {
             return self.cell(col, row);
         }
         let sb_len = self.scrollback.len();
@@ -1006,30 +1062,9 @@ impl TerminalGrid {
 
     /// 選択範囲 `(start_col, start_row)..=(end_col, end_row)` の文字列を抽出する。
     pub fn extract_text(&self, a: (usize, usize), b: (usize, usize)) -> String {
-        let ((sc, sr), (ec, er)) = if (a.1, a.0) <= (b.1, b.0) {
-            (a, b)
-        } else {
-            (b, a)
-        };
-        let mut lines = Vec::new();
-        for row in sr..=er.min(self.rows.saturating_sub(1)) {
-            let c_start = if row == sr { sc } else { 0 };
-            let c_end = if row == er {
-                ec.min(self.cols.saturating_sub(1))
-            } else {
-                self.cols.saturating_sub(1)
-            };
-            let mut line = String::new();
-            for col in c_start..=c_end {
-                if let Some(cell) = self.visible_cell(col, row)
-                    && cell.ch != '\0'
-                {
-                    line.push(cell.ch);
-                }
-            }
-            lines.push(line.trim_end().to_string());
-        }
-        lines.join("\n")
+        extract_text_with(self.cols, self.rows, a, b, |col, row| {
+            self.visible_cell(col, row)
+        })
     }
 
     pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
@@ -1163,6 +1198,9 @@ impl TerminalGrid {
                     self.scrollback.pop_front();
                 }
                 self.scrollback.push_back(line);
+            }
+            if self.scroll_offset > 0 {
+                self.scroll_offset = (self.scroll_offset + overflow).min(self.scrollback.len());
             }
             new_cursor_row = new_cursor_row.saturating_sub(overflow);
         }
@@ -2473,5 +2511,24 @@ mod tests {
         let mut grid = TerminalGrid::new(10, 4);
         grid.feed_bytes(b"\r\n> \r\nstatus\x1bM\r\x1b[2Cok");
         assert_eq!(grid.extract_text((0, 1), (4, 1)), "> ok");
+    }
+
+    #[test]
+    fn snapshot_extract_text_matches_grid_and_alt_screen_resets_scroll() {
+        let mut grid = TerminalGrid::new(10, 3);
+        grid.feed_bytes(b"line1\r\nline2\r\nline3\r\nline4");
+        assert_eq!(grid.scrollback.len(), 1);
+        grid.scroll_up(1);
+        assert_eq!(grid.scroll_offset, 1);
+
+        let snap = grid.snapshot();
+        assert_eq!(snap.extract_text((0, 0), (4, 1)), "line1\nline2");
+        assert_eq!(snap.extract_text((4, 1), (0, 0)), "line1\nline2");
+
+        // 代替画面へ入ると scroll_offset が 0 に戻り、代替画面中は scroll_up が無効
+        grid.feed_bytes(b"\x1b[?1049h");
+        assert_eq!(grid.scroll_offset, 0);
+        grid.scroll_up(1);
+        assert_eq!(grid.scroll_offset, 0);
     }
 }
