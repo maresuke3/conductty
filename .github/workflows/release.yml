@@ -285,6 +285,11 @@ jobs:
     needs: [plan, build]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -301,11 +306,36 @@ jobs:
             sha256sum "${FILES[@]}" > "${{ needs.plan.outputs.sums }}"
           fi
 
+      - name: Generate Release Notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ needs.plan.outputs.tag }}"
+          PREV_TAG="$(git tag --sort=-v:refname | grep -v "^${TAG}$" | head -n 1 || true)"
+          NOTES="$(gh api "repos/${{ github.repository }}/releases/generate-notes" -f tag_name="${TAG}" ${PREV_TAG:+-f previous_tag_name="${PREV_TAG}"} --jq '.body' || true)"
+          if echo "$NOTES" | grep -q "## What's Changed"; then
+            printf '%s\n' "$NOTES" > release-notes.md
+          else
+            {
+              echo "## What's Changed"
+              if [ -n "$PREV_TAG" ]; then
+                RANGE="${PREV_TAG}..${TAG}"
+              else
+                RANGE="${TAG}"
+              fi
+              git log --no-merges --pretty=format:'* %s (%h)' "$RANGE" | grep -v '^\* chore(release):' || true
+              if [ -n "$PREV_TAG" ]; then
+                echo ""
+                echo "**Full Changelog**: https://github.com/${{ github.repository }}/compare/${PREV_TAG}...${TAG}"
+              fi
+            } > release-notes.md
+          fi
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.plan.outputs.tag }}
-          generate_release_notes: true
+          body_path: release-notes.md
           files: |
             dist/*.tar.gz
             dist/*.zip
