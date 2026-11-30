@@ -1589,7 +1589,30 @@ impl App {
             let mut logged_err = false;
             let mut layout_seq: u64 = 0;
             let mut pane_gens: HashMap<PaneId, u64> = HashMap::new();
+            let mut use_legacy_poll = false;
             loop {
+                if use_legacy_poll {
+                    tokio::time::sleep(std::time::Duration::from_millis(33)).await;
+                    if let Ok(MuxResponse::State { manager, snapshots }) =
+                        send_request(DEFAULT_MUX_SERVER_ADDR, &MuxRequest::PollSnapshots).await
+                    {
+                        let changed = snapshots.iter().any(|(id, s)| {
+                            pane_gens.get(id).copied() != Some(s.generation)
+                        }) || pane_gens.len() != snapshots.len();
+                        pane_gens.clear();
+                        for (id, s) in &snapshots {
+                            pane_gens.insert(*id, s.generation);
+                        }
+                        if changed
+                            && proxy
+                                .send_event(UserEvent::MuxDelta(Some(manager), snapshots))
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 let req = MuxRequest::PollUpdates {
                     layout_seq,
                     pane_gens: pane_gens.iter().map(|(&k, &v)| (k, v)).collect(),
@@ -1623,6 +1646,9 @@ impl App {
                             }
                             tokio::time::sleep(std::time::Duration::from_millis(16)).await;
                         }
+                    }
+                    Ok(MuxResponse::Error { .. }) => {
+                        use_legacy_poll = true;
                     }
                     Ok(other) => {
                         if !logged_err {

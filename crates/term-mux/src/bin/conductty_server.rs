@@ -192,6 +192,21 @@ impl ServerState {
 
     fn handle_request(&mut self, req: MuxRequest) -> MuxResponse {
         self.cleanup_exited_panes();
+        let mutates_layout = matches!(
+            req,
+            MuxRequest::SpawnPane { .. }
+                | MuxRequest::SwitchWorkspace { .. }
+                | MuxRequest::SwitchTab { .. }
+                | MuxRequest::FocusPane { .. }
+                | MuxRequest::RenameWorkspace { .. }
+                | MuxRequest::RenameTab { .. }
+                | MuxRequest::RenamePane { .. }
+                | MuxRequest::CloseWorkspace { .. }
+                | MuxRequest::CloseTab { .. }
+                | MuxRequest::ClosePane { .. }
+                | MuxRequest::ResizeSplit { .. }
+                | MuxRequest::ToggleZoom
+        );
         let is_mutating = !matches!(
             req,
             MuxRequest::Ping
@@ -602,8 +617,10 @@ impl ServerState {
                 }
             }
         };
-        if is_mutating {
+        if mutates_layout {
             self.layout_seq += 1;
+        }
+        if is_mutating {
             self.notify.notify_waiters();
         }
         resp
@@ -655,18 +672,23 @@ async fn main() {
                         layout_seq,
                         pane_gens,
                     }) => {
-                        let (should_wait, notify) = if let Ok(mut guard) = state.lock() {
+                        let notify = state
+                            .lock()
+                            .map(|g| Arc::clone(&g.notify))
+                            .unwrap_or_else(|_| Arc::new(tokio::sync::Notify::new()));
+                        let notified = notify.notified();
+                        tokio::pin!(notified);
+                        let should_wait = if let Ok(mut guard) = state.lock() {
                             guard.cleanup_exited_panes();
-                            (
-                                !guard.has_delta(layout_seq, &pane_gens),
-                                Arc::clone(&guard.notify),
-                            )
+                            // ロックを解放する前に waiter を登録し、直後の notify_waiters() を取りこぼさない
+                            notified.as_mut().enable();
+                            !guard.has_delta(layout_seq, &pane_gens)
                         } else {
-                            (false, Arc::new(tokio::sync::Notify::new()))
+                            false
                         };
                         if should_wait {
                             tokio::select! {
-                                _ = notify.notified() => {}
+                                _ = &mut notified => {}
                                 _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
                             }
                         }

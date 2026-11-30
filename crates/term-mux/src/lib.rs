@@ -9,8 +9,9 @@ use tokio::net::TcpStream;
 pub const DEFAULT_IPC_ADDR: &str = "127.0.0.1:47321";
 pub const DEFAULT_MUX_SERVER_ADDR: &str = "127.0.0.1:47322";
 /// conductty-server とアプリでやり取りするデータの版。GridSnapshot などの形を変えたら上げる
-/// 2: セルの色を番号・既定色のまま送るようにした
-pub const MUX_PROTOCOL_VERSION: u32 = 3;
+/// 3: セルの色を番号・既定色のまま送るようにした
+/// 4: PollUpdates / Delta による差分ロングポーリングを追加
+pub const MUX_PROTOCOL_VERSION: u32 = 4;
 pub const MAX_IPC_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_IPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
