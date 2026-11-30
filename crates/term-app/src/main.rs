@@ -395,6 +395,9 @@ struct App {
     left_drawer_selected_idx: usize,
     renaming_workspace_idx: Option<usize>,
     rename_buf: String,
+    rename_modal: Option<(RenameTarget, String)>,
+    ui_ime_composing: bool,
+    last_ui_ime_commit: Option<std::time::Instant>,
     right_drawer_open: bool,
     active_plugin_idx: usize,
     drawer_snapshot: DrawerSnapshot,
@@ -735,6 +738,7 @@ impl App {
                                 workspace: ws.name.clone(),
                                 tab_index: t_idx + 1,
                                 focused: pid == focused,
+                                name: self.manager.pane_name(pid).map(str::to_string),
                             });
                         }
                     }
@@ -870,6 +874,18 @@ impl App {
             }
             MuxRequest::RenameWorkspace { idx, name } => {
                 self.manager.rename_workspace(idx, name);
+                MuxResponse::Ok { delivered_to: 1 }
+            }
+            MuxRequest::RenameTab {
+                ws_idx,
+                tab_idx,
+                name,
+            } => {
+                self.manager.rename_tab(ws_idx, tab_idx, name);
+                MuxResponse::Ok { delivered_to: 1 }
+            }
+            MuxRequest::RenamePane { pane_id, name } => {
+                self.manager.rename_pane(pane_id, name);
                 MuxResponse::Ok { delivered_to: 1 }
             }
             MuxRequest::SendKeys {
@@ -2010,6 +2026,21 @@ impl App {
             }
             Action::NextTab => self.step_tab(1),
             Action::PrevTab => self.step_tab(-1),
+            Action::RenameTab => {
+                let ws_idx = self.manager.active_workspace;
+                let tab_idx = self.manager.active_workspace().active_tab;
+                let current = self.manager.active_tab().name.clone().unwrap_or_default();
+                self.rename_modal = Some((RenameTarget::Tab { ws_idx, tab_idx }, current));
+            }
+            Action::RenamePane => {
+                let pane_id = self.manager.active_tab().focused_pane;
+                let current = self
+                    .manager
+                    .pane_name(pane_id)
+                    .unwrap_or_default()
+                    .to_string();
+                self.rename_modal = Some((RenameTarget::Pane(pane_id), current));
+            }
             Action::ToggleRightDrawer => {
                 if !self.config.features.right_drawer {
                     self.router.mode = InputMode::Normal;
@@ -2431,8 +2462,9 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
 
-        let is_text_editing =
-            self.renaming_workspace_idx.is_some() || self.drawer_input_action.is_some();
+        let is_text_editing = self.renaming_workspace_idx.is_some()
+            || self.rename_modal.is_some()
+            || self.drawer_input_action.is_some();
         if let (Some(window), Some(egui_state)) = (&self.window, &mut self.egui_state)
             && should_forward_event_to_egui(is_text_editing, &event)
         {
@@ -2643,7 +2675,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
-                if self.renaming_workspace_idx.is_some() || self.drawer_input_action.is_some() {
+                if self.renaming_workspace_idx.is_some()
+                    || self.rename_modal.is_some()
+                    || self.drawer_input_action.is_some()
+                {
+                    self.ui_ime_composing = !text.is_empty();
                     self.ime_preedit = None;
                     return;
                 }
@@ -2662,6 +2698,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Ime(Ime::Disabled) => {
+                self.ui_ime_composing = false;
                 if self.ime_preedit.take().is_some()
                     && let Some(window) = &self.window
                 {
@@ -2670,6 +2707,14 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
                 self.ime_preedit = None;
+                if self.renaming_workspace_idx.is_some()
+                    || self.rename_modal.is_some()
+                    || self.drawer_input_action.is_some()
+                {
+                    self.ui_ime_composing = false;
+                    self.last_ui_ime_commit = Some(std::time::Instant::now());
+                    return;
+                }
                 if self.suppress_next_ime_commit {
                     self.suppress_next_ime_commit = false;
                     if let Some(window) = &self.window {
@@ -2680,7 +2725,10 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.modifiers.alt_key() && self.router.macos_left_option_as_alt {
                     return;
                 }
-                if self.renaming_workspace_idx.is_some() || self.drawer_input_action.is_some() {
+                if self.renaming_workspace_idx.is_some()
+                    || self.rename_modal.is_some()
+                    || self.drawer_input_action.is_some()
+                {
                     return;
                 }
                 if self.go_to_open {
@@ -2720,7 +2768,10 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 // Workspace 名のリネームや右 Drawer のテキスト入力中は egui TextEdit にキー入力を委ねる
-                if self.renaming_workspace_idx.is_some() || self.drawer_input_action.is_some() {
+                if self.renaming_workspace_idx.is_some()
+                    || self.rename_modal.is_some()
+                    || self.drawer_input_action.is_some()
+                {
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }
@@ -2944,8 +2995,14 @@ impl ApplicationHandler<UserEvent> for App {
                 // ウィンドウが隠れていても別タブ・別ワークスペース・他アプリ作業中の通知を止めない
                 self.refresh_agent_states();
                 let title = self
-                    .pane_title_and_cwd(self.manager.active_tab().focused_pane)
-                    .0
+                    .manager
+                    .active_tab()
+                    .name
+                    .clone()
+                    .or_else(|| {
+                        self.pane_title_and_cwd(self.manager.active_tab().focused_pane)
+                            .0
+                    })
                     .unwrap_or_else(|| "conductty".to_string());
                 if title != self.window_title {
                     if let Some(window) = &self.window {
@@ -3023,7 +3080,7 @@ impl ApplicationHandler<UserEvent> for App {
                         })
                     })
                     .collect();
-                let ws_summaries: Vec<(String, usize, usize, usize)> = self
+                let ws_summaries: Vec<(String, usize, usize, usize, Vec<Option<String>>)> = self
                     .manager
                     .workspaces
                     .iter()
@@ -3033,6 +3090,7 @@ impl ApplicationHandler<UserEvent> for App {
                             ws.tabs.len(),
                             ws.active_tab,
                             ws.pane_count(),
+                            ws.tabs.iter().map(|t| t.name.clone()).collect(),
                         )
                     })
                     .collect();
@@ -3108,8 +3166,16 @@ impl ApplicationHandler<UserEvent> for App {
                 let mut commit_rename: Option<(usize, String)> = None;
                 let mut cancel_rename = false;
                 let mut close_ws_idx: Option<usize> = None;
+                let ime_blocking_enter = self.ui_ime_composing
+                    || self.last_ui_ime_commit.is_some_and(|t| {
+                        t.elapsed() <= std::time::Duration::from_millis(120)
+                    });
                 let mut renaming_idx = self.renaming_workspace_idx;
                 let mut rename_buf = self.rename_buf.clone();
+                let mut rename_modal = self.rename_modal.clone();
+                let mut commit_modal_rename: Option<(RenameTarget, String)> = None;
+                let mut cancel_modal_rename = false;
+                let mut start_tab_rename: Option<usize> = None;
                 let mut select_tab_idx: Option<usize> = None;
                 let mut close_tab_idx: Option<usize> = None;
                 let mut new_tab_requested = false;
@@ -3170,7 +3236,7 @@ impl ApplicationHandler<UserEvent> for App {
                                         .max_height(ws_scroll_h)
                                         .auto_shrink([false, false])
                                         .show(ui, |ui| {
-                                    for (idx, (name, tab_count, active_t, pane_count)) in
+                                    for (idx, (name, tab_count, active_t, pane_count, tab_names)) in
                                         ws_summaries.iter().enumerate()
                                     {
                                         let is_active = idx == active_ws_idx;
@@ -3208,7 +3274,8 @@ impl ApplicationHandler<UserEvent> for App {
                                                             .desired_width(f32::INFINITY),
                                                     );
                                                     resp.request_focus();
-                                                    if ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                                    if !ime_blocking_enter
+                                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
                                                     {
                                                         commit_rename =
                                                             Some((idx, rename_buf.clone()));
@@ -3270,9 +3337,16 @@ impl ApplicationHandler<UserEvent> for App {
                                                         for t_idx in 0..*tab_count {
                                                             let t_active =
                                                                 is_active && t_idx == *active_t;
+                                                            let tab_label = tab_names
+                                                                .get(t_idx)
+                                                                .and_then(|n| n.as_deref())
+                                                                .map(str::to_string)
+                                                                .unwrap_or_else(|| {
+                                                                    format!("Tab {}", t_idx + 1)
+                                                                });
                                                             let tab_resp = ui.selectable_label(
                                                                 t_active,
-                                                                format!("Tab {}", t_idx + 1),
+                                                                tab_label,
                                                             );
                                                             if tab_resp.contains_pointer() {
                                                                 child_interacted = true;
@@ -3431,7 +3505,7 @@ impl ApplicationHandler<UserEvent> for App {
                                 });
 
                                 ui.separator();
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         egui::RichText::new(
                                             "j/k: select | Enter: switch | n: new | r: rename | d: close",
@@ -3471,7 +3545,7 @@ impl ApplicationHandler<UserEvent> for App {
                                         );
                                     }
                                     ui.add_space(6.0);
-                                    for (idx, (_, _, _, _)) in ws_summaries.iter().enumerate() {
+                                    for (idx, (_, _, _, _, _)) in ws_summaries.iter().enumerate() {
                                         let is_active = idx == active_ws_idx;
                                         let label = if idx == 0 {
                                             "★".to_string()
@@ -3828,17 +3902,17 @@ impl ApplicationHandler<UserEvent> for App {
                                                     } else {
                                                         pal.muted
                                                     };
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                egui::RichText::new(title)
-                                                                    .small()
-                                                                    .color(label_color),
-                                                            )
-                                                            .frame(false),
+                                                    let tab_btn = ui.add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new(title)
+                                                                .small()
+                                                                .color(label_color),
                                                         )
-                                                        .clicked()
-                                                    {
+                                                        .frame(false),
+                                                    );
+                                                    if tab_btn.double_clicked() {
+                                                        start_tab_rename = Some(t_idx);
+                                                    } else if tab_btn.clicked() {
                                                         select_tab_idx = Some(t_idx);
                                                     }
                                                     if ui
@@ -4128,6 +4202,36 @@ impl ApplicationHandler<UserEvent> for App {
                                     }
                                 }
 
+                                if let Some(pname) = self.manager.pane_name(*pane_id) {
+                                    let pill_text = format!(" {pname} ");
+                                    let font_pill = FontId::new(11.0, FontFamily::Monospace);
+                                    let galley = painter.layout_no_wrap(
+                                        pill_text,
+                                        font_pill,
+                                        if is_focused { pal.fg } else { pal.muted },
+                                    );
+                                    let pill_size = galley.size() + Vec2::new(6.0, 2.0);
+                                    let pill_pos = Pos2::new(
+                                        egui_rect.right() - pill_size.x - 8.0,
+                                        egui_rect.top() + 6.0,
+                                    );
+                                    let pill_rect = Rect::from_min_size(pill_pos, pill_size);
+                                    painter.rect_filled(
+                                        pill_rect,
+                                        3.0,
+                                        if is_focused {
+                                            pal.card_active
+                                        } else {
+                                            pal.card
+                                        },
+                                    );
+                                    painter.galley(
+                                        pill_pos + Vec2::new(3.0, 1.0),
+                                        galley,
+                                        if is_focused { pal.fg } else { pal.muted },
+                                    );
+                                }
+
                                 if pane_mode_active {
                                     let badge_pos = Pos2::new(rect.x + 14.0, rect.y + 14.0);
                                     let badge_rect =
@@ -4148,16 +4252,9 @@ impl ApplicationHandler<UserEvent> for App {
                             }
 
                             if !glyph_cells.is_empty() {
-                                let screen_rect = ui.ctx().content_rect();
-                                let pixels_per_point = ui.ctx().pixels_per_point();
                                 ui.painter().add(egui_wgpu::Callback::new_paint_callback(
                                     panel_rect,
                                     TermTextCallback {
-                                        screen_size_points: [
-                                            screen_rect.width(),
-                                            screen_rect.height(),
-                                        ],
-                                        scale_factor: pixels_per_point,
                                         font_size,
                                         row_h,
                                         cells: glyph_cells,
@@ -4223,6 +4320,62 @@ impl ApplicationHandler<UserEvent> for App {
                                 );
                             }
                         });
+
+                    if let Some((target, mut buf)) = rename_modal.take() {
+                        let title = match target {
+                            RenameTarget::Tab { tab_idx, .. } => {
+                                format!("Rename Tab {}", tab_idx + 1)
+                            }
+                            RenameTarget::Pane(pid) => format!("Rename Pane {pid}"),
+                        };
+                        let mut keep_open = true;
+                        egui::Window::new("rename_modal")
+                            .title_bar(false)
+                            .collapsible(false)
+                            .resizable(false)
+                            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                            .fixed_size(Vec2::new(360.0, 96.0))
+                            .frame(
+                                egui::Frame::window(ui.style())
+                                    .fill(panel_color(theme.drawer_bg, ui_opacity))
+                                    .stroke(Stroke::new(1.5_f32, pal.accent))
+                                    .corner_radius(8.0)
+                                    .inner_margin(egui::Margin::same(14)),
+                            )
+                            .show(ui.ctx(), |ui| {
+                                ui.label(
+                                    egui::RichText::new(title)
+                                        .strong()
+                                        .size(14.0)
+                                        .color(pal.accent),
+                                );
+                                ui.add_space(6.0);
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut buf)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("Empty to reset"),
+                                );
+                                resp.request_focus();
+                                if !ime_blocking_enter
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    commit_modal_rename = Some((target, buf.clone()));
+                                    keep_open = false;
+                                } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                    cancel_modal_rename = true;
+                                    keep_open = false;
+                                }
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new("Enter: save (empty to reset)   Esc: cancel")
+                                        .small()
+                                        .color(pal.muted),
+                                );
+                            });
+                        if keep_open {
+                            rename_modal = Some((target, buf));
+                        }
+                    }
 
                     if go_to_open {
                         egui::Window::new("go_to_modal")
@@ -4341,11 +4494,23 @@ impl ApplicationHandler<UserEvent> for App {
                                                         } else {
                                                             ""
                                                         };
+                                                        let tab_label = item
+                                                            .tab_name
+                                                            .as_deref()
+                                                            .map(str::to_string)
+                                                            .unwrap_or_else(|| {
+                                                                format!("Tab {}", item.tab_idx + 1)
+                                                            });
+                                                        let pane_label = match &item.pane_name {
+                                                            Some(name) => format!(
+                                                                "{name} (Pane {})",
+                                                                item.pane_id
+                                                            ),
+                                                            None => format!("Pane {}", item.pane_id),
+                                                        };
                                                         ui.label(
                                                             egui::RichText::new(format!(
-                                                                "{marker} Tab {}  ·  Pane {}{focus_tag}",
-                                                                item.tab_idx + 1,
-                                                                item.pane_id
+                                                                "{marker} {tab_label}  ·  {pane_label}{focus_tag}",
                                                             ))
                                                             .monospace()
                                                             .size(13.0)
@@ -4401,6 +4566,8 @@ impl ApplicationHandler<UserEvent> for App {
                                     ("New Tab", kb_snapshot.new_tab.clone()),
                                     ("Next Tab", kb_snapshot.next_tab.clone()),
                                     ("Prev Tab", kb_snapshot.prev_tab.clone()),
+                                    ("Rename Tab", kb_snapshot.rename_tab.clone()),
+                                    ("Rename Pane", kb_snapshot.rename_pane.clone()),
                                     ("New Workspace", kb_snapshot.new_workspace.clone()),
                                     ("Split Right", kb_snapshot.split_right.clone()),
                                     ("Split Down", kb_snapshot.split_down.clone()),
@@ -4607,6 +4774,50 @@ impl ApplicationHandler<UserEvent> for App {
                     need_redraw = true;
                 }
                 self.rename_buf = rename_buf;
+                self.rename_modal = rename_modal;
+                if cancel_modal_rename {
+                    self.rename_modal = None;
+                    need_redraw = true;
+                }
+                if let Some((target, new_name)) = commit_modal_rename {
+                    match target {
+                        RenameTarget::Tab { ws_idx, tab_idx } => {
+                            if self.config.features.multiplexer_mode {
+                                self.send_mux_action(MuxRequest::RenameTab {
+                                    ws_idx,
+                                    tab_idx,
+                                    name: new_name,
+                                });
+                            } else {
+                                self.manager.rename_tab(ws_idx, tab_idx, new_name);
+                            }
+                        }
+                        RenameTarget::Pane(pane_id) => {
+                            if self.config.features.multiplexer_mode {
+                                self.send_mux_action(MuxRequest::RenamePane {
+                                    pane_id,
+                                    name: new_name,
+                                });
+                            } else {
+                                self.manager.rename_pane(pane_id, new_name);
+                            }
+                        }
+                    }
+                    self.rename_modal = None;
+                    need_redraw = true;
+                }
+                if let Some(tab_idx) = start_tab_rename {
+                    let ws_idx = self.manager.active_workspace;
+                    let current = self
+                        .manager
+                        .workspaces
+                        .get(ws_idx)
+                        .and_then(|ws| ws.tabs.get(tab_idx))
+                        .and_then(|t| t.name.clone())
+                        .unwrap_or_default();
+                    self.rename_modal = Some((RenameTarget::Tab { ws_idx, tab_idx }, current));
+                    need_redraw = true;
+                }
                 if cancel_rename {
                     self.renaming_workspace_idx = None;
                     need_redraw = true;
@@ -5518,6 +5729,9 @@ fn render_grid_snapshot(
             if ch == ' ' || ch == '\0' {
                 continue;
             }
+            if pos.x >= rect.x + rect.width || pos.y >= rect.y + rect.height {
+                continue;
+            }
             if is_box_drawing_char(ch) && draw_box_drawing(painter, ch, cell_rect, fg_color) {
                 continue;
             }
@@ -5689,12 +5903,20 @@ fn render_ime_preedit(
     Rect::from_min_size(Pos2::new(ime_x, cy), Vec2::new(char_w, row_h))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenameTarget {
+    Tab { ws_idx: usize, tab_idx: usize },
+    Pane(PaneId),
+}
+
 #[derive(Debug, Clone)]
 struct GoToItem {
     ws_idx: usize,
     ws_name: String,
     tab_idx: usize,
+    tab_name: Option<String>,
     pane_id: PaneId,
+    pane_name: Option<String>,
     is_focused: bool,
 }
 
@@ -5704,9 +5926,17 @@ fn filtered_go_to_items(manager: &WorkspaceManager, query: &str) -> Vec<GoToItem
     for (ws_idx, ws) in manager.workspaces.iter().enumerate() {
         for (tab_idx, tab) in ws.tabs.iter().enumerate() {
             for pane_id in tab.all_panes() {
+                let pane_name = manager.pane_name(pane_id).map(str::to_string);
                 if !q.is_empty() {
-                    let hay =
-                        format!("{} tab {} pane {}", ws.name, tab_idx + 1, pane_id).to_lowercase();
+                    let hay = format!(
+                        "{} tab {} {} pane {} {}",
+                        ws.name,
+                        tab_idx + 1,
+                        tab.name.as_deref().unwrap_or(""),
+                        pane_id,
+                        pane_name.as_deref().unwrap_or(""),
+                    )
+                    .to_lowercase();
                     if !hay.contains(&q) {
                         continue;
                     }
@@ -5715,7 +5945,9 @@ fn filtered_go_to_items(manager: &WorkspaceManager, query: &str) -> Vec<GoToItem
                     ws_idx,
                     ws_name: ws.name.clone(),
                     tab_idx,
+                    tab_name: tab.name.clone(),
                     pane_id,
+                    pane_name,
                     is_focused: ws_idx == manager.active_workspace
                         && tab_idx == ws.active_tab
                         && pane_id == tab.focused_pane,
@@ -5727,8 +5959,6 @@ fn filtered_go_to_items(manager: &WorkspaceManager, query: &str) -> Vec<GoToItem
 }
 
 struct TermTextCallback {
-    screen_size_points: [f32; 2],
-    scale_factor: f32,
     font_size: f32,
     row_h: f32,
     cells: Vec<DrawGlyphCell>,
@@ -5739,16 +5969,21 @@ impl egui_wgpu::CallbackTrait for TermTextCallback {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        screen_descriptor: &egui_wgpu::ScreenDescriptor,
         _egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
+        let scale = screen_descriptor.pixels_per_point.max(1.0);
+        let screen_size_points = [
+            screen_descriptor.size_in_pixels[0] as f32 / scale,
+            screen_descriptor.size_in_pixels[1] as f32 / scale,
+        ];
         if let Some(renderer) = callback_resources.get_mut::<TermTextRenderer>() {
             renderer.prepare_frame(
                 device,
                 queue,
-                self.screen_size_points,
-                self.scale_factor,
+                screen_size_points,
+                scale,
                 self.font_size,
                 self.row_h,
                 &self.cells,
@@ -5759,10 +5994,26 @@ impl egui_wgpu::CallbackTrait for TermTextCallback {
 
     fn paint(
         &self,
-        _info: egui::PaintCallbackInfo,
+        info: egui::PaintCallbackInfo,
         render_pass: &mut wgpu::RenderPass<'static>,
         callback_resources: &egui_wgpu::CallbackResources,
     ) {
+        let clip = info.clip_rect_in_pixels();
+        if clip.width_px <= 0 || clip.height_px <= 0 {
+            return;
+        }
+        // egui_wgpu が viewport を panel_rect に狭めるため、全画面論理座標系と一致するよう戻す
+        let full_w = info.screen_size_px[0] as f32;
+        let full_h = info.screen_size_px[1] as f32;
+        if full_w > 0.0 && full_h > 0.0 {
+            render_pass.set_viewport(0.0, 0.0, full_w, full_h, 0.0, 1.0);
+        }
+        render_pass.set_scissor_rect(
+            clip.left_px.max(0) as u32,
+            clip.top_px.max(0) as u32,
+            clip.width_px as u32,
+            clip.height_px as u32,
+        );
         if let Some(renderer) = callback_resources.get::<TermTextRenderer>() {
             renderer.paint_last(render_pass);
         }
@@ -6537,6 +6788,8 @@ fn print_cli_help() {
   new-tab                           Create a new tab
   new-space [name]                  Create a new space (workspace)
   focus <pane_id>                   Focus a pane
+  rename-tab <name>                 Rename the active tab (empty to reset)
+  rename-pane <pane_id> <name>      Rename a pane (empty to reset)
   kill-pane <pane_id>               Close a pane
   kill-space <idx_or_name>          Close a space (except Master Space)
   theme [list]                      Pick a theme with live preview (plain list when piped)
@@ -6648,9 +6901,14 @@ fn run_cli_subcommand(args: &[String], rt: &tokio::runtime::Runtime) -> Option<i
                 Ok(MuxResponse::Panes { panes }) => {
                     for p in panes {
                         let mark = if p.focused { " *" } else { "" };
+                        let name_suffix = p
+                            .name
+                            .as_deref()
+                            .map(|n| format!(" ({n})"))
+                            .unwrap_or_default();
                         println!(
-                            "[{}] {} / Tab {}{}",
-                            p.pane_id, p.workspace, p.tab_index, mark
+                            "[{}] {} / Tab {}{}{}",
+                            p.pane_id, p.workspace, p.tab_index, name_suffix, mark
                         );
                     }
                     Some(0)
@@ -6826,6 +7084,49 @@ fn run_cli_subcommand(args: &[String], rt: &tokio::runtime::Runtime) -> Option<i
                 &MuxRequest::FocusPane { pane_id },
                 rt,
                 &format!("focused pane {pane_id}"),
+            ))
+        }
+        ("rename-tab", _) => {
+            let name = args.get(2).cloned().unwrap_or_default();
+            match send_ipc_with_wsl_fallback(args, &MuxRequest::ListSpaces, rt) {
+                Ok(MuxResponse::Spaces { spaces }) => {
+                    let ws_idx = spaces.iter().position(|s| s.active).unwrap_or(0);
+                    Some(send_cli_action_ok(
+                        args,
+                        &MuxRequest::RenameTab {
+                            ws_idx,
+                            tab_idx: 0,
+                            name,
+                        },
+                        rt,
+                        "renamed tab",
+                    ))
+                }
+                Ok(other) => {
+                    eprintln!("unexpected response: {other:?}");
+                    Some(1)
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    Some(1)
+                }
+            }
+        }
+        ("rename-pane", _) => {
+            let Some(pane_str) = args.get(2) else {
+                eprintln!("usage: conductty rename-pane <pane_id> <name>");
+                return Some(2);
+            };
+            let Ok(pane_id) = pane_str.parse::<PaneId>() else {
+                eprintln!("invalid pane_id: {pane_str}");
+                return Some(2);
+            };
+            let name = args.get(3).cloned().unwrap_or_default();
+            Some(send_cli_action_ok(
+                args,
+                &MuxRequest::RenamePane { pane_id, name },
+                rt,
+                &format!("renamed pane {pane_id}"),
             ))
         }
         ("kill-pane", _) => {
@@ -7018,6 +7319,9 @@ fn main() {
         left_drawer_selected_idx: 0,
         renaming_workspace_idx: None,
         rename_buf: String::new(),
+        rename_modal: None,
+        ui_ime_composing: false,
+        last_ui_ime_commit: None,
         right_drawer_open,
         active_plugin_idx: 0,
         drawer_snapshot: DrawerSnapshot::default(),

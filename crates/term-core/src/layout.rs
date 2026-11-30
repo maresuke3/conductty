@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 pub type PaneId = u64;
@@ -144,6 +146,58 @@ impl Workspace {
 pub struct WorkspaceManager {
     pub workspaces: Vec<Workspace>,
     pub active_workspace: usize,
+    #[serde(default, with = "serde_pane_names")]
+    pub pane_names: HashMap<PaneId, String>,
+}
+
+mod serde_pane_names {
+    use std::collections::HashMap;
+
+    use serde::de::{MapAccess, Visitor};
+    use serde::ser::SerializeMap;
+    use serde::{Deserializer, Serializer};
+
+    use super::PaneId;
+
+    pub fn serialize<S>(map: &HashMap<PaneId, String>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut s = serializer.serialize_map(Some(map.len()))?;
+        for (k, v) in map {
+            s.serialize_entry(&k.to_string(), v)?;
+        }
+        s.end()
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<HashMap<PaneId, String>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct MapVisitor;
+
+        impl<'de> Visitor<'de> for MapVisitor {
+            type Value = HashMap<PaneId, String>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of pane_id strings to pane names")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = HashMap::new();
+                while let Some((k, v)) = access.next_entry::<String, String>()? {
+                    let id = k.parse::<PaneId>().map_err(serde::de::Error::custom)?;
+                    out.insert(id, v);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_map(MapVisitor)
+    }
 }
 
 impl WorkspaceManager {
@@ -156,6 +210,7 @@ impl WorkspaceManager {
                 active_tab: 0,
             }],
             active_workspace: 0,
+            pane_names: HashMap::new(),
         }
     }
 
@@ -213,6 +268,46 @@ impl WorkspaceManager {
         }
     }
 
+    /// 指定タブの名前を設定する。空文字列を渡すとカスタム名を解除（`None`）する。
+    pub fn rename_tab(&mut self, ws_idx: usize, tab_idx: usize, new_name: String) -> bool {
+        let Some(tab) = self
+            .workspaces
+            .get_mut(ws_idx)
+            .and_then(|ws| ws.tabs.get_mut(tab_idx))
+        else {
+            return false;
+        };
+        let trimmed = new_name.trim();
+        tab.name = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        true
+    }
+
+    /// 指定ペインの名前を設定する。空文字列を渡すとカスタム名を解除する。
+    pub fn rename_pane(&mut self, pane_id: PaneId, new_name: String) -> bool {
+        let exists = self
+            .workspaces
+            .iter()
+            .any(|ws| ws.tabs.iter().any(|t| t.contains_pane(pane_id)));
+        if !exists {
+            return false;
+        }
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            self.pane_names.remove(&pane_id);
+        } else {
+            self.pane_names.insert(pane_id, trimmed.to_string());
+        }
+        true
+    }
+
+    pub fn pane_name(&self, pane_id: PaneId) -> Option<&str> {
+        self.pane_names.get(&pane_id).map(String::as_str)
+    }
+
     /// 指定 Workspace を閉じて配下の全 PaneId を返す（index 0 の Master Space は保護する）。
     pub fn close_workspace(&mut self, idx: usize) -> Vec<PaneId> {
         if idx == 0 || idx >= self.workspaces.len() {
@@ -222,6 +317,9 @@ impl WorkspaceManager {
         let mut panes = Vec::new();
         for tab in &removed.tabs {
             panes.extend(tab.all_panes());
+        }
+        for pid in &panes {
+            self.pane_names.remove(pid);
         }
         if self.active_workspace >= self.workspaces.len() {
             self.active_workspace = self.workspaces.len() - 1;
@@ -246,6 +344,9 @@ impl WorkspaceManager {
         }
         let removed = self.workspaces[ws_idx].tabs.remove(tab_idx);
         let panes = removed.all_panes();
+        for pid in &panes {
+            self.pane_names.remove(pid);
+        }
 
         if self.workspaces[ws_idx].tabs.is_empty() {
             if self.workspaces.len() == 1 {
@@ -264,6 +365,7 @@ impl WorkspaceManager {
     /// 指定ペインが属する Workspace/Tab からペインを閉じる。
     /// アプリ全体で残りペインが無くなったら `false` を返す。
     pub fn close_pane(&mut self, target: PaneId) -> bool {
+        self.pane_names.remove(&target);
         for ws_idx in 0..self.workspaces.len() {
             let mut empty_tab_idx = None;
             for tab_idx in 0..self.workspaces[ws_idx].tabs.len() {
@@ -541,6 +643,20 @@ mod tests {
         let idx = mgr.add_workspace("Dev 1".to_string(), 2);
         assert!(mgr.rename_workspace(idx, "omni-desk".to_string()));
         assert_eq!(mgr.workspaces[idx].name, "omni-desk");
+
+        assert!(mgr.rename_tab(idx, 0, "API Server".to_string()));
+        assert_eq!(
+            mgr.workspaces[idx].tabs[0].name.as_deref(),
+            Some("API Server")
+        );
+        assert!(mgr.rename_tab(idx, 0, "  ".to_string()));
+        assert_eq!(mgr.workspaces[idx].tabs[0].name, None);
+
+        assert!(mgr.rename_pane(2, "Logs".to_string()));
+        assert_eq!(mgr.pane_name(2), Some("Logs"));
+        assert!(mgr.rename_pane(2, "".to_string()));
+        assert_eq!(mgr.pane_name(2), None);
+        assert!(!mgr.rename_pane(999, "Missing".to_string()));
 
         // Master Space (index 0) は削除されない
         assert!(mgr.close_workspace(0).is_empty());

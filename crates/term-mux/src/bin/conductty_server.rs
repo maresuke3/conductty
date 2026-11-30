@@ -148,6 +148,7 @@ impl ServerState {
                                 workspace: ws.name.clone(),
                                 tab_index: t_idx + 1,
                                 focused: pid == focused,
+                                name: self.manager.pane_name(pid).map(str::to_string),
                             });
                         }
                     }
@@ -279,7 +280,10 @@ impl ServerState {
                     }
                     let _ = pane.pty.resize(cols as u16, rows as u16);
                 }
-                MuxResponse::Ok { delivered_to: 1 }
+                MuxResponse::State {
+                    manager: self.manager.clone(),
+                    snapshots: self.collect_snapshots(),
+                }
             }
             MuxRequest::ScrollPane { pane_id, delta } => {
                 if let Some(pane) = self.panes.get(&pane_id) {
@@ -407,6 +411,24 @@ impl ServerState {
             }
             MuxRequest::RenameWorkspace { idx, name } => {
                 self.manager.rename_workspace(idx, name);
+                MuxResponse::State {
+                    manager: self.manager.clone(),
+                    snapshots: self.collect_snapshots(),
+                }
+            }
+            MuxRequest::RenameTab {
+                ws_idx,
+                tab_idx,
+                name,
+            } => {
+                self.manager.rename_tab(ws_idx, tab_idx, name);
+                MuxResponse::State {
+                    manager: self.manager.clone(),
+                    snapshots: self.collect_snapshots(),
+                }
+            }
+            MuxRequest::RenamePane { pane_id, name } => {
+                self.manager.rename_pane(pane_id, name);
                 MuxResponse::State {
                     manager: self.manager.clone(),
                     snapshots: self.collect_snapshots(),

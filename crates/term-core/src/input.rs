@@ -83,6 +83,8 @@ pub enum Action {
     NewTab,
     NextTab,
     PrevTab,
+    RenameTab,
+    RenamePane,
     SplitRight,
     SplitDown,
     ToggleZoom,
@@ -186,6 +188,8 @@ impl KeyBinding {
             "backspace" => KeyCode::Backspace,
             "tab" => KeyCode::Tab,
             "space" => KeyCode::Space,
+            "comma" => KeyCode::Char(','),
+            "period" => KeyCode::Char('.'),
             "backquote" | "`" => KeyCode::Backquote,
             "up" => KeyCode::Up,
             "down" => KeyCode::Down,
@@ -259,6 +263,8 @@ impl InputRouter {
             (&kb.new_tab, Action::NewTab),
             (&kb.next_tab, Action::NextTab),
             (&kb.prev_tab, Action::PrevTab),
+            (&kb.rename_tab, Action::RenameTab),
+            (&kb.rename_pane, Action::RenamePane),
             (&kb.new_workspace, Action::NewWorkspace),
             (&kb.split_right, Action::SplitRight),
             (&kb.split_down, Action::SplitDown),
@@ -1637,6 +1643,48 @@ mod tests {
         assert_eq!(
             router.route(&ctrl_shift_tab, &ctx),
             InputDecision::Execute(Action::PrevTab)
+        );
+    }
+
+    #[test]
+    fn rename_tab_and_pane_prefix_bindings_work() {
+        let mut router = InputRouter::from_config(&AppConfig::default());
+        let ctx = MockCtx { has_right: false };
+        let prefix = KeyEvent {
+            code: KeyCode::Char('b'),
+            mods: mods(true, false, false),
+            left_alt: false,
+            unshifted: None,
+            base_layout: None,
+            kind: KeyEventKind::Press,
+        };
+        let comma = KeyEvent {
+            code: KeyCode::Char(','),
+            mods: mods(false, false, false),
+            left_alt: false,
+            unshifted: None,
+            base_layout: None,
+            kind: KeyEventKind::Press,
+        };
+        let period = KeyEvent {
+            code: KeyCode::Char('.'),
+            mods: mods(false, false, false),
+            left_alt: false,
+            unshifted: None,
+            base_layout: None,
+            kind: KeyEventKind::Press,
+        };
+
+        assert_eq!(router.route(&prefix, &ctx), InputDecision::Ignore);
+        assert_eq!(
+            router.route(&comma, &ctx),
+            InputDecision::Execute(Action::RenameTab)
+        );
+
+        assert_eq!(router.route(&prefix, &ctx), InputDecision::Ignore);
+        assert_eq!(
+            router.route(&period, &ctx),
+            InputDecision::Execute(Action::RenamePane)
         );
     }
 }

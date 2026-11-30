@@ -290,3 +290,43 @@ fn pick_primary_family(font_system: &FontSystem, families: &[String]) -> Option<
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache};
+
+    #[test]
+    fn shapes_and_rasterizes_ascii_and_color_emoji() {
+        let mut fs = FontSystem::new();
+        let mut cache = SwashCache::new();
+        let font_size = 36.0_f32;
+        let metrics = Metrics::new(font_size, 40.0);
+        for sample in ["A", "あ", "🚀", "⚙️"] {
+            let mut buf = Buffer::new(&mut fs, metrics);
+            buf.set_size(None, None);
+            buf.set_text(
+                sample,
+                &Attrs::new().family(Family::Monospace),
+                Shaping::Advanced,
+                None,
+            );
+            buf.shape_until_scroll(&mut fs, false);
+            let mut count = 0;
+            for run in buf.layout_runs() {
+                for g in run.glyphs.iter() {
+                    let phys = g.physical((0.0, run.line_y), 1.0);
+                    if let Some(img) = cache.get_image_uncached(&mut fs, phys.cache_key) {
+                        count += 1;
+                        assert!(
+                            img.placement.width <= 80 && img.placement.height <= 80,
+                            "unexpected glyph size for {sample}: {}x{}",
+                            img.placement.width,
+                            img.placement.height
+                        );
+                    }
+                }
+            }
+            assert!(count > 0, "no glyph rasterized for {sample}");
+        }
+    }
+}

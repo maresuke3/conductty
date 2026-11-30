@@ -190,6 +190,8 @@ pub struct PaneInfo {
     pub workspace: String,
     pub tab_index: usize,
     pub focused: bool,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -272,6 +274,15 @@ pub enum MuxRequest {
     },
     RenameWorkspace {
         idx: usize,
+        name: String,
+    },
+    RenameTab {
+        ws_idx: usize,
+        tab_idx: usize,
+        name: String,
+    },
+    RenamePane {
+        pane_id: PaneId,
         name: String,
     },
     CloseWorkspace {
@@ -449,6 +460,26 @@ mod tests {
 
         // HTTP ヘッダ行など非 JSON 行を拒否する
         assert!(parse_authenticated_request("POST / HTTP/1.1", "secret-token-123").is_err());
+    }
+
+    #[test]
+    fn state_response_with_pane_names_round_trips_through_tagged_json() {
+        let mut manager = WorkspaceManager::new(1);
+        manager.rename_tab(0, 0, "API".to_string());
+        manager.rename_pane(1, "サーバーログ".to_string());
+        let resp = MuxResponse::State {
+            manager,
+            snapshots: Vec::new(),
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        let decoded: MuxResponse = serde_json::from_str(&json).unwrap();
+        match decoded {
+            MuxResponse::State { manager, .. } => {
+                assert_eq!(manager.workspaces[0].tabs[0].name.as_deref(), Some("API"));
+                assert_eq!(manager.pane_name(1), Some("サーバーログ"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[tokio::test]
