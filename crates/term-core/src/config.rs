@@ -880,6 +880,7 @@ pub const THEME_PRESETS: &[&str] = &[
     "Tokyo Night Night",
     "Tokyo Night Storm",
     "Cyberpunk",
+    "Cyberpunk-icy",
     "Dopagaki",
 ];
 
@@ -967,6 +968,26 @@ fn parse_palette_entry(value: &str) -> Option<(usize, [u8; 3])> {
 fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8)
 }
+
+/// Ghostty の Cyberpunk の 16 色
+const CYBERPUNK_ANSI: [[u8; 3]; 16] = [
+    [0x00, 0x00, 0x00], // Black
+    [0xff, 0x70, 0x92], // Red
+    [0x00, 0xfb, 0xac], // Green
+    [0xff, 0xfa, 0x6a], // Yellow
+    [0x00, 0xbf, 0xff], // Blue
+    [0xdf, 0x95, 0xff], // Magenta
+    [0x86, 0xcb, 0xfe], // Cyan
+    [0xff, 0xff, 0xff], // White
+    [0x59, 0x59, 0x59], // Bright Black
+    [0xff, 0x8a, 0xa4], // Bright Red
+    [0x21, 0xf6, 0xbc], // Bright Green
+    [0xff, 0xf7, 0x87], // Bright Yellow
+    [0x1b, 0xcc, 0xfd], // Bright Blue
+    [0xe6, 0xae, 0xfe], // Bright Magenta
+    [0x99, 0xd6, 0xfc], // Bright Cyan
+    [0xff, 0xff, 0xff], // Bright White
+];
 
 /// Ghostty の cyberpunk-icy の 16 色
 const CYBERPUNK_ICY_ANSI: [[u8; 3]; 16] = [
@@ -1139,8 +1160,27 @@ pub fn resolve_theme_preset(name: &str) -> Option<(&'static str, ResolvedTheme)>
                 ..ResolvedTheme::default()
             },
         )),
-        // Ghostty の cyberpunk-icy に合わせる（黒に近い背景・薄紫の文字・シアンの差し色と、16 色）
+        // Ghostty の Cyberpunk に合わせる
         "cyberpunk" => Some(("Cyberpunk", {
+            let bg = [0x33, 0x2a, 0x57];
+            let fg = [0xe5, 0xe5, 0xe5];
+            let mut theme = ResolvedTheme {
+                bg,
+                fg,
+                accent: [0x21, 0xf6, 0xbc],
+                drawer_bg: mix_rgb(bg, [0, 0, 0], 0.3),
+                card_bg: mix_rgb(bg, fg, 0.1),
+                cursor: [0x21, 0xf6, 0xbc],
+                cursor_text: Some([0x99, 0x99, 0x99]),
+                selection_bg: Some([0xc1, 0xde, 0xff]),
+                selection_fg: Some([0x00, 0x00, 0x00]),
+                ..ResolvedTheme::default()
+            };
+            theme.palette[..16].copy_from_slice(&CYBERPUNK_ANSI);
+            theme
+        })),
+        // Ghostty の cyberpunk-icy に合わせる（黒に近い背景・薄紫の文字・シアンの差し色と、16 色）
+        "cyberpunkicy" => Some(("Cyberpunk-icy", {
             let mut theme = ResolvedTheme {
                 bg: [0x0a, 0x0a, 0x0f],
                 fg: [0xd4, 0xb3, 0xf7],
@@ -1446,8 +1486,26 @@ mod tests {
     }
 
     #[test]
-    fn cyberpunk_preset_has_ghostty_cyberpunk_icy_16_colors() {
-        let (_, theme) = resolve_theme_preset("cyberpunk").unwrap();
+    fn cyberpunk_preset_has_ghostty_cyberpunk_colors() {
+        let (name, theme) = resolve_theme_preset("cyberpunk").unwrap();
+        assert_eq!(name, "Cyberpunk");
+        assert_eq!(theme.palette[..16], CYBERPUNK_ANSI);
+        assert_eq!(theme.palette[16..], DEFAULT_PALETTE[16..]);
+        let ghostty = parse_ghostty_theme(
+            "palette = 0=#000000\npalette = 1=#ff7092\npalette = 2=#00fbac\npalette = 3=#fffa6a\n\
+             palette = 4=#00bfff\npalette = 5=#df95ff\npalette = 6=#86cbfe\npalette = 7=#ffffff\n\
+             palette = 8=#595959\npalette = 9=#ff8aa4\npalette = 10=#21f6bc\npalette = 11=#fff787\n\
+             palette = 12=#1bccfd\npalette = 13=#e6aefe\npalette = 14=#99d6fc\npalette = 15=#ffffff\n\
+             background = #332a57\nforeground = #e5e5e5\ncursor-color = #21f6bc\n\
+             cursor-text = #999999\nselection-background = #c1deff\nselection-foreground = #000000\n",
+        );
+        assert_eq!(theme, ghostty);
+    }
+
+    #[test]
+    fn cyberpunk_icy_preset_has_ghostty_cyberpunk_icy_16_colors() {
+        let (name, theme) = resolve_theme_preset("cyberpunk-icy").unwrap();
+        assert_eq!(name, "Cyberpunk-icy");
         assert_eq!(theme.palette[..16], CYBERPUNK_ICY_ANSI);
         assert_eq!(theme.palette[1], [0xff, 0x00, 0x55]);
         // 17 番以降は標準の 256 色のまま
@@ -1713,6 +1771,10 @@ windows_default_prog = ["wsl.exe", "--cd", "~"]
         assert_eq!(
             resolve_theme_preset("cyberpunk").map(|(n, _)| n),
             Some("Cyberpunk")
+        );
+        assert_eq!(
+            resolve_theme_preset("cyberpunk-icy").map(|(n, _)| n),
+            Some("Cyberpunk-icy")
         );
         assert_eq!(
             resolve_theme_preset("dopamine").map(|(n, _)| n),

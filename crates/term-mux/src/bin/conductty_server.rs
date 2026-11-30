@@ -184,9 +184,16 @@ impl ServerState {
                             let Ok(g) = pane.grid.lock() else {
                                 continue;
                             };
-                            let (lines, hash) = snapshot_visible_lines(&g.snapshot());
+                            let snap = g.snapshot();
+                            let (lines, hash) = snapshot_visible_lines(&snap);
                             let prev = self.agent_states.get(&pid);
-                            if let Some(st) = detect_pane_agent(&lines, hash, now_ms, prev) {
+                            if let Some(st) = detect_pane_agent(
+                                &lines,
+                                snap.title.as_deref(),
+                                hash,
+                                now_ms,
+                                prev,
+                            ) {
                                 agents.push(AgentInfo {
                                     pane_id: pid,
                                     workspace: ws.name.clone(),

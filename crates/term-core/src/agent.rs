@@ -11,6 +11,7 @@ pub enum AgentKind {
     Aider,
     Copilot,
     OpenCode,
+    Unknown,
 }
 
 impl AgentKind {
@@ -23,6 +24,7 @@ impl AgentKind {
             Self::Aider => "Aider",
             Self::Copilot => "Copilot",
             Self::OpenCode => "OpenCode",
+            Self::Unknown => "AI Agent",
         }
     }
 }
@@ -126,13 +128,48 @@ fn detect_explicit_agent_kind(lines: &[String]) -> Option<AgentKind> {
     None
 }
 
+fn detect_agent_kind_from_title(title: &str) -> Option<AgentKind> {
+    let lower = title.trim().to_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let first_cmd = lower
+        .split_whitespace()
+        .next()
+        .and_then(|tok| tok.rsplit(['/', '\\']).next())
+        .unwrap_or("");
+
+    if first_cmd == "agy" || first_cmd == "antigravity" || lower.contains("antigravity") {
+        return Some(AgentKind::Antigravity);
+    }
+    if first_cmd == "codex" || lower.contains("openai codex") {
+        return Some(AgentKind::Codex);
+    }
+    if first_cmd == "gemini" || lower.contains("gemini cli") {
+        return Some(AgentKind::GeminiCli);
+    }
+    if first_cmd == "opencode" || lower.contains("opencode cli") {
+        return Some(AgentKind::OpenCode);
+    }
+    if first_cmd == "aider" {
+        return Some(AgentKind::Aider);
+    }
+    if first_cmd == "copilot" || lower.contains("github copilot") {
+        return Some(AgentKind::Copilot);
+    }
+    if first_cmd == "claude" || first_cmd == "claude-code" || lower.contains("claude code") {
+        return Some(AgentKind::ClaudeCode);
+    }
+    None
+}
+
 fn detect_fallback_agent_kind(lines: &[String]) -> Option<AgentKind> {
     let joined = lines.join("\n").to_lowercase();
     if joined.contains("allow for this session")
         || joined.contains("? for shortcuts")
         || joined.contains("esc to interrupt")
     {
-        return Some(AgentKind::ClaudeCode);
+        return Some(AgentKind::Unknown);
     }
     None
 }
@@ -274,6 +311,7 @@ fn has_active_agent_ui(lines: &[String]) -> bool {
 /// Agent が起動していない、または `/quit` 等でシェルプロンプトへ戻った場合は `None` を返す。
 pub fn detect_pane_agent(
     lines: &[String],
+    title: Option<&str>,
     text_hash: u64,
     now_ms: u64,
     prev: Option<&PaneAgentState>,
@@ -318,7 +356,15 @@ pub fn detect_pane_agent(
         return None;
     }
 
+    let active_ui = has_active_agent_ui(active_lines);
     let kind = detect_explicit_agent_kind(active_lines)
+        .or_else(|| {
+            if active_ui {
+                title.and_then(detect_agent_kind_from_title)
+            } else {
+                None
+            }
+        })
         .or_else(|| prev.map(|p| p.kind))
         .or_else(|| detect_fallback_agent_kind(active_lines))?;
 
@@ -419,7 +465,7 @@ mod tests {
             "gemini.md  codex.txt".to_string(),
             "~/work/claude-demo $".to_string(),
         ];
-        assert_eq!(detect_pane_agent(&lines, 10, 1000, None), None);
+        assert_eq!(detect_pane_agent(&lines, None, 10, 1000, None), None);
     }
 
     #[test]
@@ -428,7 +474,7 @@ mod tests {
             "Claude Code v1.0".to_string(),
             "Allow once? [y/n]".to_string(),
         ];
-        let state = detect_pane_agent(&lines, 100, 1000, None).unwrap();
+        let state = detect_pane_agent(&lines, None, 100, 1000, None).unwrap();
         assert_eq!(state.kind, AgentKind::ClaudeCode);
         assert_eq!(state.status, AgentStatus::Ask);
         assert_eq!(state.summary, "Allow once? [y/n]");
@@ -440,7 +486,7 @@ mod tests {
             "OpenAI Codex".to_string(),
             "⠋ Thinking about layout...".to_string(),
         ];
-        let running = detect_pane_agent(&running_lines, 200, 1000, None).unwrap();
+        let running = detect_pane_agent(&running_lines, None, 200, 1000, None).unwrap();
         assert_eq!(running.kind, AgentKind::Codex);
         assert_eq!(running.status, AgentStatus::Running);
 
@@ -451,7 +497,7 @@ mod tests {
             "~/work $".to_string(),
         ];
         assert_eq!(
-            detect_pane_agent(&exited_lines, 201, 5000, Some(&running)),
+            detect_pane_agent(&exited_lines, None, 201, 5000, Some(&running)),
             None
         );
     }
@@ -459,7 +505,7 @@ mod tests {
     #[test]
     fn detects_gemini_waiting_prompt() {
         let lines = vec!["Gemini CLI".to_string(), "> ".to_string()];
-        let state = detect_pane_agent(&lines, 300, 1000, None).unwrap();
+        let state = detect_pane_agent(&lines, None, 300, 1000, None).unwrap();
         assert_eq!(state.kind, AgentKind::GeminiCli);
         assert_eq!(state.status, AgentStatus::Waiting);
     }
@@ -471,7 +517,7 @@ mod tests {
             "│ ❯ fix the bug".to_string(),
             "? for shortcuts   context 45%".to_string(),
         ];
-        let state = detect_pane_agent(&lines, 400, 1000, None).unwrap();
+        let state = detect_pane_agent(&lines, None, 400, 1000, None).unwrap();
         assert_eq!(state.kind, AgentKind::ClaudeCode);
         assert_eq!(state.status, AgentStatus::Waiting);
     }
@@ -483,9 +529,42 @@ mod tests {
             "⠋ Thinking...".to_string(),
             "? for shortcuts".to_string(),
         ];
-        let state = detect_pane_agent(&lines, 500, 1000, None).unwrap();
+        let state = detect_pane_agent(&lines, None, 500, 1000, None).unwrap();
         assert_eq!(state.kind, AgentKind::Antigravity);
         assert_eq!(state.status, AgentStatus::Running);
+    }
+
+    #[test]
+    fn detects_antigravity_from_title_when_banner_scrolled_out() {
+        let lines = vec![
+            "Updated src/main.rs".to_string(),
+            "⠋ Thinking...".to_string(),
+            "? for shortcuts".to_string(),
+        ];
+        let state = detect_pane_agent(&lines, Some("agy"), 550, 1000, None).unwrap();
+        assert_eq!(state.kind, AgentKind::Antigravity);
+        assert_eq!(state.status, AgentStatus::Running);
+    }
+
+    #[test]
+    fn shared_footer_without_explicit_kind_or_title_uses_unknown_instead_of_claude() {
+        let lines = vec![
+            "⠋ Thinking...".to_string(),
+            "? for shortcuts".to_string(),
+        ];
+        let state = detect_pane_agent(&lines, None, 560, 1000, None).unwrap();
+        assert_eq!(state.kind, AgentKind::Unknown);
+        assert_eq!(state.kind.label(), "AI Agent");
+        assert_eq!(state.status, AgentStatus::Running);
+    }
+
+    #[test]
+    fn plain_shell_with_claude_directory_title_is_not_detected_as_agent() {
+        let lines = vec!["ls -la".to_string(), "README.md".to_string()];
+        assert_eq!(
+            detect_pane_agent(&lines, Some("~/work/claude-demo"), 570, 1000, None),
+            None
+        );
     }
 
     #[test]
@@ -494,7 +573,7 @@ mod tests {
             "╭─ codex (gpt-5)".to_string(),
             "100% context left · tab to queue".to_string(),
         ];
-        let initial = detect_pane_agent(&lines, 600, 1000, None).unwrap();
+        let initial = detect_pane_agent(&lines, None, 600, 1000, None).unwrap();
         assert_eq!(initial.kind, AgentKind::Codex);
 
         // バナーがスクロールアウトしても、UI フッターがアクティブなら Codex のまま維持する
@@ -503,7 +582,7 @@ mod tests {
             "› ".to_string(),
             "esc to interrupt".to_string(),
         ];
-        let continued = detect_pane_agent(&scrolled, 601, 2000, Some(&initial)).unwrap();
+        let continued = detect_pane_agent(&scrolled, None, 601, 2000, Some(&initial)).unwrap();
         assert_eq!(continued.kind, AgentKind::Codex);
         assert_eq!(continued.status, AgentStatus::Running);
     }
@@ -512,6 +591,7 @@ mod tests {
     fn keeps_active_agent_across_ask_and_scrolled_output_until_shell_exit() {
         let initial = detect_pane_agent(
             &["Claude Code v1.0".to_string(), "⠋ Thinking...".to_string()],
+            None,
             700,
             1000,
             None,
@@ -525,7 +605,7 @@ mod tests {
             "1. Yes".to_string(),
             "2. No".to_string(),
         ];
-        let ask = detect_pane_agent(&ask_lines, 701, 2000, Some(&initial)).unwrap();
+        let ask = detect_pane_agent(&ask_lines, None, 701, 2000, Some(&initial)).unwrap();
         assert_eq!(ask.kind, AgentKind::ClaudeCode);
         assert_eq!(ask.status, AgentStatus::Ask);
 
@@ -534,7 +614,7 @@ mod tests {
             "Compiling crate v0.1.0".to_string(),
             "Finished dev target".to_string(),
         ];
-        let running = detect_pane_agent(&output_lines, 702, 2500, Some(&ask)).unwrap();
+        let running = detect_pane_agent(&output_lines, None, 702, 2500, Some(&ask)).unwrap();
         assert_eq!(running.kind, AgentKind::ClaudeCode);
         assert_eq!(running.status, AgentStatus::Running);
     }

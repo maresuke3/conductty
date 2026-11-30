@@ -383,6 +383,7 @@ struct App {
     agent_states: HashMap<PaneId, PaneAgentState>,
     agent_scan_start: std::time::Instant,
     last_agent_scan: std::time::Instant,
+    agent_scan_deferred: bool,
     left_drawer_mode: LeftDrawerMode,
     left_drawer_selected_idx: usize,
     renaming_workspace_idx: Option<usize>,
@@ -751,7 +752,7 @@ impl App {
                 MuxResponse::Spaces { spaces }
             }
             MuxRequest::ListAgents => {
-                self.refresh_agent_states();
+                self.refresh_agent_states_inner(true);
                 let mut agents = Vec::new();
                 for ws in &self.manager.workspaces {
                     for (t_idx, tab) in ws.tabs.iter().enumerate() {
@@ -1663,9 +1664,15 @@ impl App {
     }
 
     fn refresh_agent_states(&mut self) {
-        if should_throttle_agent_scan(self.last_agent_scan.elapsed()) {
+        self.refresh_agent_states_inner(false);
+    }
+
+    fn refresh_agent_states_inner(&mut self, force: bool) {
+        if !force && should_throttle_agent_scan(self.last_agent_scan.elapsed()) {
+            self.agent_scan_deferred = true;
             return;
         }
+        self.agent_scan_deferred = false;
         self.last_agent_scan = std::time::Instant::now();
         let now_ms = self.agent_scan_start.elapsed().as_millis() as u64;
         let grace_ms = term_core::agent::AGENT_RUNNING_GRACE.as_millis() as u64;
@@ -1723,7 +1730,9 @@ impl App {
                         continue;
                     };
                     let (lines, hash) = snapshot_visible_lines(&snap);
-                    if let Some(mut detected) = detect_pane_agent(&lines, hash, now_ms, prev) {
+                    if let Some(mut detected) =
+                        detect_pane_agent(&lines, snap.title.as_deref(), hash, now_ms, prev)
+                    {
                         let watching = self.window_focused && pane_id == focused;
                         let became_ask = detected.status == AgentStatus::Ask
                             && prev.is_none_or(|p| p.status != AgentStatus::Ask);
@@ -4705,6 +4714,11 @@ impl ApplicationHandler<UserEvent> for App {
                         need_redraw = true;
                     }
                 }
+                if self.agent_scan_deferred {
+                    let next = self.last_agent_scan + AGENT_SCAN_INTERVAL;
+                    self.pending_redraw_deadline =
+                        Some(self.pending_redraw_deadline.map_or(next, |d| d.min(next)));
+                }
                 // Running は出力停止から AGENT_RUNNING_GRACE 経過で解除されるので、その時刻に 1 回だけ起こす
                 // (+300ms は should_throttle_agent_scan の 250ms に弾かれないための余裕)
                 let grace_ms = term_core::agent::AGENT_RUNNING_GRACE.as_millis() as u64;
@@ -6896,7 +6910,10 @@ fn main() {
         keybind_hints_max_scroll: 0.0,
         agent_states: HashMap::new(),
         agent_scan_start: std::time::Instant::now(),
-        last_agent_scan: std::time::Instant::now(),
+        last_agent_scan: std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now),
+        agent_scan_deferred: false,
         left_drawer_mode,
         left_drawer_selected_idx: 0,
         renaming_workspace_idx: None,
@@ -6962,8 +6979,10 @@ fn should_forward_event_to_egui(is_text_editing: bool, event: &WindowEvent) -> b
         )
 }
 
+const AGENT_SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
 fn should_throttle_agent_scan(elapsed: std::time::Duration) -> bool {
-    elapsed < std::time::Duration::from_millis(250)
+    elapsed < AGENT_SCAN_INTERVAL
 }
 
 #[cfg(test)]
