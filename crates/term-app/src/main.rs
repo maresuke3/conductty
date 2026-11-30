@@ -39,7 +39,7 @@ use term_mux::{
     parse_authenticated_request, read_bounded_line, read_or_create_ipc_token, send_request,
     split_dir_for_spawn,
 };
-use term_render::bg_from_rgb;
+use term_render::{DrawGlyphCell, TermTextRenderer, bg_from_rgb};
 use winit::application::ApplicationHandler;
 use winit::event::{
     ElementState, Ime, KeyEvent as WinitKeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
@@ -144,7 +144,12 @@ struct GpuState {
 }
 
 impl GpuState {
-    fn new(window: Arc<Window>, rt: &tokio::runtime::Runtime, transparent: bool) -> Self {
+    fn new(
+        window: Arc<Window>,
+        rt: &tokio::runtime::Runtime,
+        transparent: bool,
+        families: &[String],
+    ) -> Self {
         let size = window.inner_size();
         let instance_desc = if cfg!(target_os = "windows") && transparent {
             wgpu::InstanceDescriptor {
@@ -220,8 +225,10 @@ impl GpuState {
         };
         surface.configure(&device, &config);
 
-        let egui_renderer =
+        let mut egui_renderer =
             egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
+        let text_renderer = TermTextRenderer::new(&device, format, families, &font_search_dirs());
+        egui_renderer.callback_resources.insert(text_renderer);
 
         Self {
             surface,
@@ -2149,6 +2156,14 @@ impl App {
                 }
                 self.drawer_cache.clear();
                 configure_fonts(&self.egui_ctx, &new_cfg.appearance.font_families);
+                if let Some(gpu) = &mut self.gpu
+                    && let Some(tr) = gpu
+                        .egui_renderer
+                        .callback_resources
+                        .get_mut::<TermTextRenderer>()
+                {
+                    tr.set_families(&new_cfg.appearance.font_families);
+                }
                 apply_theme_visuals(&self.egui_ctx, &self.theme);
                 if let Some(window) = &self.window {
                     win_backdrop::apply(window, new_cfg.appearance.background_opacity);
@@ -2198,7 +2213,12 @@ impl ApplicationHandler<UserEvent> for App {
                 None,
             );
 
-            self.gpu = Some(GpuState::new(window.clone(), &self.rt, transparent));
+            self.gpu = Some(GpuState::new(
+                window.clone(),
+                &self.rt,
+                transparent,
+                &self.config.appearance.font_families,
+            ));
             self.egui_state = Some(egui_state);
             window.set_ime_allowed(true);
             self.window = Some(window);
@@ -3889,6 +3909,7 @@ impl ApplicationHandler<UserEvent> for App {
                                 );
                             }
 
+                            let mut glyph_cells: Vec<DrawGlyphCell> = Vec::new();
                             for (pane_id, rect) in &visible_panes {
                                 let egui_rect = Rect::from_min_size(
                                     Pos2::new(rect.x, rect.y),
@@ -3948,6 +3969,7 @@ impl ApplicationHandler<UserEvent> for App {
                                             &theme,
                                             cursor_look,
                                             hovered_link.as_deref(),
+                                            &mut glyph_cells,
                                         );
                                         if is_focused {
                                             ime_cursor_rect = Some(render_ime_preedit(
@@ -3985,6 +4007,7 @@ impl ApplicationHandler<UserEvent> for App {
                                             &theme,
                                             cursor_look,
                                             hovered_link.as_deref(),
+                                            &mut glyph_cells,
                                         );
                                         if is_focused {
                                             ime_cursor_rect = Some(render_ime_preedit(
@@ -4122,6 +4145,24 @@ impl ApplicationHandler<UserEvent> for App {
                                         Color32::from_rgb(0x1e, 0x20, 0x30),
                                     );
                                 }
+                            }
+
+                            if !glyph_cells.is_empty() {
+                                let screen_rect = ui.ctx().content_rect();
+                                let pixels_per_point = ui.ctx().pixels_per_point();
+                                ui.painter().add(egui_wgpu::Callback::new_paint_callback(
+                                    panel_rect,
+                                    TermTextCallback {
+                                        screen_size_points: [
+                                            screen_rect.width(),
+                                            screen_rect.height(),
+                                        ],
+                                        scale_factor: pixels_per_point,
+                                        font_size,
+                                        row_h,
+                                        cells: glyph_cells,
+                                    },
+                                ));
                             }
 
                             let mut status_parts = Vec::new();
@@ -5353,6 +5394,7 @@ fn render_grid_snapshot(
     theme: &ResolvedTheme,
     cursor: CursorLook,
     hovered_link: Option<&str>,
+    out_glyphs: &mut Vec<DrawGlyphCell>,
 ) {
     let sel_range = selection.map(|(_, a, b)| {
         if (a.1, a.0) <= (b.1, b.0) {
@@ -5479,7 +5521,24 @@ fn render_grid_snapshot(
             if is_box_drawing_char(ch) && draw_box_drawing(painter, ch, cell_rect, fg_color) {
                 continue;
             }
-            draw_cell_text(painter, pos, ch, font_id, fg_color, cell.bold, cell.italic);
+            let text = if let Some(g) = snap.cell_grapheme(cell) {
+                g.to_string()
+            } else {
+                ch.to_string()
+            };
+            let is_wide = snap
+                .cells
+                .get(row_start + col + 1)
+                .is_some_and(|next| next.ch == '\0');
+            out_glyphs.push(DrawGlyphCell {
+                x: pos.x,
+                y: pos.y,
+                text,
+                color: fg_color.to_srgba_unmultiplied(),
+                bold: cell.bold,
+                italic: cell.italic,
+                is_wide,
+            });
         }
     }
 
@@ -5667,30 +5726,45 @@ fn filtered_go_to_items(manager: &WorkspaceManager, query: &str) -> Vec<GoToItem
     items
 }
 
-/// 1 文字を描く。太字のフォントは読み込んでいないため、少しずらして重ねて太く見せる（Ghostty の合成した太字と同じ）
-fn draw_cell_text(
-    painter: &egui::Painter,
-    pos: Pos2,
-    ch: char,
-    font_id: &FontId,
-    color: Color32,
-    bold: bool,
-    italic: bool,
-) {
-    let offsets: &[f32] = if bold { &[0.0, 1.0] } else { &[0.0] };
-    for &dx in offsets {
-        let pos = pos + Vec2::new(dx, 0.0);
-        if italic {
-            let format = egui::TextFormat {
-                font_id: font_id.clone(),
-                color,
-                italics: true,
-                ..Default::default()
-            };
-            let job = egui::text::LayoutJob::single_section(ch.to_string(), format);
-            painter.galley(pos, painter.layout_job(job), color);
-        } else {
-            painter.text(pos, egui::Align2::LEFT_TOP, ch, font_id.clone(), color);
+struct TermTextCallback {
+    screen_size_points: [f32; 2],
+    scale_factor: f32,
+    font_size: f32,
+    row_h: f32,
+    cells: Vec<DrawGlyphCell>,
+}
+
+impl egui_wgpu::CallbackTrait for TermTextCallback {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        _egui_encoder: &mut wgpu::CommandEncoder,
+        callback_resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if let Some(renderer) = callback_resources.get_mut::<TermTextRenderer>() {
+            renderer.prepare_frame(
+                device,
+                queue,
+                self.screen_size_points,
+                self.scale_factor,
+                self.font_size,
+                self.row_h,
+                &self.cells,
+            );
+        }
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        callback_resources: &egui_wgpu::CallbackResources,
+    ) {
+        if let Some(renderer) = callback_resources.get::<TermTextRenderer>() {
+            renderer.paint_last(render_pass);
         }
     }
 }

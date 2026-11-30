@@ -71,8 +71,12 @@ pub fn snapshot_visible_lines(snap: &GridSnapshot) -> (Vec<String>, u64) {
         }
         let mut s = String::with_capacity(snap.cols);
         for cell in &snap.cells[start..end] {
-            let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
-            s.push(ch);
+            if let Some(g) = snap.cell_grapheme(cell) {
+                s.push_str(g);
+            } else {
+                let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
+                s.push(ch);
+            }
         }
         let trimmed = s.trim_end();
         if !trimmed.is_empty() {

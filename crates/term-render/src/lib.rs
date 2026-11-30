@@ -1,4 +1,10 @@
-fn srgb_to_linear(c: u8) -> f64 {
+mod atlas;
+mod pipeline;
+pub mod text;
+
+pub use text::{DrawGlyphCell, TermTextRenderer};
+
+pub(crate) fn srgb_to_linear(c: u8) -> f64 {
     let s = c as f64 / 255.0;
     if s <= 0.04045 {
         s / 12.92

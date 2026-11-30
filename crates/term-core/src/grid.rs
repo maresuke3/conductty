@@ -83,6 +83,9 @@ pub struct Cell {
     /// NOTE: プロンプト間の移動は grid の中で済むので、server からアプリへは送らない
     #[serde(skip)]
     pub semantic: Semantic,
+    /// 結合文字・異体字セレクタ・ZWJ 等を含むセルの拡張文字列番号 (1 始まり、0 は単一 ch のみ)
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub grapheme_id: u32,
 }
 
 /// シェル連携 (OSC 133) でのセルの役割
@@ -113,6 +116,7 @@ impl Default for Cell {
             overline: false,
             link: None,
             semantic: Semantic::Output,
+            grapheme_id: 0,
         }
     }
 }
@@ -143,6 +147,9 @@ pub struct GridSnapshot {
     /// 画面に出ているセルが指す OSC 8 のリンク（cells の link はこの番号）
     #[serde(default)]
     pub links: Vec<String>,
+    /// 画面に出ているセルが指す結合文字列（cells の grapheme_id は 1 始まりの番号）
+    #[serde(default)]
+    pub graphemes: Vec<String>,
     /// OSC 52 でクリップボードに書くよう頼まれた最後の文字列と、その通し番号
     #[serde(default)]
     pub clipboard_write: Option<(u64, String)>,
@@ -155,23 +162,41 @@ pub struct GridSnapshot {
 }
 
 impl GridSnapshot {
+    /// セルが結合文字等を含む場合はその文字列、単一文字の場合は `None` を返す。
+    pub fn cell_grapheme(&self, cell: &Cell) -> Option<&str> {
+        if cell.grapheme_id == 0 {
+            None
+        } else {
+            self.graphemes
+                .get(cell.grapheme_id as usize - 1)
+                .map(String::as_str)
+        }
+    }
+
     /// スナップショットの選択範囲 `(start_col, start_row)..=(end_col, end_row)` の文字列を抽出する。
     pub fn extract_text(&self, a: (usize, usize), b: (usize, usize)) -> String {
-        extract_text_with(self.cols, self.rows, a, b, |col, row| {
-            self.cells.get(row * self.cols + col)
-        })
+        extract_text_with(
+            self.cols,
+            self.rows,
+            a,
+            b,
+            |col, row| self.cells.get(row * self.cols + col),
+            |cell| self.cell_grapheme(cell),
+        )
     }
 }
 
-fn extract_text_with<'a, F>(
+fn extract_text_with<'a, F, G>(
     cols: usize,
     rows: usize,
     a: (usize, usize),
     b: (usize, usize),
     cell_at: F,
+    grapheme_at: G,
 ) -> String
 where
     F: Fn(usize, usize) -> Option<&'a Cell>,
+    G: Fn(&Cell) -> Option<&'a str>,
 {
     let ((sc, sr), (ec, er)) = if (a.1, a.0) <= (b.1, b.0) {
         (a, b)
@@ -191,7 +216,11 @@ where
             if let Some(cell) = cell_at(col, row)
                 && cell.ch != '\0'
             {
-                line.push(cell.ch);
+                if let Some(g) = grapheme_at(cell) {
+                    line.push_str(g);
+                } else {
+                    line.push(cell.ch);
+                }
             }
         }
         lines.push(line.trim_end().to_string());
@@ -500,6 +529,10 @@ pub struct TerminalGrid {
     /// OSC 8 のリンクの URI（セルの link はこの番号）と、同じ URI を探すための表
     pub links: Vec<String>,
     link_ids: HashMap<String, u32>,
+    /// 結合文字・異体字セレクタ・ZWJ 等を含むセルの拡張文字列（1 始まり、grapheme_id - 1）
+    pub graphemes: Vec<String>,
+    grapheme_ids: HashMap<String, u32>,
+    last_cell_pos: Option<(usize, usize)>,
     /// OSC 52 でクリップボードに書くよう頼まれた最後の文字列と、その通し番号
     pub clipboard_write: Option<(u64, String)>,
     clipboard_seq: u64,
@@ -558,6 +591,9 @@ impl TerminalGrid {
             cwd: None,
             links: Vec::new(),
             link_ids: HashMap::new(),
+            graphemes: Vec::new(),
+            grapheme_ids: HashMap::new(),
+            last_cell_pos: None,
             clipboard_write: None,
             clipboard_seq: 0,
             bell_seq: 0,
@@ -628,6 +664,8 @@ impl TerminalGrid {
         // NOTE: server から毎回送るため、リンクは画面に出ているセルが指すものだけを番号を振り直して入れる
         let mut links = Vec::new();
         let mut renumber = HashMap::new();
+        let mut graphemes = Vec::new();
+        let mut renumber_graphemes = HashMap::new();
         for row in 0..self.rows {
             for col in 0..self.cols {
                 let mut cell = self.visible_cell(col, row).copied().unwrap_or_default();
@@ -638,6 +676,18 @@ impl TerminalGrid {
                             links.len() as u32 - 1
                         })
                     });
+                }
+                if cell.grapheme_id > 0 {
+                    cell.grapheme_id = self
+                        .graphemes
+                        .get(cell.grapheme_id as usize - 1)
+                        .map(|g| {
+                            *renumber_graphemes.entry(cell.grapheme_id).or_insert_with(|| {
+                                graphemes.push(g.clone());
+                                graphemes.len() as u32
+                            })
+                        })
+                        .unwrap_or(0);
                 }
                 cells.push(cell);
             }
@@ -657,6 +707,7 @@ impl TerminalGrid {
             title: self.title.clone(),
             cwd: self.cwd.clone(),
             links,
+            graphemes,
             clipboard_write: self.clipboard_write.clone(),
             bell_seq: self.bell_seq,
             notification: self.notification.clone(),
@@ -1062,9 +1113,22 @@ impl TerminalGrid {
 
     /// 選択範囲 `(start_col, start_row)..=(end_col, end_row)` の文字列を抽出する。
     pub fn extract_text(&self, a: (usize, usize), b: (usize, usize)) -> String {
-        extract_text_with(self.cols, self.rows, a, b, |col, row| {
-            self.visible_cell(col, row)
-        })
+        extract_text_with(
+            self.cols,
+            self.rows,
+            a,
+            b,
+            |col, row| self.visible_cell(col, row),
+            |cell| {
+                if cell.grapheme_id == 0 {
+                    None
+                } else {
+                    self.graphemes
+                        .get(cell.grapheme_id as usize - 1)
+                        .map(String::as_str)
+                }
+            },
+        )
     }
 
     pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
@@ -1387,19 +1451,33 @@ impl TerminalGrid {
     }
 }
 
+fn is_grapheme_attach(c: char) -> bool {
+    let cp = c as u32;
+    (0x0300..=0x036f).contains(&cp)
+        || (0x1ab0..=0x1aff).contains(&cp)
+        || (0x1dc0..=0x1dff).contains(&cp)
+        || (0x200c..=0x200d).contains(&cp)
+        || (0x20d0..=0x20ff).contains(&cp)
+        || cp == 0x20e3
+        || (0xfe00..=0xfe0f).contains(&cp)
+        || (0xfe20..=0xfe2f).contains(&cp)
+        || (0x1f3fb..=0x1f3ff).contains(&cp)
+        || (0xe0020..=0xe007f).contains(&cp)
+        || (0xe0100..=0xe01ef).contains(&cp)
+}
+
+fn is_regional_indicator(c: char) -> bool {
+    (0x1f1e6..=0x1f1ff).contains(&(c as u32))
+}
+
 fn char_display_width(c: char) -> usize {
     let cp = c as u32;
     // 制御文字・ゼロ幅文字・結合文字
     if cp < 0x20
         || (0x7f..=0x9f).contains(&cp)
-        || (0x0300..=0x036f).contains(&cp)
-        || (0x1ab0..=0x1aff).contains(&cp)
-        || (0x1dc0..=0x1dff).contains(&cp)
         || (0x200b..=0x200f).contains(&cp)
-        || (0x20d0..=0x20ff).contains(&cp)
-        || (0xfe00..=0xfe0f).contains(&cp)
-        || (0xfe20..=0xfe2f).contains(&cp)
         || cp == 0xfeff
+        || is_grapheme_attach(c)
     {
         return 0;
     }
@@ -1418,16 +1496,107 @@ fn char_display_width(c: char) -> usize {
         || (0xfe30..=0xfe6f).contains(&cp)
         || (0xff00..=0xff60).contains(&cp)
         || (0xffe0..=0xffe6).contains(&cp)
+        || (0x1f1e6..=0x1f1ff).contains(&cp)
         || (0x1f300..=0x1f9ff).contains(&cp)
         || (0x1fa00..=0x1faff).contains(&cp)
         || (0x20000..=0x3fffd).contains(&cp);
     if is_wide { 2 } else { 1 }
 }
 
+impl TerminalGrid {
+    fn intern_grapheme(&mut self, s: &str) -> u32 {
+        if let Some(&id) = self.grapheme_ids.get(s) {
+            return id;
+        }
+        let id = self.graphemes.len() as u32 + 1;
+        self.graphemes.push(s.to_string());
+        self.grapheme_ids.insert(s.to_string(), id);
+        id
+    }
+
+    fn cell_grapheme_str(&self, cell: &Cell) -> Option<&str> {
+        if cell.grapheme_id == 0 {
+            None
+        } else {
+            self.graphemes
+                .get(cell.grapheme_id as usize - 1)
+                .map(String::as_str)
+        }
+    }
+
+    /// 直前に印字したセルへ結合文字 / 異体字セレクタ / ZWJ 後続絵文字を結合する。
+    fn try_attach_to_last_cell(&mut self, c: char) -> bool {
+        let Some((row, col)) = self.last_cell_pos else {
+            return false;
+        };
+        if row != self.cursor_row {
+            return false;
+        }
+        let idx = row * self.cols + col;
+        let Some(cell) = self.cells.get(idx).copied() else {
+            return false;
+        };
+        if cell.ch == ' ' || cell.ch == '\0' {
+            return false;
+        }
+        let current = self.cell_grapheme_str(&cell);
+        let should_attach = if is_grapheme_attach(c) {
+            true
+        } else if let Some(g) = current {
+            g.ends_with('\u{200d}')
+                || (is_regional_indicator(c)
+                    && g.chars().count() == 1
+                    && g.chars().next().is_some_and(is_regional_indicator))
+        } else {
+            is_regional_indicator(c) && is_regional_indicator(cell.ch)
+        };
+        if !should_attach {
+            return false;
+        }
+
+        let mut next_str = match current {
+            Some(g) => g.to_string(),
+            None => cell.ch.to_string(),
+        };
+        next_str.push(c);
+        let new_id = self.intern_grapheme(&next_str);
+        if let Some(target) = self.cells.get_mut(idx) {
+            target.grapheme_id = new_id;
+        }
+
+        // U+FE0F (Emoji Presentation) が幅 1 の文字に付いた場合、右隣が空いていれば幅 2 に拡張する
+        if c == '\u{fe0f}'
+            && col + 1 < self.cols
+            && self.cursor_col == col + 1
+            && self.cells.get(idx + 1).is_some_and(|n| n.ch != '\0')
+        {
+            if self.insert_mode {
+                self.insert_blanks(1);
+            }
+            if let Some(cont) = self.cells.get_mut(idx + 1) {
+                *cont = Cell {
+                    ch: '\0',
+                    ..self.pen
+                };
+            }
+            if col + 2 >= self.cols {
+                self.cursor_col = self.cols - 1;
+                self.pending_wrap = self.autowrap;
+            } else {
+                self.cursor_col = col + 2;
+            }
+        }
+        true
+    }
+}
+
 impl Perform for TerminalGrid {
     fn print(&mut self, c: char) {
         self.last_printed = Some(c);
         let c = self.charsets[self.active_charset].map(c);
+        if self.try_attach_to_last_cell(c) {
+            return;
+        }
         let width = char_display_width(c);
         if width == 0 {
             return;
@@ -1454,10 +1623,12 @@ impl Perform for TerminalGrid {
             self.insert_blanks(width);
         }
         self.clear_wide_overlap(self.cursor_row, self.cursor_col);
+        let written_col = self.cursor_col;
         let idx = self.cursor_row * self.cols + self.cursor_col;
         if let Some(cell) = self.cells.get_mut(idx) {
             *cell = Cell { ch: c, ..self.pen };
         }
+        self.last_cell_pos = Some((self.cursor_row, written_col));
 
         if width == 2 && self.cursor_col + 1 < self.cols {
             self.clear_wide_overlap(self.cursor_row, self.cursor_col + 1);
@@ -2530,5 +2701,20 @@ mod tests {
         assert_eq!(grid.scroll_offset, 0);
         grid.scroll_up(1);
         assert_eq!(grid.scroll_offset, 0);
+    }
+
+    #[test]
+    fn preserves_emoji_variation_selector_zwj_and_flags() {
+        let mut grid = TerminalGrid::new(20, 2);
+        grid.feed_bytes("⚙️👨\u{200d}💻🇯🇵A".as_bytes());
+        let snap = grid.snapshot();
+        assert_eq!(snap.cell_grapheme(&snap.cells[0]), Some("⚙️"));
+        assert_eq!(snap.cells[1].ch, '\0');
+        assert_eq!(snap.cell_grapheme(&snap.cells[2]), Some("👨\u{200d}💻"));
+        assert_eq!(snap.cells[3].ch, '\0');
+        assert_eq!(snap.cell_grapheme(&snap.cells[4]), Some("🇯🇵"));
+        assert_eq!(snap.cells[5].ch, '\0');
+        assert_eq!(snap.cells[6].ch, 'A');
+        assert_eq!(snap.extract_text((0, 0), (6, 0)), "⚙️👨\u{200d}💻🇯🇵A");
     }
 }
