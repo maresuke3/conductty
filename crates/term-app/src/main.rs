@@ -1427,7 +1427,7 @@ impl App {
         );
         match action {
             MouseAction::Press if is_button => {
-                self.manager.active_tab_mut().focused_pane = pane_id;
+                self.focus_pane(pane_id);
                 self.mouse_button_down = Some(button);
             }
             MouseAction::Release => self.mouse_button_down = None,
@@ -1603,6 +1603,14 @@ impl App {
         {
             self.manager = manager;
             self.mux_snapshots = snapshots.into_iter().collect();
+        }
+    }
+
+    fn focus_pane(&mut self, pane_id: PaneId) {
+        let prev = self.manager.active_tab().focused_pane;
+        self.manager.active_tab_mut().focused_pane = pane_id;
+        if self.config.features.multiplexer_mode && prev != pane_id {
+            self.send_mux_action(MuxRequest::FocusPane { pane_id });
         }
     }
 
@@ -2512,7 +2520,7 @@ impl ApplicationHandler<UserEvent> for App {
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) => {
                         if let Some((pane_id, col, row)) = self.hit_test_cell(self.cursor_pos) {
-                            self.manager.active_tab_mut().focused_pane = pane_id;
+                            self.focus_pane(pane_id);
                             self.selection = Some((pane_id, (col, row), (col, row)));
                             self.selecting = true;
                             if let Some(window) = &self.window {
@@ -3164,14 +3172,17 @@ impl ApplicationHandler<UserEvent> for App {
                                             Stroke::NONE
                                         };
 
-                                        egui::Frame::new()
+                                        let mut child_interacted = false;
+                                        let card_resp = egui::Frame::new()
                                             .fill(fill)
                                             .stroke(stroke)
                                             .corner_radius(4.0)
                                             .inner_margin(8.0)
                                             .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
                                                 let prefix = if is_master { "★ " } else { "" };
                                                 if renaming_idx == Some(idx) {
+                                                    child_interacted = true;
                                                     let resp = ui.add(
                                                         egui::TextEdit::singleline(&mut rename_buf)
                                                             .desired_width(f32::INFINITY),
@@ -3190,31 +3201,35 @@ impl ApplicationHandler<UserEvent> for App {
                                                     }
                                                 } else {
                                                     ui.horizontal(|ui| {
-                                                        if ui
-                                                            .selectable_label(
-                                                                is_active,
-                                                                egui::RichText::new(format!(
-                                                                    "{prefix}{name}"
-                                                                ))
-                                                                .strong()
-                                                                .color(accent),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            switch_ws_target = Some(idx);
-                                                        }
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "{prefix}{name}"
+                                                            ))
+                                                            .strong()
+                                                            .color(accent),
+                                                        );
                                                         ui.with_layout(
                                                             egui::Layout::right_to_left(
                                                                 egui::Align::Center,
                                                             ),
                                                             |ui| {
-                                                                if !is_master
-                                                                    && ui.small_button("x").clicked()
-                                                                {
-                                                                    close_ws_idx = Some(idx);
+                                                                if !is_master {
+                                                                    let close_resp =
+                                                                        ui.small_button("x");
+                                                                    if close_resp.contains_pointer()
+                                                                    {
+                                                                        child_interacted = true;
+                                                                    }
+                                                                    if close_resp.clicked() {
+                                                                        close_ws_idx = Some(idx);
+                                                                    }
                                                                 }
-                                                                if ui.small_button("Edit").clicked()
-                                                                {
+                                                                let edit_resp =
+                                                                    ui.small_button("Edit");
+                                                                if edit_resp.contains_pointer() {
+                                                                    child_interacted = true;
+                                                                }
+                                                                if edit_resp.clicked() {
                                                                     start_rename_idx = Some(idx);
                                                                 }
                                                             },
@@ -3235,20 +3250,31 @@ impl ApplicationHandler<UserEvent> for App {
                                                         for t_idx in 0..*tab_count {
                                                             let t_active =
                                                                 is_active && t_idx == *active_t;
-                                                            if ui
-                                                                .selectable_label(
-                                                                    t_active,
-                                                                    format!("Tab {}", t_idx + 1),
-                                                                )
-                                                                .clicked()
-                                                            {
+                                                            let tab_resp = ui.selectable_label(
+                                                                t_active,
+                                                                format!("Tab {}", t_idx + 1),
+                                                            );
+                                                            if tab_resp.contains_pointer() {
+                                                                child_interacted = true;
+                                                            }
+                                                            if tab_resp.clicked() {
                                                                 switch_tab_target =
                                                                     Some((idx, t_idx));
                                                             }
                                                         }
                                                     });
                                                 }
-                                            });
+                                            })
+                                            .response;
+                                        if renaming_idx != Some(idx)
+                                            && !child_interacted
+                                            && card_resp
+                                                .interact(egui::Sense::click())
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                        {
+                                            switch_ws_target = Some(idx);
+                                        }
                                         ui.add_space(4.0);
                                     }
 

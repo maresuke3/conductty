@@ -98,9 +98,6 @@ fn detect_explicit_agent_kind(lines: &[String]) -> Option<AgentKind> {
         || joined.contains("codex cli")
         || joined.contains("codex v")
         || joined.contains("codex (")
-        || joined.contains("context left")
-        || joined.contains("tab to queue")
-        || joined.contains("reasoning effort")
     {
         return Some(AgentKind::Codex);
     }
@@ -119,9 +116,24 @@ fn detect_explicit_agent_kind(lines: &[String]) -> Option<AgentKind> {
     if joined.contains("github copilot") || joined.contains("copilot>") {
         return Some(AgentKind::Copilot);
     }
-    if joined.contains("claude code")
-        || joined.contains("bypass permissions")
+    if joined.contains("claude code") {
+        return Some(AgentKind::ClaudeCode);
+    }
+    None
+}
+
+fn detect_ui_hint_agent_kind(lines: &[String]) -> Option<AgentKind> {
+    let joined = lines.join("\n").to_lowercase();
+    if joined.contains("context left")
+        || joined.contains("tab to queue")
+        || joined.contains("reasoning effort")
+    {
+        return Some(AgentKind::Codex);
+    }
+    if joined.contains("bypass permissions")
         || joined.contains("accept edits on")
+        || joined.contains("plan mode on")
+        || joined.contains("shift+tab to cycle")
     {
         return Some(AgentKind::ClaudeCode);
     }
@@ -168,6 +180,9 @@ fn detect_fallback_agent_kind(lines: &[String]) -> Option<AgentKind> {
     if joined.contains("allow for this session")
         || joined.contains("? for shortcuts")
         || joined.contains("esc to interrupt")
+        || joined.contains("ctrl+c to interrupt")
+        || joined.contains("ctrl+c to cancel")
+        || joined.contains("shift+tab to cycle")
     {
         return Some(AgentKind::Unknown);
     }
@@ -231,7 +246,9 @@ fn is_running_line(raw: &str, lower: &str) -> bool {
         || lower.contains("ctrl+c to cancel")
         || lower.contains("ctrl+c to interrupt")
         || lower.contains("thinking...")
+        || lower.contains("thinking…")
         || lower.contains("working...")
+        || lower.contains("working…")
 }
 
 fn is_done_line(lower: &str) -> bool {
@@ -277,13 +294,16 @@ fn is_shell_prompt(line: &str) -> bool {
 
 fn is_agent_prompt(line: &str) -> bool {
     let t = line.trim();
-    t == ">"
-        || t == "❯"
-        || t.starts_with("> ")
-        || t.starts_with("❯ ")
-        || t.starts_with("codex>")
-        || t.starts_with("aider>")
-        || t.starts_with("gemini>")
+    let stripped = t.trim_start_matches(['│', '┃', ' ']);
+    stripped == ">"
+        || stripped == "❯"
+        || stripped == "›"
+        || stripped.starts_with("> ")
+        || stripped.starts_with("❯ ")
+        || stripped.starts_with("› ")
+        || stripped.starts_with("codex>")
+        || stripped.starts_with("aider>")
+        || stripped.starts_with("gemini>")
 }
 
 fn truncate_summary(s: &str, max_chars: usize) -> String {
@@ -297,13 +317,19 @@ fn truncate_summary(s: &str, max_chars: usize) -> String {
 }
 
 fn has_active_agent_ui(lines: &[String]) -> bool {
-    let tail_start = lines.len().saturating_sub(6);
+    let tail_start = lines.len().saturating_sub(12);
     lines[tail_start..].iter().any(|line| {
         let lower = line.to_lowercase();
         is_ask_line(&lower)
             || is_running_line(line, &lower)
             || is_agent_prompt(line)
             || lower.contains("? for shortcuts")
+            || lower.contains("shift+tab to cycle")
+            || lower.contains("tab to queue")
+            || lower.contains("context left")
+            || lower.contains("accept edits on")
+            || lower.contains("bypass permissions")
+            || lower.contains("plan mode on")
     })
 }
 
@@ -333,8 +359,8 @@ pub fn detect_pane_agent(
             .any(|l| matches!(l.trim(), "/quit" | "/exit"))
             || lower_last.contains("goodbye");
         let returned_to_shell = is_shell_prompt(last)
-            && (prev.is_none()
-                || (!has_active_agent_ui(tail) && !tail.iter().any(|l| contains_tui_box_char(l))));
+            && !has_active_agent_ui(tail)
+            && !tail.iter().any(|l| contains_tui_box_char(l));
         if explicit_exit || returned_to_shell {
             return None;
         }
@@ -366,6 +392,7 @@ pub fn detect_pane_agent(
             }
         })
         .or_else(|| prev.map(|p| p.kind))
+        .or_else(|| detect_ui_hint_agent_kind(active_lines))
         .or_else(|| detect_fallback_agent_kind(active_lines))?;
 
     let last_changed_ms = match prev {
@@ -379,39 +406,19 @@ pub fn detect_pane_agent(
     let mut status = None;
     let mut summary_line: Option<&str> = None;
 
-    // 末尾 3 行でまさにスピナー等が動いているなら、上の行の過去テキストで Ask に誤爆しないよう Running を優先する
-    let bottom_start = active_tail.len().saturating_sub(3);
-    for line in active_tail[bottom_start..].iter().rev() {
+    // 下から順に走査し、より新しい（下にある）Running と Ask のうち先に見つかった方を優先する
+    // （過去の確認プロンプトが上に残っていても、下でタスク実行中なら Running にする）
+    for line in active_tail.iter().rev() {
         let lower = line.to_lowercase();
         if is_running_line(line, &lower) {
             status = Some(AgentStatus::Running);
             summary_line = Some(line.as_str());
             break;
         }
-    }
-
-    if status.is_none() {
-        for line in active_tail.iter().rev() {
-            if is_agent_prompt(line) {
-                continue;
-            }
-            let lower = line.to_lowercase();
-            if is_ask_line(&lower) {
-                status = Some(AgentStatus::Ask);
-                summary_line = Some(line.as_str());
-                break;
-            }
-        }
-    }
-
-    if status.is_none() {
-        for line in active_tail.iter().rev() {
-            let lower = line.to_lowercase();
-            if is_running_line(line, &lower) {
-                status = Some(AgentStatus::Running);
-                summary_line = Some(line.as_str());
-                break;
-            }
+        if !is_agent_prompt(line) && is_ask_line(&lower) {
+            status = Some(AgentStatus::Ask);
+            summary_line = Some(line.as_str());
+            break;
         }
     }
 
@@ -617,5 +624,55 @@ mod tests {
         let running = detect_pane_agent(&output_lines, None, 702, 2500, Some(&ask)).unwrap();
         assert_eq!(running.kind, AgentKind::ClaudeCode);
         assert_eq!(running.status, AgentStatus::Running);
+    }
+
+    #[test]
+    fn detects_claude_and_codex_from_modern_tui_prompts_without_banner() {
+        let claude_lines = vec![
+            "Updated src/main.rs".to_string(),
+            "❯ ".to_string(),
+            "shift+tab to cycle".to_string(),
+        ];
+        let claude = detect_pane_agent(&claude_lines, None, 800, 1000, None).unwrap();
+        assert_eq!(claude.kind, AgentKind::ClaudeCode);
+        assert_eq!(claude.status, AgentStatus::Waiting);
+
+        let codex_lines = vec![
+            "Done.".to_string(),
+            "› ".to_string(),
+        ];
+        let codex = detect_pane_agent(&codex_lines, Some("codex"), 801, 1000, None).unwrap();
+        assert_eq!(codex.kind, AgentKind::Codex);
+        assert_eq!(codex.status, AgentStatus::Waiting);
+    }
+
+    #[test]
+    fn running_below_older_ask_prompt_prefers_running() {
+        let lines = vec![
+            "Claude Code v1.0".to_string(),
+            "Allow once? [y/n]".to_string(),
+            "Yes".to_string(),
+            "Thinking…".to_string(),
+            "────────".to_string(),
+            "❯ ".to_string(),
+            "shift+tab to cycle".to_string(),
+            "? for shortcuts".to_string(),
+        ];
+        let state = detect_pane_agent(&lines, None, 900, 1000, None).unwrap();
+        assert_eq!(state.kind, AgentKind::ClaudeCode);
+        assert_eq!(state.status, AgentStatus::Running);
+    }
+
+    #[test]
+    fn antigravity_with_shared_ui_hints_is_not_overridden_by_codex() {
+        let lines = vec![
+            "Thinking…".to_string(),
+            "100% context left · tab to queue".to_string(),
+        ];
+        let from_title = detect_pane_agent(&lines, Some("agy"), 901, 1000, None).unwrap();
+        assert_eq!(from_title.kind, AgentKind::Antigravity);
+
+        let continued = detect_pane_agent(&lines, None, 902, 1500, Some(&from_title)).unwrap();
+        assert_eq!(continued.kind, AgentKind::Antigravity);
     }
 }
