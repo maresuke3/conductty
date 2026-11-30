@@ -31,6 +31,8 @@ struct ServerState {
     agent_states: HashMap<PaneId, PaneAgentState>,
     started_at: std::time::Instant,
     next_pane_id: PaneId,
+    layout_seq: u64,
+    notify: Arc<tokio::sync::Notify>,
 }
 
 impl ServerState {
@@ -43,6 +45,8 @@ impl ServerState {
             agent_states: HashMap::new(),
             started_at: std::time::Instant::now(),
             next_pane_id: 1,
+            layout_seq: 1,
+            notify: Arc::new(tokio::sync::Notify::new()),
         };
         if let Some(first_id) = state.spawn_pane() {
             state.manager = WorkspaceManager::new(first_id);
@@ -84,12 +88,14 @@ impl ServerState {
         grid.set_theme(&self.theme);
         let grid = Arc::new(Mutex::new(grid));
         let grid_clone = Arc::clone(&grid);
+        let notify = Arc::clone(&self.notify);
 
         thread::spawn(move || {
             while let Ok(bytes) = rx.recv() {
                 if let Ok(mut g) = grid_clone.lock() {
                     g.feed_bytes(&bytes);
                 }
+                notify.notify_waiters();
             }
         });
 
@@ -112,6 +118,60 @@ impl ServerState {
             {
                 self.manager = WorkspaceManager::new(new_id);
             }
+            self.layout_seq += 1;
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn has_delta(&self, client_layout_seq: u64, pane_gens: &[(PaneId, u64)]) -> bool {
+        if self.layout_seq != client_layout_seq {
+            return true;
+        }
+        if self.panes.len() != pane_gens.len() {
+            return true;
+        }
+        for (&id, pane) in &self.panes {
+            let client_gen = pane_gens
+                .iter()
+                .find(|(pid, _)| *pid == id)
+                .map(|(_, g)| *g);
+            let Ok(g) = pane.grid.lock() else {
+                continue;
+            };
+            if client_gen != Some(g.generation) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn collect_delta(&mut self, client_layout_seq: u64, pane_gens: &[(PaneId, u64)]) -> MuxResponse {
+        self.cleanup_exited_panes();
+        let manager = if self.layout_seq != client_layout_seq {
+            Some(self.manager.clone())
+        } else {
+            None
+        };
+        let mut snapshots = Vec::new();
+        for (&id, pane) in &mut self.panes {
+            let client_gen = pane_gens
+                .iter()
+                .find(|(pid, _)| *pid == id)
+                .map(|(_, g)| *g);
+            if let Ok(mut g) = pane.grid.lock() {
+                let replies = g.take_replies();
+                for reply in replies {
+                    let _ = pane.pty.write_bytes(&reply);
+                }
+                if client_gen != Some(g.generation) {
+                    snapshots.push((id, g.snapshot()));
+                }
+            }
+        }
+        MuxResponse::Delta {
+            layout_seq: self.layout_seq,
+            manager,
+            snapshots,
         }
     }
 
@@ -132,7 +192,19 @@ impl ServerState {
 
     fn handle_request(&mut self, req: MuxRequest) -> MuxResponse {
         self.cleanup_exited_panes();
-        match req {
+        let is_mutating = !matches!(
+            req,
+            MuxRequest::Ping
+                | MuxRequest::Hello
+                | MuxRequest::ListPanes
+                | MuxRequest::ListSpaces
+                | MuxRequest::ListAgents
+                | MuxRequest::CapturePane { .. }
+                | MuxRequest::Attach
+                | MuxRequest::PollSnapshots
+                | MuxRequest::PollUpdates { .. }
+        );
+        let resp = match req {
             MuxRequest::Ping => MuxResponse::Pong,
             MuxRequest::Hello => MuxResponse::Hello {
                 protocol: MUX_PROTOCOL_VERSION,
@@ -257,6 +329,10 @@ impl ServerState {
                 manager: self.manager.clone(),
                 snapshots: self.collect_snapshots(),
             },
+            MuxRequest::PollUpdates {
+                layout_seq,
+                pane_gens,
+            } => self.collect_delta(layout_seq, &pane_gens),
             MuxRequest::WriteBytes { pane_id, bytes } => {
                 if let Some(pane) = self.panes.get_mut(&pane_id) {
                     let _ = pane.pty.write_bytes(&bytes);
@@ -525,7 +601,12 @@ impl ServerState {
                     delivered_to: self.panes.len(),
                 }
             }
+        };
+        if is_mutating {
+            self.layout_seq += 1;
+            self.notify.notify_waiters();
         }
+        resp
     }
 }
 
@@ -570,6 +651,34 @@ async fn main() {
                     Err(_) => break,
                 };
                 let (resp, should_close) = match parse_authenticated_request(&line, &ipc_token) {
+                    Ok(MuxRequest::PollUpdates {
+                        layout_seq,
+                        pane_gens,
+                    }) => {
+                        let (should_wait, notify) = if let Ok(mut guard) = state.lock() {
+                            guard.cleanup_exited_panes();
+                            (
+                                !guard.has_delta(layout_seq, &pane_gens),
+                                Arc::clone(&guard.notify),
+                            )
+                        } else {
+                            (false, Arc::new(tokio::sync::Notify::new()))
+                        };
+                        if should_wait {
+                            tokio::select! {
+                                _ = notify.notified() => {}
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+                            }
+                        }
+                        let r = if let Ok(mut guard) = state.lock() {
+                            guard.collect_delta(layout_seq, &pane_gens)
+                        } else {
+                            MuxResponse::Error {
+                                message: "server state poisoned".to_string(),
+                            }
+                        };
+                        (r, false)
+                    }
                     Ok(req) => {
                         let r = if let Ok(mut guard) = state.lock() {
                             guard.handle_request(req)

@@ -240,6 +240,10 @@ pub enum MuxRequest {
     },
     Attach,
     PollSnapshots,
+    PollUpdates {
+        layout_seq: u64,
+        pane_gens: Vec<(PaneId, u64)>,
+    },
     WriteBytes {
         pane_id: PaneId,
         bytes: Vec<u8>,
@@ -328,6 +332,11 @@ pub enum MuxResponse {
     },
     State {
         manager: WorkspaceManager,
+        snapshots: Vec<(PaneId, GridSnapshot)>,
+    },
+    Delta {
+        layout_seq: u64,
+        manager: Option<WorkspaceManager>,
         snapshots: Vec<(PaneId, GridSnapshot)>,
     },
     Error {

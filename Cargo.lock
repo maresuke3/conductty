@@ -3665,6 +3665,7 @@ version = "0.2.5"
 dependencies = [
  "bytemuck",
  "cosmic-text",
+ "smol_str 0.3.7",
  "wgpu",
 ]
 

@@ -4,17 +4,22 @@ use std::path::PathBuf;
 use cosmic_text::{
     Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, Weight,
 };
+use smol_str::SmolStr;
 
 use crate::atlas::ShelfAtlas;
 use crate::pipeline::{GlyphInstance, TermGlyphPipeline};
 use crate::srgb_to_linear;
+
+pub type GlyphStr = SmolStr;
+
+const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
 
 /// 描画する 1 セル分のテキスト情報
 #[derive(Clone, Debug)]
 pub struct DrawGlyphCell {
     pub x: f32,
     pub y: f32,
-    pub text: String,
+    pub text: GlyphStr,
     pub color: [u8; 4],
     pub bold: bool,
     pub italic: bool,
@@ -23,7 +28,7 @@ pub struct DrawGlyphCell {
 
 #[derive(Hash, PartialEq, Eq, Clone)]
 struct GlyphCacheKey {
-    text: String,
+    text: GlyphStr,
     font_size_tenths: u32,
     scale_tenths: u32,
     bold: bool,
@@ -132,6 +137,11 @@ impl TermTextRenderer {
             };
 
             if !self.cache.contains_key(&key) {
+                if self.cache.len() >= MAX_GLYPH_CACHE_ENTRIES {
+                    self.mono_atlas.clear();
+                    self.color_atlas.clear();
+                    self.cache.clear();
+                }
                 let parts = self.rasterize_cell(queue, &cell.text, font_size, scale, row_h, cell.bold, cell.italic);
                 self.cache.insert(key.clone(), parts);
             }

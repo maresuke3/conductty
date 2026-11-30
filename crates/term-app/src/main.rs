@@ -39,7 +39,7 @@ use term_mux::{
     parse_authenticated_request, read_bounded_line, read_or_create_ipc_token, send_request,
     split_dir_for_spawn,
 };
-use term_render::{DrawGlyphCell, TermTextRenderer, bg_from_rgb};
+use term_render::{DrawGlyphCell, GlyphStr, TermTextRenderer, bg_from_rgb};
 use winit::application::ApplicationHandler;
 use winit::event::{
     ElementState, Ime, KeyEvent as WinitKeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
@@ -60,7 +60,7 @@ enum UserEvent {
     PtyOutput,
     PaneExited(PaneId),
     DrawerUpdated(DrawerSnapshot),
-    MuxStateUpdated(WorkspaceManager, HashMap<PaneId, GridSnapshot>),
+    MuxDelta(Option<WorkspaceManager>, Vec<(PaneId, GridSnapshot)>),
     IpcRequest(MuxRequest, tokio::sync::oneshot::Sender<MuxResponse>),
 }
 
@@ -1583,36 +1583,60 @@ impl App {
             }
         }
 
-        // バックグラウンドでサーバーの画面状態を定期同期
+        // バックグラウンドでサーバーの変更差分をロングポーリング同期（変化がない間は再描画しない）
         let proxy = self.proxy.clone();
         self.rt.spawn(async move {
             let mut logged_err = false;
+            let mut layout_seq: u64 = 0;
+            let mut pane_gens: HashMap<PaneId, u64> = HashMap::new();
             loop {
-                tokio::time::sleep(std::time::Duration::from_millis(33)).await;
-                match send_request(DEFAULT_MUX_SERVER_ADDR, &MuxRequest::PollSnapshots).await {
-                    Ok(MuxResponse::State { manager, snapshots }) => {
+                let req = MuxRequest::PollUpdates {
+                    layout_seq,
+                    pane_gens: pane_gens.iter().map(|(&k, &v)| (k, v)).collect(),
+                };
+                match send_request(DEFAULT_MUX_SERVER_ADDR, &req).await {
+                    Ok(MuxResponse::Delta {
+                        layout_seq: new_seq,
+                        manager,
+                        snapshots,
+                    }) => {
                         logged_err = false;
-                        if proxy
-                            .send_event(UserEvent::MuxStateUpdated(
-                                manager,
-                                snapshots.into_iter().collect(),
-                            ))
-                            .is_err()
-                        {
-                            break;
+                        layout_seq = new_seq;
+                        for (id, snap) in &snapshots {
+                            pane_gens.insert(*id, snap.generation);
+                        }
+                        if let Some(mgr) = &manager {
+                            let alive: std::collections::HashSet<PaneId> = mgr
+                                .workspaces
+                                .iter()
+                                .flat_map(|w| w.tabs.iter().flat_map(|t| t.all_panes()))
+                                .collect();
+                            pane_gens.retain(|id, _| alive.contains(id));
+                        }
+                        let has_change = manager.is_some() || !snapshots.is_empty();
+                        if has_change {
+                            if proxy
+                                .send_event(UserEvent::MuxDelta(manager, snapshots))
+                                .is_err()
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(16)).await;
                         }
                     }
                     Ok(other) => {
                         if !logged_err {
-                            eprintln!("[conductty-mux] PollSnapshots unexpected: {other:?}");
+                            eprintln!("[conductty-mux] PollUpdates unexpected: {other:?}");
                             logged_err = true;
                         }
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     }
                     Err(e) => {
                         if !logged_err {
-                            eprintln!("[conductty-mux] PollSnapshots error: {e}");
+                            eprintln!("[conductty-mux] PollUpdates error: {e}");
                             logged_err = true;
                         }
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     }
                 }
             }
@@ -2380,9 +2404,19 @@ impl ApplicationHandler<UserEvent> for App {
                         .insert(snapshot.plugin_id.clone(), snapshot);
                 }
             }
-            UserEvent::MuxStateUpdated(manager, snapshots) => {
-                self.manager = manager;
-                self.mux_snapshots = snapshots;
+            UserEvent::MuxDelta(manager, snapshots) => {
+                if let Some(mgr) = manager {
+                    let alive: std::collections::HashSet<PaneId> = mgr
+                        .workspaces
+                        .iter()
+                        .flat_map(|w| w.tabs.iter().flat_map(|t| t.all_panes()))
+                        .collect();
+                    self.mux_snapshots.retain(|id, _| alive.contains(id));
+                    self.manager = mgr;
+                }
+                for (id, snap) in snapshots {
+                    self.mux_snapshots.insert(id, snap);
+                }
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -5736,9 +5770,10 @@ fn render_grid_snapshot(
                 continue;
             }
             let text = if let Some(g) = snap.cell_grapheme(cell) {
-                g.to_string()
+                GlyphStr::new(g)
             } else {
-                ch.to_string()
+                let mut utf8 = [0u8; 4];
+                GlyphStr::new(ch.encode_utf8(&mut utf8))
             };
             let is_wide = snap
                 .cells

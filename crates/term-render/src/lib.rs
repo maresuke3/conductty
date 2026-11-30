@@ -2,7 +2,7 @@ mod atlas;
 mod pipeline;
 pub mod text;
 
-pub use text::{DrawGlyphCell, TermTextRenderer};
+pub use text::{DrawGlyphCell, GlyphStr, TermTextRenderer};
 
 pub(crate) fn srgb_to_linear(c: u8) -> f64 {
     let s = c as f64 / 255.0;
