@@ -24,6 +24,12 @@ left_drawer_mode = "collapsed"
 left_drawer_toggle_button = true
 right_drawer = true
 right_drawer_default_open = false
+# 右Drawerの分割数: 1 | 2 | 3
+# right_drawer_split = 2
+# 各ペイン（上から順）に表示するプラグインID
+# right_drawer_panes = ["obsidian-tasks", "calendar", "github"]
+# 各ペインの初期高さ比率（省略時は均等分割）
+# right_drawer_ratios = [0.5, 0.5]
 embedded_browser = true
 kitty_graphics = true
 copy_on_select = true
@@ -96,6 +102,9 @@ drawer_next = "j, down"
 drawer_prev = "k, up"
 drawer_next_plugin = "l, right, tab"
 drawer_prev_plugin = "h, left, shift+tab"
+drawer_next_pane = "ctrl+j, shift+j"
+drawer_prev_pane = "ctrl+k, shift+k"
+drawer_toggle_zoom = "z"
 drawer_preview = "enter, b"
 drawer_open = "ctrl+enter, cmd+enter, o"
 drawer_send_to_pane = "s"

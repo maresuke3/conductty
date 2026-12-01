@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod agent_usage;
 mod browser;
 mod markdown_html;
 mod theme_picker;
@@ -12,6 +13,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use agent_usage::AgentUsageQuota;
 use browser::{BrowserBounds, EmbeddedBrowser};
 use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect, Stroke, Vec2};
 use markdown_html::{markdown_contains_mermaid, render_markdown_to_html};
@@ -60,6 +62,7 @@ enum UserEvent {
     PtyOutput,
     PaneExited(PaneId),
     DrawerUpdated(DrawerSnapshot),
+    AgentUsageUpdated(Vec<AgentUsageQuota>),
     MuxDelta(Option<WorkspaceManager>, Vec<(PaneId, GridSnapshot)>),
     IpcRequest(MuxRequest, tokio::sync::oneshot::Sender<MuxResponse>),
 }
@@ -363,6 +366,61 @@ impl PerformableContext for TabNavCtx<'_> {
 
 type PaneSelection = (PaneId, (usize, usize), (usize, usize));
 
+#[derive(Debug, Clone, Default)]
+struct RightDrawerPane {
+    plugin_idx: usize,
+    snapshot: DrawerSnapshot,
+    selected_idx: usize,
+    scroll_to_selected: bool,
+    input_action: Option<(String, Option<String>, String)>,
+    input_buf: String,
+}
+
+fn normalize_drawer_ratios(split: usize, configured: &[f32]) -> Vec<f32> {
+    let split = split.clamp(1, 3);
+    if configured.len() == split && configured.iter().all(|&r| r.is_finite() && r > 0.0) {
+        let sum: f32 = configured.iter().sum();
+        if sum > 0.0 {
+            return configured.iter().map(|r| r / sum).collect();
+        }
+    }
+    vec![1.0 / split as f32; split]
+}
+
+fn resolve_pane_plugin_idx(
+    pane_slot: usize,
+    configured_panes: &[String],
+    enabled_plugins: &[term_core::config::DrawerPluginConfig],
+) -> usize {
+    if enabled_plugins.is_empty() {
+        return 0;
+    }
+    if let Some(target_id) = configured_panes.get(pane_slot)
+        && let Some(idx) = enabled_plugins.iter().position(|p| p.id == *target_id)
+    {
+        return idx;
+    }
+    pane_slot % enabled_plugins.len()
+}
+
+fn build_right_drawer_panes(config: &AppConfig) -> (Vec<RightDrawerPane>, Vec<f32>) {
+    let split = config.features.right_drawer_split.clamp(1, 3);
+    let enabled: Vec<_> = config
+        .plugins
+        .iter()
+        .filter(|p| p.enabled && !p.command.trim().is_empty())
+        .cloned()
+        .collect();
+    let panes = (0..split)
+        .map(|slot| RightDrawerPane {
+            plugin_idx: resolve_pane_plugin_idx(slot, &config.features.right_drawer_panes, &enabled),
+            ..Default::default()
+        })
+        .collect();
+    let ratios = normalize_drawer_ratios(split, &config.features.right_drawer_ratios);
+    (panes, ratios)
+}
+
 struct App {
     config: AppConfig,
     theme: ResolvedTheme,
@@ -388,6 +446,8 @@ struct App {
     keybind_hints_scroll_offset: f32,
     keybind_hints_max_scroll: f32,
     agent_states: HashMap<PaneId, PaneAgentState>,
+    agent_usage: Vec<AgentUsageQuota>,
+    last_usage_fetch: Option<std::time::Instant>,
     agent_scan_start: std::time::Instant,
     last_agent_scan: std::time::Instant,
     agent_scan_deferred: bool,
@@ -399,15 +459,13 @@ struct App {
     ui_ime_composing: bool,
     last_ui_ime_commit: Option<std::time::Instant>,
     right_drawer_open: bool,
-    active_plugin_idx: usize,
-    drawer_snapshot: DrawerSnapshot,
+    right_drawer_panes: Vec<RightDrawerPane>,
+    right_drawer_ratios: Vec<f32>,
+    focused_drawer_pane: usize,
+    drawer_zoomed: bool,
     /// 非アクティブなプラグインの直近スナップショット（取得中フラグ含む）。切替時の再取得を避ける
     drawer_cache: HashMap<String, DrawerSnapshot>,
-    drawer_selected_idx: usize,
-    drawer_scroll_to_selected: bool,
     drawer_preview_item: Option<DrawerItem>,
-    drawer_input_action: Option<(String, Option<String>, String)>,
-    drawer_input_buf: String,
     cursor_pos: Pos2,
     cell_size: (f32, f32),
     selection: Option<PaneSelection>,
@@ -944,10 +1002,28 @@ impl App {
             .collect()
     }
 
-    fn trigger_drawer_refresh(&mut self) {
+    fn focused_drawer_pane(&self) -> &RightDrawerPane {
+        let idx = self
+            .focused_drawer_pane
+            .min(self.right_drawer_panes.len().saturating_sub(1));
+        &self.right_drawer_panes[idx]
+    }
+
+    fn focused_drawer_pane_mut(&mut self) -> &mut RightDrawerPane {
+        let idx = self
+            .focused_drawer_pane
+            .min(self.right_drawer_panes.len().saturating_sub(1));
+        self.focused_drawer_pane = idx;
+        &mut self.right_drawer_panes[idx]
+    }
+
+    fn trigger_drawer_refresh_pane(&mut self, pane_idx: usize) {
         let plugins = self.enabled_plugins();
+        let Some(pane) = self.right_drawer_panes.get_mut(pane_idx) else {
+            return;
+        };
         if plugins.is_empty() {
-            self.drawer_snapshot = DrawerSnapshot {
+            pane.snapshot = DrawerSnapshot {
                 plugin_id: String::new(),
                 title: "Drawer".to_string(),
                 sections: Vec::new(),
@@ -957,16 +1033,16 @@ impl App {
             };
             return;
         }
-        if self.active_plugin_idx >= plugins.len() {
-            self.active_plugin_idx = 0;
+        if pane.plugin_idx >= plugins.len() {
+            pane.plugin_idx = 0;
         }
-        let plugin = plugins[self.active_plugin_idx].clone();
-        if self.drawer_snapshot.plugin_id == plugin.id && self.drawer_snapshot.is_loading {
+        let plugin = plugins[pane.plugin_idx].clone();
+        if pane.snapshot.plugin_id == plugin.id && pane.snapshot.is_loading {
             return;
         }
-        self.drawer_snapshot.plugin_id = plugin.id.clone();
-        self.drawer_snapshot.title = plugin.name.clone();
-        self.drawer_snapshot.is_loading = true;
+        pane.snapshot.plugin_id = plugin.id.clone();
+        pane.snapshot.title = plugin.name.clone();
+        pane.snapshot.is_loading = true;
         let proxy = self.proxy.clone();
         let cfg_json = serde_json::to_value(&plugin.config).unwrap_or(serde_json::Value::Null);
         self.rt.spawn(async move {
@@ -979,6 +1055,21 @@ impl App {
             )
             .await;
             let _ = proxy.send_event(UserEvent::DrawerUpdated(snapshot));
+        });
+    }
+
+    fn trigger_drawer_refresh_all(&mut self) {
+        for i in 0..self.right_drawer_panes.len() {
+            self.trigger_drawer_refresh_pane(i);
+        }
+    }
+
+    fn trigger_agent_usage_refresh(&mut self) {
+        self.last_usage_fetch = Some(std::time::Instant::now());
+        let proxy = self.proxy.clone();
+        self.rt.spawn(async move {
+            let quotas = agent_usage::collect_5h_usage().await;
+            let _ = proxy.send_event(UserEvent::AgentUsageUpdated(quotas));
         });
     }
 
@@ -997,37 +1088,48 @@ impl App {
         self.drawer_preview_item = Some(item);
     }
 
-    fn switch_drawer_plugin(&mut self, idx: usize) {
-        let prev = std::mem::take(&mut self.drawer_snapshot);
+    fn switch_drawer_plugin(&mut self, pane_idx: usize, plugin_idx: usize) {
+        let plugins = self.enabled_plugins();
+        let Some(pane) = self.right_drawer_panes.get_mut(pane_idx) else {
+            return;
+        };
+        let prev = std::mem::take(&mut pane.snapshot);
         if !prev.plugin_id.is_empty() {
             self.drawer_cache.insert(prev.plugin_id.clone(), prev);
         }
-        self.active_plugin_idx = idx;
-        self.drawer_selected_idx = 0;
-        self.drawer_scroll_to_selected = true;
+        pane.plugin_idx = plugin_idx;
+        pane.selected_idx = 0;
+        pane.scroll_to_selected = true;
+        pane.input_action = None;
         self.drawer_preview_item = None;
-        self.drawer_input_action = None;
-        let cached = self
-            .enabled_plugins()
-            .get(idx)
-            .and_then(|p| self.drawer_cache.remove(&p.id));
+        let cached = plugins
+            .get(plugin_idx)
+            .and_then(|p| self.drawer_cache.get(&p.id).cloned());
         match cached {
-            Some(snapshot) => self.drawer_snapshot = snapshot,
-            None => self.trigger_drawer_refresh(),
+            Some(snapshot) => {
+                if let Some(p) = self.right_drawer_panes.get_mut(pane_idx) {
+                    p.snapshot = snapshot;
+                }
+            }
+            None => self.trigger_drawer_refresh_pane(pane_idx),
         }
     }
 
     fn trigger_drawer_action(
         &mut self,
+        pane_idx: usize,
         action_id: String,
         item_id: Option<String>,
         input: Option<String>,
     ) {
         let plugins = self.enabled_plugins();
-        let Some(plugin) = plugins.get(self.active_plugin_idx).cloned() else {
+        let Some(pane) = self.right_drawer_panes.get_mut(pane_idx) else {
             return;
         };
-        self.drawer_snapshot.is_loading = true;
+        let Some(plugin) = plugins.get(pane.plugin_idx).cloned() else {
+            return;
+        };
+        pane.snapshot.is_loading = true;
         let proxy = self.proxy.clone();
         let cfg_json = serde_json::to_value(&plugin.config).unwrap_or(serde_json::Value::Null);
         self.rt.spawn(async move {
@@ -1047,12 +1149,12 @@ impl App {
     }
 
     fn ordered_drawer_items(&self) -> Vec<DrawerItem> {
-        self.drawer_snapshot.ordered_items()
+        self.focused_drawer_pane().snapshot.ordered_items()
     }
 
     fn selected_drawer_item(&self) -> Option<DrawerItem> {
         let ordered = self.ordered_drawer_items();
-        ordered.get(self.drawer_selected_idx).cloned()
+        ordered.get(self.focused_drawer_pane().selected_idx).cloned()
     }
 
     fn hit_test_cell(&self, pos: Pos2) -> Option<(PaneId, usize, usize)> {
@@ -2097,10 +2199,16 @@ impl App {
                     return;
                 }
                 self.right_drawer_open = true;
-                self.drawer_selected_idx = 0;
-                self.drawer_scroll_to_selected = true;
-                if self.drawer_snapshot.sections.is_empty() && !self.drawer_snapshot.is_loading {
-                    self.trigger_drawer_refresh();
+                let mut to_refresh = Vec::new();
+                for (i, pane) in self.right_drawer_panes.iter_mut().enumerate() {
+                    pane.selected_idx = 0;
+                    pane.scroll_to_selected = true;
+                    if pane.snapshot.sections.is_empty() && !pane.snapshot.is_loading {
+                        to_refresh.push(i);
+                    }
+                }
+                for i in to_refresh {
+                    self.trigger_drawer_refresh_pane(i);
                 }
             }
             Action::CloseRightDrawer => {
@@ -2112,7 +2220,7 @@ impl App {
                     return;
                 }
                 if self.drawer_preview_item.take().is_some()
-                    || self.drawer_input_action.take().is_some()
+                    || self.focused_drawer_pane_mut().input_action.take().is_some()
                 {
                     return;
                 }
@@ -2120,28 +2228,32 @@ impl App {
                 self.router.mode = InputMode::Normal;
             }
             Action::DrawerNext => {
-                let len = self.drawer_snapshot.total_items();
+                let pane = self.focused_drawer_pane_mut();
+                let len = pane.snapshot.total_items();
                 if len > 0 {
-                    self.drawer_selected_idx = (self.drawer_selected_idx + 1).min(len - 1);
-                    self.drawer_scroll_to_selected = true;
+                    pane.selected_idx = (pane.selected_idx + 1).min(len - 1);
+                    pane.scroll_to_selected = true;
                 }
             }
             Action::DrawerPrev => {
-                self.drawer_selected_idx = self.drawer_selected_idx.saturating_sub(1);
-                self.drawer_scroll_to_selected = true;
+                let pane = self.focused_drawer_pane_mut();
+                pane.selected_idx = pane.selected_idx.saturating_sub(1);
+                pane.scroll_to_selected = true;
             }
             Action::DrawerNextPlugin => {
                 let plugins = self.enabled_plugins();
                 if plugins.len() > 1 {
-                    self.switch_drawer_plugin((self.active_plugin_idx + 1) % plugins.len());
+                    let pane_idx = self.focused_drawer_pane;
+                    let cur = self.focused_drawer_pane().plugin_idx;
+                    self.switch_drawer_plugin(pane_idx, (cur + 1) % plugins.len());
                 }
             }
             Action::DrawerPrevPlugin => {
                 let plugins = self.enabled_plugins();
                 if plugins.len() > 1 {
-                    self.switch_drawer_plugin(
-                        (self.active_plugin_idx + plugins.len() - 1) % plugins.len(),
-                    );
+                    let pane_idx = self.focused_drawer_pane;
+                    let cur = self.focused_drawer_pane().plugin_idx;
+                    self.switch_drawer_plugin(pane_idx, (cur + plugins.len() - 1) % plugins.len());
                 }
             }
             Action::DrawerOpen => {
@@ -2151,15 +2263,18 @@ impl App {
                     } else if item.body.as_ref().is_some_and(|b| !b.is_empty()) {
                         self.open_body_preview(item);
                     } else if let Some(first_act) = item.actions.first() {
+                        let pane_idx = self.focused_drawer_pane;
                         if first_act.needs_input {
-                            self.drawer_input_action = Some((
+                            let pane = self.focused_drawer_pane_mut();
+                            pane.input_action = Some((
                                 first_act.id.clone(),
                                 Some(item.id.clone()),
                                 first_act.input_placeholder.clone().unwrap_or_default(),
                             ));
-                            self.drawer_input_buf.clear();
+                            pane.input_buf.clear();
                         } else {
                             self.trigger_drawer_action(
+                                pane_idx,
                                 first_act.id.clone(),
                                 Some(item.id.clone()),
                                 None,
@@ -2195,7 +2310,26 @@ impl App {
                 }
             }
             Action::DrawerRefresh => {
-                self.trigger_drawer_refresh();
+                self.trigger_drawer_refresh_all();
+            }
+            Action::DrawerNextPane => {
+                let count = self.right_drawer_panes.len();
+                if count > 1 {
+                    self.focused_drawer_pane = (self.focused_drawer_pane + 1) % count;
+                }
+            }
+            Action::DrawerPrevPane => {
+                let count = self.right_drawer_panes.len();
+                if count > 1 {
+                    self.focused_drawer_pane = (self.focused_drawer_pane + count - 1) % count;
+                }
+            }
+            Action::DrawerToggleZoom => {
+                if self.right_drawer_panes.len() > 1 {
+                    self.drawer_zoomed = !self.drawer_zoomed;
+                } else {
+                    self.drawer_zoomed = false;
+                }
             }
             Action::Copy => {
                 self.copy_selection();
@@ -2236,6 +2370,15 @@ impl App {
                     self.kitty_textures.clear();
                 }
                 self.drawer_cache.clear();
+                let (new_panes, new_ratios) = build_right_drawer_panes(&new_cfg);
+                self.right_drawer_panes = new_panes;
+                self.right_drawer_ratios = new_ratios;
+                self.focused_drawer_pane = self
+                    .focused_drawer_pane
+                    .min(self.right_drawer_panes.len().saturating_sub(1));
+                if self.right_drawer_panes.len() <= 1 {
+                    self.drawer_zoomed = false;
+                }
                 configure_fonts(&self.egui_ctx, &new_cfg.appearance.font_families);
                 if let Some(gpu) = &mut self.gpu
                     && let Some(tr) = gpu
@@ -2304,10 +2447,11 @@ impl ApplicationHandler<UserEvent> for App {
             window.set_ime_allowed(true);
             self.window = Some(window);
 
-            // 初回起動時にバックグラウンドで GitHub タスクをプリフェッチしておく
+            // 初回起動時にバックグラウンドで右Drawerの各ペインをプリフェッチしておく
             if self.config.features.right_drawer {
-                self.trigger_drawer_refresh();
+                self.trigger_drawer_refresh_all();
             }
+            self.trigger_agent_usage_refresh();
             self.start_ipc_server();
         }
 
@@ -2390,19 +2534,30 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(err) = &snapshot.last_error {
                     eprintln!("[conductty drawer error] {err}");
                 }
-                let matches_active = self
-                    .enabled_plugins()
-                    .get(self.active_plugin_idx)
-                    .is_none_or(|p| p.id == snapshot.plugin_id);
-                if matches_active {
-                    let effects = std::mem::take(&mut snapshot.effects);
-                    self.drawer_snapshot = snapshot;
-                    let total = self.drawer_snapshot.total_items();
-                    if total == 0 {
-                        self.drawer_selected_idx = 0;
-                    } else if self.drawer_selected_idx >= total {
-                        self.drawer_selected_idx = total - 1;
+                let effects = std::mem::take(&mut snapshot.effects);
+                let enabled = self.enabled_plugins();
+                let mut matched_any = false;
+                for pane in &mut self.right_drawer_panes {
+                    let pane_plugin_id = enabled
+                        .get(pane.plugin_idx)
+                        .map(|p| p.id.as_str())
+                        .unwrap_or("");
+                    if pane_plugin_id == snapshot.plugin_id {
+                        pane.snapshot = snapshot.clone();
+                        let total = pane.snapshot.total_items();
+                        if total == 0 {
+                            pane.selected_idx = 0;
+                        } else if pane.selected_idx >= total {
+                            pane.selected_idx = total - 1;
+                        }
+                        matched_any = true;
                     }
+                }
+                if !snapshot.plugin_id.is_empty() {
+                    self.drawer_cache
+                        .insert(snapshot.plugin_id.clone(), snapshot);
+                }
+                if matched_any {
                     for eff in effects {
                         match eff {
                             DrawerEffect::OpenUrl { url } => open_url(&url),
@@ -2425,9 +2580,12 @@ impl ApplicationHandler<UserEvent> for App {
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }
-                } else {
-                    self.drawer_cache
-                        .insert(snapshot.plugin_id.clone(), snapshot);
+                }
+            }
+            UserEvent::AgentUsageUpdated(quotas) => {
+                self.agent_usage = quotas;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
                 }
             }
             UserEvent::MuxDelta(manager, snapshots) => {
@@ -2524,7 +2682,10 @@ impl ApplicationHandler<UserEvent> for App {
 
         let is_text_editing = self.renaming_workspace_idx.is_some()
             || self.rename_modal.is_some()
-            || self.drawer_input_action.is_some();
+            || self
+                .right_drawer_panes
+                .iter()
+                .any(|p| p.input_action.is_some());
         if let (Some(window), Some(egui_state)) = (&self.window, &mut self.egui_state)
             && should_forward_event_to_egui(is_text_editing, &event)
         {
@@ -2737,7 +2898,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
                 if self.renaming_workspace_idx.is_some()
                     || self.rename_modal.is_some()
-                    || self.drawer_input_action.is_some()
+                    || self.right_drawer_panes.iter().any(|p| p.input_action.is_some())
                 {
                     self.ui_ime_composing = !text.is_empty();
                     self.ime_preedit = None;
@@ -2769,7 +2930,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.ime_preedit = None;
                 if self.renaming_workspace_idx.is_some()
                     || self.rename_modal.is_some()
-                    || self.drawer_input_action.is_some()
+                    || self.right_drawer_panes.iter().any(|p| p.input_action.is_some())
                 {
                     self.ui_ime_composing = false;
                     self.last_ui_ime_commit = Some(std::time::Instant::now());
@@ -2787,7 +2948,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if self.renaming_workspace_idx.is_some()
                     || self.rename_modal.is_some()
-                    || self.drawer_input_action.is_some()
+                    || self.right_drawer_panes.iter().any(|p| p.input_action.is_some())
                 {
                     return;
                 }
@@ -2830,7 +2991,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // Workspace 名のリネームや右 Drawer のテキスト入力中は egui TextEdit にキー入力を委ねる
                 if self.renaming_workspace_idx.is_some()
                     || self.rename_modal.is_some()
-                    || self.drawer_input_action.is_some()
+                    || self.right_drawer_panes.iter().any(|p| p.input_action.is_some())
                 {
                     if let Some(window) = &self.window {
                         window.request_redraw();
@@ -3179,18 +3340,32 @@ impl ApplicationHandler<UserEvent> for App {
                     .iter()
                     .any(|(_, _, _, _, _, st)| st.status == AgentStatus::Ask);
                 let mut jump_agent_target: Option<(usize, usize, PaneId)> = None;
+                if left_drawer_mode == LeftDrawerMode::Always
+                    && self
+                        .last_usage_fetch
+                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60))
+                {
+                    self.trigger_agent_usage_refresh();
+                }
+                let agent_usage = self.agent_usage.clone();
+                let mut refresh_usage_requested = false;
                 let right_drawer_open = self.right_drawer_open;
                 let enabled_plugins = if right_drawer_open {
                     self.enabled_plugins()
                 } else {
                     Vec::new()
                 };
-                let active_plugin_idx = self.active_plugin_idx;
-                let drawer_snapshot = if right_drawer_open {
-                    self.drawer_snapshot.clone()
+                let mut drawer_panes = if right_drawer_open {
+                    self.right_drawer_panes.clone()
                 } else {
-                    DrawerSnapshot::default()
+                    Vec::new()
                 };
+                for pane in &mut self.right_drawer_panes {
+                    pane.scroll_to_selected = false;
+                }
+                let mut drawer_ratios = self.right_drawer_ratios.clone();
+                let mut focused_drawer_pane = self.focused_drawer_pane;
+                let mut drawer_zoomed = self.drawer_zoomed;
 
                 let (Some(window), Some(gpu), Some(egui_state)) =
                     (&self.window, &mut self.gpu, &mut self.egui_state)
@@ -3204,16 +3379,19 @@ impl ApplicationHandler<UserEvent> for App {
                 let pad_y = self.config.appearance.window_padding_y;
                 let cell_extra_h = self.config.appearance.adjust_cell_height;
 
-                let mut refresh_requested = false;
-                let mut switch_plugin_idx: Option<usize> = None;
+                let mut refresh_pane_idx: Option<usize> = None;
+                let mut refresh_all_requested = false;
                 let mut preview_body_item: Option<DrawerItem> = None;
                 let mut close_body_preview = false;
-                let mut invoke_action_target: Option<(String, Option<String>, Option<String>)> =
+                let mut invoke_action_target: Option<(
+                    usize,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                )> = None;
+                let mut prompt_action_target: Option<(usize, String, Option<String>, String)> =
                     None;
-                let mut prompt_action_target: Option<(String, Option<String>, String)> = None;
-                let mut cancel_action_prompt = false;
-                let mut drawer_input_buf = self.drawer_input_buf.clone();
-                let drawer_input_action = self.drawer_input_action.clone();
+                let mut cancel_action_prompt_pane: Option<usize> = None;
                 let drawer_preview_item = self.drawer_preview_item.clone();
                 let mut toggle_left_collapse = false;
                 let can_collapse_left =
@@ -3253,8 +3431,6 @@ impl ApplicationHandler<UserEvent> for App {
                 } else {
                     RIGHT_DRAWER_WIDTH
                 };
-                let scroll_to_selected = self.drawer_scroll_to_selected;
-                self.drawer_scroll_to_selected = false;
                 let mut pending_resizes: Vec<(PaneId, usize, usize)> = Vec::new();
 
                 let selection = self.selection;
@@ -3278,9 +3454,9 @@ impl ApplicationHandler<UserEvent> for App {
                                     .inner_margin(12.0),
                             )
                             .show(ui, |ui| {
-                                let footer_h = 34.0;
+                                let footer_h = if show_left_toggle { 26.0 } else { 0.0 };
                                 let total_body_h = (ui.available_height() - footer_h).max(160.0);
-                                let top_h = (total_body_h * 0.5).max(80.0);
+                                let top_h = (total_body_h * 0.42).max(80.0);
 
                                 ui.allocate_ui(egui::vec2(ui.available_width(), top_h), |ui| {
                                     ui.horizontal(|ui| {
@@ -3437,6 +3613,79 @@ impl ApplicationHandler<UserEvent> for App {
 
                                 ui.separator();
 
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("5h Usage")
+                                            .strong()
+                                            .color(pal.fg),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("↻").clicked() {
+                                                refresh_usage_requested = true;
+                                            }
+                                        },
+                                    );
+                                });
+                                if agent_usage.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("No 5h quota data")
+                                            .small()
+                                            .color(pal.dim),
+                                    );
+                                } else {
+                                    for q in &agent_usage {
+                                        let pct = q.remaining_percent.clamp(0.0, 100.0);
+                                        let bar_color = if pct >= 50.0 {
+                                            Color32::from_rgb(0xc3, 0xe8, 0x8d)
+                                        } else if pct >= 20.0 {
+                                            Color32::from_rgb(0xff, 0xc7, 0x77)
+                                        } else {
+                                            Color32::from_rgb(0xff, 0x75, 0x7f)
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(&q.provider)
+                                                    .small()
+                                                    .strong()
+                                                    .color(pal.fg),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let reset_txt = q
+                                                        .resets_in
+                                                        .as_deref()
+                                                        .map(|r| format!(" ({r})"))
+                                                        .unwrap_or_default();
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{pct:.0}% left{reset_txt}"
+                                                        ))
+                                                        .small()
+                                                        .color(bar_color),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        let (bar_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), 4.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(bar_rect, 2.0, pal.card);
+                                        let fill_w = (bar_rect.width() * (pct / 100.0)).max(0.0);
+                                        let fill_rect = Rect::from_min_size(
+                                            bar_rect.min,
+                                            egui::vec2(fill_w, bar_rect.height()),
+                                        );
+                                        ui.painter().rect_filled(fill_rect, 2.0, bar_color);
+                                        ui.add_space(4.0);
+                                    }
+                                }
+
+                                ui.separator();
+
                                 let bottom_h = (ui.available_height() - footer_h).max(80.0);
                                 ui.allocate_ui(egui::vec2(ui.available_width(), bottom_h), |ui| {
                                     ui.horizontal(|ui| {
@@ -3564,26 +3813,17 @@ impl ApplicationHandler<UserEvent> for App {
                                     });
                                 });
 
-                                ui.separator();
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "j/k: select | Enter: switch | n: new | r: rename | d: close",
-                                        )
-                                        .small()
-                                        .color(pal.muted),
+                                if show_left_toggle {
+                                    ui.separator();
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.button("<<").clicked() {
+                                                toggle_left_collapse = true;
+                                            }
+                                        },
                                     );
-                                    if show_left_toggle {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui.button("<<").clicked() {
-                                                    toggle_left_collapse = true;
-                                                }
-                                            },
-                                        );
-                                    }
-                                });
+                                }
                             });
                         }
                         LeftDrawerMode::Collapsed => {
@@ -3709,6 +3949,7 @@ impl ApplicationHandler<UserEvent> for App {
                                                 if ui.small_button(&act.label).clicked() {
                                                     if act.needs_input {
                                                         prompt_action_target = Some((
+                                                            focused_drawer_pane,
                                                             act.id.clone(),
                                                             Some(item.id.clone()),
                                                             act.input_placeholder
@@ -3717,6 +3958,7 @@ impl ApplicationHandler<UserEvent> for App {
                                                         ));
                                                     } else {
                                                         invoke_action_target = Some((
+                                                            focused_drawer_pane,
                                                             act.id.clone(),
                                                             Some(item.id.clone()),
                                                             None,
@@ -3747,100 +3989,25 @@ impl ApplicationHandler<UserEvent> for App {
                                     return;
                                 }
 
-                                if enabled_plugins.len() > 1 {
-                                    ui.horizontal_wrapped(|ui| {
-                                        for (p_idx, p_cfg) in enabled_plugins.iter().enumerate() {
-                                            let is_active = p_idx == active_plugin_idx;
-                                            let label = if p_cfg.category.is_empty() {
-                                                p_cfg.name.clone()
-                                            } else {
-                                                format!("{} ({})", p_cfg.name, p_cfg.category)
-                                            };
-                                            if ui.selectable_label(is_active, label).clicked() {
-                                                switch_plugin_idx = Some(p_idx);
-                                            }
-                                        }
-                                    });
-                                    ui.separator();
-                                }
-
-                                let header_title = if !drawer_snapshot.title.is_empty() {
-                                    drawer_snapshot.title.as_str()
-                                } else if let Some(p) = enabled_plugins.get(active_plugin_idx) {
-                                    p.name.as_str()
-                                } else {
-                                    "Drawer"
-                                };
-
+                                let current_split = drawer_panes.len().clamp(1, 3);
                                 ui.horizontal(|ui| {
-                                    ui.heading(
-                                        egui::RichText::new(header_title)
-                                            .color(pal.fg),
-                                    );
-                                    if let Some(p) = enabled_plugins.get(active_plugin_idx)
-                                        && !p.category.is_empty()
-                                    {
-                                        ui.label(
-                                            egui::RichText::new(format!("[{}]", p.category))
-                                                .small()
-                                                .color(pal.accent),
-                                        );
-                                    }
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if ui.button("x").clicked() {
                                                 close_drawer_requested = true;
                                             }
-                                            if ui.button("Refresh").clicked() {
-                                                refresh_requested = true;
+                                            let refresh_lbl = if current_split > 1 {
+                                                "Refresh All"
+                                            } else {
+                                                "Refresh"
+                                            };
+                                            if ui.small_button(refresh_lbl).clicked() {
+                                                refresh_all_requested = true;
                                             }
                                         },
                                     );
                                 });
-                                if !drawer_snapshot.actions.is_empty() {
-                                    ui.horizontal_wrapped(|ui| {
-                                        for act in &drawer_snapshot.actions {
-                                            if ui.small_button(&act.label).clicked() {
-                                                if act.needs_input {
-                                                    prompt_action_target = Some((
-                                                        act.id.clone(),
-                                                        None,
-                                                        act.input_placeholder
-                                                            .clone()
-                                                            .unwrap_or_default(),
-                                                    ));
-                                                } else {
-                                                    invoke_action_target =
-                                                        Some((act.id.clone(), None, None));
-                                                }
-                                            }
-                                        }
-                                    });
-                                }
-                                if let Some((act_id, item_id, placeholder)) = &drawer_input_action {
-                                    ui.horizontal(|ui| {
-                                        let edit = egui::TextEdit::singleline(&mut drawer_input_buf)
-                                            .hint_text(placeholder)
-                                            .desired_width(170.0);
-                                        let resp = ui.add(edit);
-                                        resp.request_focus();
-                                        let submit = ui.small_button("OK").clicked()
-                                            || ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                        let cancel = ui.small_button("Cancel").clicked()
-                                            || ui.input(|i| i.key_pressed(egui::Key::Escape));
-                                        if submit && !drawer_input_buf.trim().is_empty() {
-                                            invoke_action_target = Some((
-                                                act_id.clone(),
-                                                item_id.clone(),
-                                                Some(drawer_input_buf.trim().to_string()),
-                                            ));
-                                            cancel_action_prompt = true;
-                                        } else if cancel {
-                                            cancel_action_prompt = true;
-                                        }
-                                    });
-                                }
                                 ui.separator();
 
                                 if let Some(err) = &browser_error {
@@ -3851,79 +4018,337 @@ impl ApplicationHandler<UserEvent> for App {
                                     );
                                 }
 
-                                if drawer_snapshot.is_loading {
+                                if enabled_plugins.is_empty() {
                                     ui.label(
-                                        egui::RichText::new("Loading plugin view...")
-                                            .color(pal.accent),
+                                        egui::RichText::new(
+                                            "No drawer plugins enabled in config.conductty",
+                                        )
+                                        .color(pal.muted),
                                     );
+                                    return;
                                 }
 
-                                let footer_h = 28.0;
-                                let avail_h = (ui.available_height() - footer_h).max(80.0);
-                                egui::ScrollArea::vertical()
-                                    .max_height(avail_h)
-                                    .auto_shrink([false, false])
-                                    .scroll_bar_visibility(
-                                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                                    )
-                                    .show(ui, |ui| {
-                                        if enabled_plugins.is_empty() {
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    "No drawer plugins enabled in config.conductty",
-                                                )
-                                                .color(pal.muted),
-                                            );
-                                            return;
-                                        }
+                                let footer_h = 0.0;
+                                let splitter_h = 6.0;
+                                let pane_count = drawer_panes.len().max(1);
+                                let gap_count = pane_count.saturating_sub(1);
+                                let avail_total_h =
+                                    (ui.available_height() - footer_h).max(90.0 * pane_count as f32);
+                                let content_total_h = (avail_total_h
+                                    - splitter_h * gap_count as f32)
+                                    .max(80.0 * pane_count as f32);
+                                if drawer_ratios.len() != pane_count {
+                                    drawer_ratios = normalize_drawer_ratios(pane_count, &[]);
+                                }
 
-                                        if let Some(err) = &drawer_snapshot.last_error {
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(format!("Error: {err}"))
-                                                            .color(Color32::from_rgb(0xff, 0x75, 0x7f)),
-                                                    )
-                                                    .selectable(true),
-                                                );
-                                                if ui.small_button("Copy").clicked() {
-                                                    ui.ctx().copy_text(err.clone());
-                                                }
-                                            });
-                                            ui.separator();
-                                        }
+                                let is_zoomed_view = drawer_zoomed && pane_count > 1;
+                                for pane_idx in 0..pane_count {
+                                    if is_zoomed_view && pane_idx != focused_drawer_pane {
+                                        continue;
+                                    }
+                                    let pane_h = if is_zoomed_view {
+                                        avail_total_h
+                                    } else {
+                                        (content_total_h * drawer_ratios[pane_idx]).max(80.0)
+                                    };
+                                    let is_focused = pane_idx == focused_drawer_pane;
+                                    let pane_stroke = if pane_count > 1 && is_focused {
+                                        Stroke::new(1.0_f32, pal.accent)
+                                    } else {
+                                        Stroke::NONE
+                                    };
 
-                                        let show_send_to_pane = enabled_plugins
-                                            .get(active_plugin_idx)
-                                            .is_none_or(|p| p.show_send_to_pane);
-                                        let mut global_idx = 0usize;
-                                        for section in &drawer_snapshot.sections {
-                                            render_drawer_section(
-                                                ui,
-                                                section,
-                                                &mut global_idx,
-                                                self.drawer_selected_idx,
-                                                scroll_to_selected,
-                                                show_send_to_pane,
-                                                &mut open_url_target,
-                                                &mut preview_url_target,
-                                                &mut preview_body_item,
-                                                &mut send_to_pane_text,
-                                                &mut invoke_action_target,
-                                                &mut prompt_action_target,
-                                                &pal,
-                                            );
-                                        }
-                                    });
+                                    let pane_resp = ui.allocate_ui(
+                                        egui::vec2(ui.available_width(), pane_h),
+                                        |ui| {
+                                            egui::Frame::new()
+                                                .stroke(pane_stroke)
+                                                .corner_radius(4.0)
+                                                .inner_margin(if pane_count > 1 { 4.0 } else { 0.0 })
+                                                .show(ui, |ui| {
+                                                    ui.set_min_height(
+                                                        (pane_h - if pane_count > 1 { 8.0 } else { 0.0 })
+                                                            .max(40.0),
+                                                    );
+                                                    let pane = &mut drawer_panes[pane_idx];
 
-                                ui.separator();
-                                ui.label(
-                                    egui::RichText::new(
-                                        "h/l: plugin | j/k: select | b: preview | o: open | s: send | r: refresh | q/Esc: close",
-                                    )
-                                    .small()
-                                    .color(pal.muted),
-                                );
+                                                    let header_title = if !pane
+                                                        .snapshot
+                                                        .title
+                                                        .is_empty()
+                                                    {
+                                                        pane.snapshot.title.as_str()
+                                                    } else if let Some(p) =
+                                                        enabled_plugins.get(pane.plugin_idx)
+                                                    {
+                                                        p.name.as_str()
+                                                    } else {
+                                                        "Drawer"
+                                                    };
+
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(header_title)
+                                                                .strong()
+                                                                .color(pal.fg),
+                                                        );
+                                                        if let Some(p) =
+                                                            enabled_plugins.get(pane.plugin_idx)
+                                                            && !p.category.is_empty()
+                                                        {
+                                                            ui.label(
+                                                                egui::RichText::new(format!(
+                                                                    "[{}]",
+                                                                    p.category
+                                                                ))
+                                                                .small()
+                                                                .color(pal.accent),
+                                                            );
+                                                        }
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                if ui.small_button("Refresh").clicked()
+                                                                {
+                                                                    focused_drawer_pane = pane_idx;
+                                                                    refresh_pane_idx =
+                                                                        Some(pane_idx);
+                                                                }
+                                                                if pane_count > 1 {
+                                                                    let z_lbl = if is_zoomed_view {
+                                                                        "Unzoom"
+                                                                    } else {
+                                                                        "Zoom"
+                                                                    };
+                                                                    if ui.small_button(z_lbl).clicked() {
+                                                                        focused_drawer_pane = pane_idx;
+                                                                        drawer_zoomed = !drawer_zoomed;
+                                                                    }
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+
+                                                    if !pane.snapshot.actions.is_empty() {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            for act in &pane.snapshot.actions {
+                                                                if ui
+                                                                    .small_button(&act.label)
+                                                                    .clicked()
+                                                                {
+                                                                    focused_drawer_pane = pane_idx;
+                                                                    if act.needs_input {
+                                                                        prompt_action_target =
+                                                                            Some((
+                                                                                pane_idx,
+                                                                                act.id.clone(),
+                                                                                None,
+                                                                                act.input_placeholder
+                                                                                    .clone()
+                                                                                    .unwrap_or_default(),
+                                                                            ));
+                                                                    } else {
+                                                                        invoke_action_target =
+                                                                            Some((
+                                                                                pane_idx,
+                                                                                act.id.clone(),
+                                                                                None,
+                                                                                None,
+                                                                            ));
+                                                                    }
+                                                                }
+                                                            }
+                                                        });
+                                                    }
+
+                                                    if let Some((act_id, item_id, placeholder)) =
+                                                        &pane.input_action
+                                                    {
+                                                        ui.horizontal(|ui| {
+                                                            let edit = egui::TextEdit::singleline(
+                                                                &mut pane.input_buf,
+                                                            )
+                                                            .hint_text(placeholder)
+                                                            .desired_width(170.0);
+                                                            let resp = ui.add(edit);
+                                                            resp.request_focus();
+                                                            let submit = ui
+                                                                .small_button("OK")
+                                                                .clicked()
+                                                                || ui.input(|i| {
+                                                                    i.key_pressed(egui::Key::Enter)
+                                                                });
+                                                            let cancel = ui
+                                                                .small_button("Cancel")
+                                                                .clicked()
+                                                                || ui.input(|i| {
+                                                                    i.key_pressed(egui::Key::Escape)
+                                                                });
+                                                            if submit
+                                                                && !pane.input_buf.trim().is_empty()
+                                                            {
+                                                                invoke_action_target = Some((
+                                                                    pane_idx,
+                                                                    act_id.clone(),
+                                                                    item_id.clone(),
+                                                                    Some(
+                                                                        pane.input_buf
+                                                                            .trim()
+                                                                            .to_string(),
+                                                                    ),
+                                                                ));
+                                                                cancel_action_prompt_pane =
+                                                                    Some(pane_idx);
+                                                            } else if cancel {
+                                                                cancel_action_prompt_pane =
+                                                                    Some(pane_idx);
+                                                            }
+                                                        });
+                                                    }
+                                                    ui.separator();
+
+                                                    if pane.snapshot.is_loading {
+                                                        ui.label(
+                                                            egui::RichText::new(
+                                                                "Loading plugin view...",
+                                                            )
+                                                            .color(pal.accent),
+                                                        );
+                                                    }
+
+                                                    let scroll_h = ui.available_height().max(40.0);
+                                                    egui::ScrollArea::vertical()
+                                                        .id_salt((
+                                                            "right_drawer_pane_scroll",
+                                                            pane_idx,
+                                                        ))
+                                                        .max_height(scroll_h)
+                                                        .auto_shrink([false, false])
+                                                        .scroll_bar_visibility(
+                                                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                                        )
+                                                        .show(ui, |ui| {
+                                                            if let Some(err) =
+                                                                &pane.snapshot.last_error
+                                                            {
+                                                                ui.horizontal_wrapped(|ui| {
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(
+                                                                                format!(
+                                                                                    "Error: {err}"
+                                                                                ),
+                                                                            )
+                                                                            .color(
+                                                                                Color32::from_rgb(
+                                                                                    0xff, 0x75,
+                                                                                    0x7f,
+                                                                                ),
+                                                                            ),
+                                                                        )
+                                                                        .selectable(true),
+                                                                    );
+                                                                    if ui
+                                                                        .small_button("Copy")
+                                                                        .clicked()
+                                                                    {
+                                                                        ui.ctx()
+                                                                            .copy_text(err.clone());
+                                                                    }
+                                                                });
+                                                                ui.separator();
+                                                            }
+
+                                                            let show_send_to_pane = enabled_plugins
+                                                                .get(pane.plugin_idx)
+                                                                .is_none_or(|p| p.show_send_to_pane);
+                                                            let mut global_idx = 0usize;
+                                                            let mut pane_invoke = None;
+                                                            let mut pane_prompt = None;
+                                                            for section in &pane.snapshot.sections {
+                                                                render_drawer_section(
+                                                                    ui,
+                                                                    section,
+                                                                    &mut global_idx,
+                                                                    pane.selected_idx,
+                                                                    pane.scroll_to_selected,
+                                                                    show_send_to_pane,
+                                                                    &mut open_url_target,
+                                                                    &mut preview_url_target,
+                                                                    &mut preview_body_item,
+                                                                    &mut send_to_pane_text,
+                                                                    &mut pane_invoke,
+                                                                    &mut pane_prompt,
+                                                                    &pal,
+                                                                );
+                                                            }
+                                                            if let Some((act_id, item_id, input)) =
+                                                                pane_invoke
+                                                            {
+                                                                focused_drawer_pane = pane_idx;
+                                                                invoke_action_target = Some((
+                                                                    pane_idx, act_id, item_id,
+                                                                    input,
+                                                                ));
+                                                            }
+                                                            if let Some((act_id, item_id, ph)) =
+                                                                pane_prompt
+                                                            {
+                                                                focused_drawer_pane = pane_idx;
+                                                                prompt_action_target = Some((
+                                                                    pane_idx, act_id, item_id, ph,
+                                                                ));
+                                                            }
+                                                        });
+                                                });
+                                        },
+                                    );
+                                    if pane_resp.response.rect.contains(
+                                        ui.input(|i| i.pointer.interact_pos().unwrap_or(Pos2::new(-1.0, -1.0))),
+                                    ) && ui.input(|i| i.pointer.any_pressed())
+                                    {
+                                        focused_drawer_pane = pane_idx;
+                                    }
+
+                                    if !is_zoomed_view && pane_idx + 1 < pane_count {
+                                        let (sep_rect, sep_resp) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), splitter_h),
+                                            egui::Sense::drag(),
+                                        );
+                                        if sep_resp.hovered() || sep_resp.dragged() {
+                                            ui.ctx()
+                                                .set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                                        }
+                                        let line_color =
+                                            if sep_resp.hovered() || sep_resp.dragged() {
+                                                pal.accent
+                                            } else {
+                                                pal.muted.linear_multiply(0.45)
+                                            };
+                                        let cy = sep_rect.center().y;
+                                        ui.painter().line_segment(
+                                            [
+                                                egui::pos2(sep_rect.left(), cy),
+                                                egui::pos2(sep_rect.right(), cy),
+                                            ],
+                                            Stroke::new(1.0, line_color),
+                                        );
+                                        if sep_resp.dragged() {
+                                            let dy = sep_resp.drag_delta().y;
+                                            let d_ratio = dy / content_total_h;
+                                            let min_ratio = (80.0 / content_total_h).min(0.45);
+                                            let pair_sum = drawer_ratios[pane_idx]
+                                                + drawer_ratios[pane_idx + 1];
+                                            let new_top = (drawer_ratios[pane_idx] + d_ratio)
+                                                .clamp(min_ratio, (pair_sum - min_ratio).max(min_ratio));
+                                            drawer_ratios[pane_idx] = new_top;
+                                            drawer_ratios[pane_idx + 1] =
+                                                (pair_sum - new_top).max(min_ratio);
+                                        }
+                                    }
+                                }
                             });
                     }
 
@@ -4324,7 +4749,9 @@ impl ApplicationHandler<UserEvent> for App {
 
                             let mut status_parts = Vec::new();
                             if self.config.features.multiplexer_mode {
-                                status_parts.push("MUX");
+                                status_parts.push("MUX: ON");
+                            } else {
+                                status_parts.push("MUX: OFF");
                             }
                             if pane_move_mode {
                                 status_parts.push("PANE MOVE MODE (h/j/k/l: move, z: zoom, Enter/Esc: exit)");
@@ -4337,14 +4764,6 @@ impl ApplicationHandler<UserEvent> for App {
                             }
                             if pane_mode_active {
                                 status_parts.push("PANE MODE (press pane number, Esc: exit)");
-                            }
-                            if self.config.features.left_drawer_mode == LeftDrawerMode::Collapsed
-                                && left_drawer_mode != LeftDrawerMode::Always
-                            {
-                                status_parts.push("Ctrl+Shift+E: Spaces");
-                            }
-                            if self.config.features.right_drawer && !right_drawer_open {
-                                status_parts.push("Ctrl+Shift+G: GitHub");
                             }
                             let mut right_edge = actual_area.x + actual_area.width - 14.0;
                             if prefix_mode {
@@ -4666,6 +5085,9 @@ impl ApplicationHandler<UserEvent> for App {
                                     ("Prev Item", kb_snapshot.drawer_prev.clone()),
                                     ("Next Plugin", kb_snapshot.drawer_next_plugin.clone()),
                                     ("Prev Plugin", kb_snapshot.drawer_prev_plugin.clone()),
+                                    ("Next Split Pane", kb_snapshot.drawer_next_pane.clone()),
+                                    ("Prev Split Pane", kb_snapshot.drawer_prev_pane.clone()),
+                                    ("Zoom Split Pane", kb_snapshot.drawer_toggle_zoom.clone()),
                                     ("Preview (In-App)", kb_snapshot.drawer_preview.clone()),
                                     ("Open (Browser)", kb_snapshot.drawer_open.clone()),
                                     ("Send to Pane", kb_snapshot.drawer_send_to_pane.clone()),
@@ -4989,7 +5411,17 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     need_redraw = true;
                 }
-                self.drawer_input_buf = drawer_input_buf;
+                self.focused_drawer_pane = focused_drawer_pane
+                    .min(self.right_drawer_panes.len().saturating_sub(1));
+                self.drawer_zoomed = drawer_zoomed && self.right_drawer_panes.len() > 1;
+                if drawer_ratios.len() == self.right_drawer_ratios.len() {
+                    self.right_drawer_ratios = drawer_ratios;
+                }
+                for (i, pane_ui) in drawer_panes.into_iter().enumerate() {
+                    if let Some(pane) = self.right_drawer_panes.get_mut(i) {
+                        pane.input_buf = pane_ui.input_buf;
+                    }
+                }
                 if close_body_preview {
                     self.drawer_preview_item = None;
                     need_redraw = true;
@@ -4998,28 +5430,34 @@ impl ApplicationHandler<UserEvent> for App {
                     self.open_body_preview(item);
                     need_redraw = true;
                 }
-                if cancel_action_prompt {
-                    self.drawer_input_action = None;
-                    self.drawer_input_buf.clear();
-                    need_redraw = true;
-                }
-                if let Some(prompt) = prompt_action_target {
-                    self.drawer_input_action = Some(prompt);
-                    self.drawer_input_buf.clear();
-                    need_redraw = true;
-                }
-                if let Some((act_id, item_id, input)) = invoke_action_target {
-                    self.trigger_drawer_action(act_id, item_id, input);
-                    need_redraw = true;
-                }
-                if let Some(p_idx) = switch_plugin_idx
-                    && p_idx != self.active_plugin_idx
+                if let Some(p_idx) = cancel_action_prompt_pane
+                    && let Some(pane) = self.right_drawer_panes.get_mut(p_idx)
                 {
-                    self.switch_drawer_plugin(p_idx);
+                    pane.input_action = None;
+                    pane.input_buf.clear();
                     need_redraw = true;
                 }
-                if refresh_requested {
-                    self.trigger_drawer_refresh();
+                if let Some((p_idx, act_id, item_id, ph)) = prompt_action_target
+                    && let Some(pane) = self.right_drawer_panes.get_mut(p_idx)
+                {
+                    pane.input_action = Some((act_id, item_id, ph));
+                    pane.input_buf.clear();
+                    need_redraw = true;
+                }
+                if let Some((p_idx, act_id, item_id, input)) = invoke_action_target {
+                    self.trigger_drawer_action(p_idx, act_id, item_id, input);
+                    need_redraw = true;
+                }
+                if let Some(pane_idx) = refresh_pane_idx {
+                    self.trigger_drawer_refresh_pane(pane_idx);
+                    need_redraw = true;
+                }
+                if refresh_all_requested {
+                    self.trigger_drawer_refresh_all();
+                    need_redraw = true;
+                }
+                if refresh_usage_requested {
+                    self.trigger_agent_usage_refresh();
                     need_redraw = true;
                 }
                 if let Some(url) = preview_url_target {
@@ -7347,6 +7785,7 @@ fn main() {
         .expect("failed to create event loop");
     let proxy = event_loop.create_proxy();
 
+    let (right_drawer_panes, right_drawer_ratios) = build_right_drawer_panes(&config);
     let mut app = App {
         config,
         theme,
@@ -7371,6 +7810,8 @@ fn main() {
         keybind_hints_scroll_offset: 0.0,
         keybind_hints_max_scroll: 0.0,
         agent_states: HashMap::new(),
+        agent_usage: Vec::new(),
+        last_usage_fetch: None,
         agent_scan_start: std::time::Instant::now(),
         last_agent_scan: std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(1))
@@ -7384,14 +7825,12 @@ fn main() {
         ui_ime_composing: false,
         last_ui_ime_commit: None,
         right_drawer_open,
-        active_plugin_idx: 0,
-        drawer_snapshot: DrawerSnapshot::default(),
+        right_drawer_panes,
+        right_drawer_ratios,
+        focused_drawer_pane: 0,
+        drawer_zoomed: false,
         drawer_cache: HashMap::new(),
-        drawer_selected_idx: 0,
-        drawer_scroll_to_selected: false,
         drawer_preview_item: None,
-        drawer_input_action: None,
-        drawer_input_buf: String::new(),
         cursor_pos: Pos2::ZERO,
         cell_size: (10.0, 22.0),
         selection: None,
@@ -7590,5 +8029,43 @@ mod tests {
             );
             assert_eq!(is_light_theme(&theme), expect_light, "{name}");
         }
+    }
+
+    #[test]
+    fn normalize_drawer_ratios_handles_valid_and_invalid_inputs() {
+        let equal = normalize_drawer_ratios(3, &[]);
+        assert_eq!(equal.len(), 3);
+        assert!((equal.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+
+        let custom = normalize_drawer_ratios(2, &[3.0, 1.0]);
+        assert!((custom[0] - 0.75).abs() < 1e-5);
+        assert!((custom[1] - 0.25).abs() < 1e-5);
+
+        let fallback = normalize_drawer_ratios(2, &[1.0, -0.5]);
+        assert!((fallback[0] - 0.5).abs() < 1e-5);
+        assert!((fallback[1] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn resolve_pane_plugin_idx_matches_configured_id_or_falls_back() {
+        use term_core::config::DrawerPluginConfig;
+        let plugins = vec![
+            DrawerPluginConfig {
+                id: "github".to_string(),
+                ..Default::default()
+            },
+            DrawerPluginConfig {
+                id: "docs".to_string(),
+                ..Default::default()
+            },
+            DrawerPluginConfig {
+                id: "calendar".to_string(),
+                ..Default::default()
+            },
+        ];
+        let configured = vec!["calendar".to_string(), "missing".to_string()];
+        assert_eq!(resolve_pane_plugin_idx(0, &configured, &plugins), 2);
+        assert_eq!(resolve_pane_plugin_idx(1, &configured, &plugins), 1);
+        assert_eq!(resolve_pane_plugin_idx(2, &configured, &plugins), 2);
     }
 }
