@@ -454,6 +454,8 @@ struct App {
     agent_scan_deferred: bool,
     left_drawer_mode: LeftDrawerMode,
     left_drawer_selected_idx: usize,
+    hovered_ws_preview: Option<(usize, Option<usize>)>,
+    hovered_go_to_preview: Option<(usize, Option<usize>)>,
     renaming_workspace_idx: Option<usize>,
     rename_buf: String,
     rename_modal: Option<(RenameTarget, String)>,
@@ -3255,7 +3257,6 @@ impl ApplicationHandler<UserEvent> for App {
                 let cursor_look = self.cursor_look();
                 let hovered_link = self.hovered_link.clone();
                 let area = self.terminal_area();
-                let focused_pane = self.manager.active_tab().focused_pane;
                 let pane_move_mode = self.router.mode == InputMode::PaneMove;
                 let pane_resize_mode = self.router.mode == InputMode::PaneResize;
                 let prefix_mode = self.router.mode == InputMode::Prefix;
@@ -3284,7 +3285,13 @@ impl ApplicationHandler<UserEvent> for App {
                     self.go_to_selected_idx.min(go_to_items.len() - 1)
                 };
                 let mut go_to_click_target: Option<GoToItem> = None;
+                let prev_go_to_hover = self.hovered_go_to_preview;
+                let mut hovered_go_to_preview: Option<(usize, Option<usize>)> = None;
+                let go_to_selected_target = go_to_items
+                    .get(go_to_selected_idx)
+                    .map(|it| (it.ws_idx, Some(it.tab_idx)));
                 let left_drawer_mode = self.left_drawer_mode;
+                let left_drawer_selecting = self.router.mode == InputMode::LeftDrawer;
                 let left_selected = self.left_drawer_selected_idx;
                 let active_ws_idx = self.manager.active_workspace;
                 let active_tab_idx = self.manager.active_workspace().active_tab;
@@ -3426,6 +3433,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let mut commit_modal_rename: Option<(RenameTarget, String)> = None;
                 let mut cancel_modal_rename = false;
                 let mut start_tab_rename: Option<usize> = None;
+                let mut hovered_ws_preview: Option<(usize, Option<usize>)> = None;
                 let mut select_tab_idx: Option<usize> = None;
                 let mut close_tab_idx: Option<usize> = None;
                 let mut new_tab_requested = false;
@@ -3507,6 +3515,7 @@ impl ApplicationHandler<UserEvent> for App {
                                         };
 
                                         let mut child_interacted = false;
+                                        let mut hovered_tab: Option<usize> = None;
                                         let card_resp = egui::Frame::new()
                                             .fill(fill)
                                             .stroke(stroke)
@@ -3599,6 +3608,9 @@ impl ApplicationHandler<UserEvent> for App {
                                                             if tab_resp.contains_pointer() {
                                                                 child_interacted = true;
                                                             }
+                                                            if tab_resp.hovered() {
+                                                                hovered_tab = Some(t_idx);
+                                                            }
                                                             if tab_resp.clicked() {
                                                                 switch_tab_target =
                                                                     Some((idx, t_idx));
@@ -3608,14 +3620,37 @@ impl ApplicationHandler<UserEvent> for App {
                                                 }
                                             })
                                             .response;
-                                        if renaming_idx != Some(idx)
+                                        let interact_resp = if renaming_idx != Some(idx)
                                             && !child_interacted
-                                            && card_resp
-                                                .interact(egui::Sense::click())
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .clicked()
                                         {
-                                            switch_ws_target = Some(idx);
+                                            let resp = card_resp
+                                                .interact(egui::Sense::click())
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            if resp.clicked() {
+                                                switch_ws_target = Some(idx);
+                                            }
+                                            Some(resp)
+                                        } else {
+                                            None
+                                        };
+                                        let card_hovered = renaming_idx != Some(idx)
+                                            && (card_resp.contains_pointer()
+                                                || interact_resp
+                                                    .as_ref()
+                                                    .is_some_and(|r| r.hovered()));
+                                        if card_hovered {
+                                            hovered_ws_preview = Some((idx, hovered_tab));
+                                            if !is_selected {
+                                                ui.painter().rect_stroke(
+                                                    card_resp.rect,
+                                                    4.0,
+                                                    Stroke::new(
+                                                        1.0_f32,
+                                                        accent.linear_multiply(0.65),
+                                                    ),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                            }
                                         }
                                         ui.add_space(4.0);
                                     }
@@ -3857,14 +3892,20 @@ impl ApplicationHandler<UserEvent> for App {
                                         );
                                     }
                                     ui.add_space(6.0);
-                                    for (idx, (_, _, _, _, _)) in ws_summaries.iter().enumerate() {
+                                    for (idx, (ws_name, _, _, _, _)) in ws_summaries.iter().enumerate() {
                                         let is_active = idx == active_ws_idx;
                                         let label = if idx == 0 {
                                             "★".to_string()
                                         } else {
                                             format!("{idx}")
                                         };
-                                        if ui.selectable_label(is_active, label).clicked() {
+                                        let resp = ui
+                                            .selectable_label(is_active, label)
+                                            .on_hover_text(ws_name);
+                                        if resp.hovered() {
+                                            hovered_ws_preview = Some((idx, None));
+                                        }
+                                        if resp.clicked() {
                                             switch_ws_target = Some(idx);
                                         }
                                     }
@@ -4476,7 +4517,37 @@ impl ApplicationHandler<UserEvent> for App {
                                 height: panel_rect.height().max(80.0),
                             };
                             computed_terminal_area = Some(actual_area);
-                            let visible_panes = self.manager.active_tab().visible_rects(actual_area);
+                            let effective_preview_hover = select_effective_preview_hover(
+                                hovered_ws_preview,
+                                go_to_open,
+                                prev_go_to_hover,
+                                go_to_selected_target,
+                                left_drawer_selecting,
+                                left_selected,
+                            );
+                            let preview_target =
+                                resolve_preview_target(&self.manager, effective_preview_hover);
+                            let is_previewing = preview_target.is_some();
+                            let (display_tab, preview_label) = match preview_target {
+                                Some((ws_idx, tab_idx)) => {
+                                    let ws = &self.manager.workspaces[ws_idx];
+                                    let tab = &ws.tabs[tab_idx];
+                                    let label = if ws.tabs.len() > 1 {
+                                        let tab_name = tab
+                                            .name
+                                            .as_deref()
+                                            .map(str::to_string)
+                                            .unwrap_or_else(|| format!("Tab {}", tab_idx + 1));
+                                        format!("PREVIEW: {} · {}", ws.name, tab_name)
+                                    } else {
+                                        format!("PREVIEW: {}", ws.name)
+                                    };
+                                    (tab, Some(label))
+                                }
+                                None => (self.manager.active_tab(), None),
+                            };
+                            let visible_panes = display_tab.visible_rects(actual_area);
+                            let display_focused_pane = display_tab.focused_pane;
 
                             let font_id = FontId::new(font_size, FontFamily::Monospace);
                             let (char_w, row_h) = ui.fonts_mut(|f| {
@@ -4506,7 +4577,17 @@ impl ApplicationHandler<UserEvent> for App {
                                     Pos2::new(rect.x, rect.y),
                                     Vec2::new(rect.width, rect.height),
                                 );
-                                let is_focused = *pane_id == focused_pane;
+                                let is_focused = !is_previewing && *pane_id == display_focused_pane;
+                                let pane_selection = if is_previewing {
+                                    None
+                                } else {
+                                    selection.filter(|(p, _, _)| p == pane_id)
+                                };
+                                let pane_hovered_link = if is_previewing {
+                                    None
+                                } else {
+                                    hovered_link.as_deref()
+                                };
                                 let painter = ui.painter().with_clip_rect(egui_rect);
 
                                 let border_color = if is_focused && prefix_mode {
@@ -4540,8 +4621,9 @@ impl ApplicationHandler<UserEvent> for App {
                                         as usize;
 
                                 if self.config.features.multiplexer_mode {
-                                    if self.mux_last_sizes.get(pane_id).copied()
-                                        != Some((target_cols, target_rows))
+                                    if !is_previewing
+                                        && self.mux_last_sizes.get(pane_id).copied()
+                                            != Some((target_cols, target_rows))
                                     {
                                         pending_resizes.push((*pane_id, target_cols, target_rows));
                                     }
@@ -4556,10 +4638,10 @@ impl ApplicationHandler<UserEvent> for App {
                                             row_h,
                                             &font_id,
                                             is_focused,
-                                            selection.filter(|(p, _, _)| p == pane_id),
+                                            pane_selection,
                                             &theme,
                                             cursor_look,
-                                            hovered_link.as_deref(),
+                                            pane_hovered_link,
                                             &mut glyph_cells,
                                         );
                                         if is_focused {
@@ -4578,7 +4660,9 @@ impl ApplicationHandler<UserEvent> for App {
                                         }
                                     }
                                 } else if let Some(runtime) = self.panes.get(pane_id) {
-                                    if (target_cols, target_rows) != runtime.last_size {
+                                    if !is_previewing
+                                        && (target_cols, target_rows) != runtime.last_size
+                                    {
                                         pending_resizes.push((*pane_id, target_cols, target_rows));
                                     }
 
@@ -4594,10 +4678,10 @@ impl ApplicationHandler<UserEvent> for App {
                                             row_h,
                                             &font_id,
                                             is_focused,
-                                            selection.filter(|(p, _, _)| p == pane_id),
+                                            pane_selection,
                                             &theme,
                                             cursor_look,
-                                            hovered_link.as_deref(),
+                                            pane_hovered_link,
                                             &mut glyph_cells,
                                         );
                                         if is_focused {
@@ -4830,6 +4914,33 @@ impl ApplicationHandler<UserEvent> for App {
                                     pal.muted,
                                 );
                             }
+                            if let Some(preview_text) = preview_label {
+                                ui.painter().rect_stroke(
+                                    panel_rect.shrink(1.0),
+                                    2.0,
+                                    Stroke::new(2.0, pal.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let badge_font = FontId::new(12.0, FontFamily::Monospace);
+                                let badge_fg = Color32::from_rgb(0x1e, 0x20, 0x30);
+                                let galley = ui.painter().layout_no_wrap(
+                                    preview_text,
+                                    badge_font,
+                                    badge_fg,
+                                );
+                                let badge_size = galley.size() + Vec2::new(16.0, 6.0);
+                                let badge_pos = Pos2::new(
+                                    actual_area.x + (actual_area.width - badge_size.x) * 0.5,
+                                    actual_area.y + 8.0,
+                                );
+                                let badge_rect = Rect::from_min_size(badge_pos, badge_size);
+                                ui.painter().rect_filled(badge_rect, 4.0, pal.accent);
+                                ui.painter().galley(
+                                    badge_pos + Vec2::new(8.0, 3.0),
+                                    galley,
+                                    badge_fg,
+                                );
+                            }
                         });
 
                     if let Some((target, mut buf)) = rename_modal.take() {
@@ -5037,7 +5148,14 @@ impl ApplicationHandler<UserEvent> for App {
                                             if is_selected {
                                                 resp.scroll_to_me(None);
                                             }
-                                            if resp.interact(egui::Sense::click()).clicked() {
+                                            let row_resp = resp
+                                                .interact(egui::Sense::click())
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            if row_resp.hovered() {
+                                                hovered_go_to_preview =
+                                                    Some((item.ws_idx, Some(item.tab_idx)));
+                                            }
+                                            if row_resp.clicked() {
                                                 go_to_click_target = Some(item.clone());
                                             }
                                         }
@@ -5371,6 +5489,14 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if toggle_left_collapse {
                     self.handle_action(Action::ToggleLeftDrawerCollapse);
+                    need_redraw = true;
+                }
+                if hovered_ws_preview != self.hovered_ws_preview {
+                    self.hovered_ws_preview = hovered_ws_preview;
+                    need_redraw = true;
+                }
+                if hovered_go_to_preview != self.hovered_go_to_preview {
+                    self.hovered_go_to_preview = hovered_go_to_preview;
                     need_redraw = true;
                 }
                 if let Some(ws_idx) = switch_ws_target {
@@ -6500,6 +6626,45 @@ fn filtered_go_to_items(manager: &WorkspaceManager, query: &str) -> Vec<GoToItem
         }
     }
     items
+}
+
+/// ホバー中のワークスペース／タブから、メイン画面にプレビュー表示すべき `(ws_idx, tab_idx)` を解決する。
+/// 現在表示中のワークスペースかつアクティブタブと同じ場合は `None` を返す。
+fn resolve_preview_target(
+    manager: &WorkspaceManager,
+    hovered: Option<(usize, Option<usize>)>,
+) -> Option<(usize, usize)> {
+    let (ws_idx, opt_tab_idx) = hovered?;
+    let ws = manager.workspaces.get(ws_idx)?;
+    let tab_idx = opt_tab_idx.unwrap_or(ws.active_tab);
+    if tab_idx >= ws.tabs.len() {
+        return None;
+    }
+    if ws_idx == manager.active_workspace && tab_idx == ws.active_tab {
+        return None;
+    }
+    Some((ws_idx, tab_idx))
+}
+
+/// ホバー中または選択中のワークスペース／タブから、プレビュー候補を決定する。
+/// マウスホバーを最優先し、続いて GoTo モーダル、左ドロワー選択モードの順にフォールバックする。
+fn select_effective_preview_hover(
+    hovered_ws_preview: Option<(usize, Option<usize>)>,
+    go_to_open: bool,
+    hovered_go_to_preview: Option<(usize, Option<usize>)>,
+    go_to_selected_target: Option<(usize, Option<usize>)>,
+    left_drawer_selecting: bool,
+    left_selected: usize,
+) -> Option<(usize, Option<usize>)> {
+    hovered_ws_preview
+        .or_else(|| {
+            if go_to_open {
+                hovered_go_to_preview.or(go_to_selected_target)
+            } else {
+                None
+            }
+        })
+        .or_else(|| left_drawer_selecting.then_some((left_selected, None)))
 }
 
 struct TermTextCallback {
@@ -7864,6 +8029,8 @@ fn main() {
         agent_scan_deferred: false,
         left_drawer_mode,
         left_drawer_selected_idx: 0,
+        hovered_ws_preview: None,
+        hovered_go_to_preview: None,
         renaming_workspace_idx: None,
         rename_buf: String::new(),
         rename_modal: None,
@@ -8112,5 +8279,76 @@ mod tests {
         assert_eq!(resolve_pane_plugin_idx(0, &configured, &plugins), 2);
         assert_eq!(resolve_pane_plugin_idx(1, &configured, &plugins), 1);
         assert_eq!(resolve_pane_plugin_idx(2, &configured, &plugins), 2);
+    }
+
+    #[test]
+    fn resolve_preview_target_returns_only_non_active_views() {
+        let mut mgr = WorkspaceManager::new(1);
+        mgr.add_tab(2);
+        mgr.switch_tab(0);
+        let dev_idx = mgr.add_workspace("Dev 1".to_string(), 3);
+        mgr.add_tab(4);
+        mgr.switch_tab(1);
+        mgr.switch_workspace(0);
+
+        // アクティブなワークスペース＆アクティブなタブにはプレビュー不要
+        assert_eq!(resolve_preview_target(&mgr, None), None);
+        assert_eq!(resolve_preview_target(&mgr, Some((0, None))), None);
+        assert_eq!(resolve_preview_target(&mgr, Some((0, Some(0)))), None);
+
+        // 同じワークスペースでも別タブをホバーしたときはプレビュー対象になる
+        assert_eq!(resolve_preview_target(&mgr, Some((0, Some(1)))), Some((0, 1)));
+
+        // 別ワークスペースにホバーしたときはそのワークスペースのアクティブタブになる
+        assert_eq!(
+            resolve_preview_target(&mgr, Some((dev_idx, None))),
+            Some((dev_idx, 1))
+        );
+        assert_eq!(
+            resolve_preview_target(&mgr, Some((dev_idx, Some(0)))),
+            Some((dev_idx, 0))
+        );
+
+        // 範囲外は無視する
+        assert_eq!(resolve_preview_target(&mgr, Some((99, None))), None);
+        assert_eq!(resolve_preview_target(&mgr, Some((dev_idx, Some(99)))), None);
+    }
+
+    #[test]
+    fn select_effective_preview_hover_prioritizes_hover_then_goto_then_left_drawer() {
+        // マウスホバーが最優先
+        assert_eq!(
+            select_effective_preview_hover(
+                Some((2, Some(1))),
+                true,
+                Some((1, Some(0))),
+                Some((3, Some(0))),
+                true,
+                4,
+            ),
+            Some((2, Some(1)))
+        );
+
+        // GoTo モーダルが開いていればホバー -> 選択中の順に優先
+        assert_eq!(
+            select_effective_preview_hover(None, true, Some((1, Some(0))), Some((3, Some(0))), true, 4),
+            Some((1, Some(0)))
+        );
+        assert_eq!(
+            select_effective_preview_hover(None, true, None, Some((3, Some(0))), true, 4),
+            Some((3, Some(0)))
+        );
+
+        // GoTo が閉じていて左ドロワー選択モード中なら left_selected を使う
+        assert_eq!(
+            select_effective_preview_hover(None, false, Some((1, Some(0))), Some((3, Some(0))), true, 4),
+            Some((4, None))
+        );
+
+        // どれにも該当しなければ None
+        assert_eq!(
+            select_effective_preview_hover(None, false, None, Some((3, Some(0))), false, 4),
+            None
+        );
     }
 }
