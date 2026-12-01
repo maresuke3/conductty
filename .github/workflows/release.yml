@@ -200,6 +200,8 @@ jobs:
             <key>CFBundleIconFile</key><string>AppIcon</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>NSHighResolutionCapable</key><true/>
+            <key>NSCalendarsUsageDescription</key><string>Conductty Calendar plugin displays today's calendar events in the right drawer.</string>
+            <key>NSCalendarsFullAccessUsageDescription</key><string>Conductty Calendar plugin displays today's calendar events in the right drawer.</string>
           </dict>
           </plist>
           EOF
