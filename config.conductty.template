@@ -24,6 +24,8 @@ left_drawer_mode = "collapsed"
 left_drawer_toggle_button = true
 right_drawer = true
 right_drawer_default_open = false
+# 右Drawer閉鎖時に右端の開閉レール(<)を表示するかどうか
+right_drawer_toggle_button = true
 # 右Drawerの分割数: 1 | 2 | 3
 # right_drawer_split = 2
 # 各ペイン（上から順）に表示するプラグインID
@@ -109,7 +111,7 @@ drawer_preview = "enter, b"
 drawer_open = "ctrl+enter, cmd+enter, o"
 drawer_send_to_pane = "s"
 drawer_refresh = "r"
-drawer_close = "esc, q"
+drawer_close = "esc, q, c"
 go_to = "prefix+g"
 go_to_next = "j, down, ctrl+j, ctrl+n"
 go_to_prev = "k, up, ctrl+k, ctrl+p"

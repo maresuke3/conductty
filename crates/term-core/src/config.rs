@@ -97,6 +97,7 @@ pub struct FeaturesConfig {
     pub left_drawer_toggle_button: bool,
     pub right_drawer: bool,
     pub right_drawer_default_open: bool,
+    pub right_drawer_toggle_button: bool,
     /// 右Drawerの分割数 (1..=3)
     pub right_drawer_split: usize,
     /// 右Drawerの各ペイン（上から順）に表示するプラグインID
@@ -302,6 +303,7 @@ impl Default for FeaturesConfig {
             left_drawer_toggle_button: true,
             right_drawer: true,
             right_drawer_default_open: false,
+            right_drawer_toggle_button: true,
             right_drawer_split: 1,
             right_drawer_panes: Vec::new(),
             right_drawer_ratios: Vec::new(),
@@ -372,7 +374,7 @@ impl Default for KeybindsConfig {
             drawer_open: "ctrl+enter, cmd+enter, o".to_string(),
             drawer_send_to_pane: "s".to_string(),
             drawer_refresh: "r".to_string(),
-            drawer_close: "esc, q".to_string(),
+            drawer_close: "esc, q, c".to_string(),
             go_to: "ctrl+shift+space".to_string(),
             go_to_next: "j, down, ctrl+j, ctrl+n".to_string(),
             go_to_prev: "k, up, ctrl+k, ctrl+p".to_string(),

@@ -53,6 +53,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 
 const LEFT_DRAWER_WIDTH: f32 = 240.0;
 const LEFT_RAIL_WIDTH: f32 = 32.0;
+const RIGHT_RAIL_WIDTH: f32 = 32.0;
 const TAB_BAR_HEIGHT: f32 = 32.0;
 const RIGHT_DRAWER_WIDTH: f32 = 340.0;
 const RIGHT_BROWSER_WIDTH: f32 = 560.0;
@@ -549,12 +550,20 @@ impl App {
             } else {
                 RIGHT_DRAWER_WIDTH.min(w * 0.45)
             }
+        } else if self.config.features.right_drawer
+            && self.config.features.right_drawer_toggle_button
+        {
+            RIGHT_RAIL_WIDTH
         } else {
             0.0
         };
 
         let top_y = if self.manager.active_workspace().tabs.len() > 1 {
             TAB_BAR_HEIGHT
+        } else if self.config.features.right_drawer
+            && self.config.features.right_drawer_toggle_button
+        {
+            RIGHT_RAIL_WIDTH
         } else {
             0.0
         };
@@ -3398,6 +3407,9 @@ impl ApplicationHandler<UserEvent> for App {
                     self.config.features.left_drawer_mode == LeftDrawerMode::Collapsed;
                 let show_left_toggle =
                     can_collapse_left && self.config.features.left_drawer_toggle_button;
+                let show_right_toggle = self.config.features.right_drawer
+                    && self.config.features.right_drawer_toggle_button;
+                let mut open_drawer_requested = false;
                 let mut switch_ws_target: Option<usize> = None;
                 let mut switch_tab_target: Option<(usize, usize)> = None;
                 let mut start_rename_idx: Option<usize> = None;
@@ -3994,7 +4006,8 @@ impl ApplicationHandler<UserEvent> for App {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if ui.button("x").clicked() {
+                                            let close_lbl = if show_right_toggle { ">>" } else { "x" };
+                                            if ui.button(close_lbl).clicked() {
                                                 close_drawer_requested = true;
                                             }
                                             let refresh_lbl = if current_split > 1 {
@@ -4349,6 +4362,25 @@ impl ApplicationHandler<UserEvent> for App {
                                         }
                                     }
                                 }
+                            });
+                    } else if show_right_toggle {
+                        egui::Panel::right("conductty_right_rail")
+                            .exact_size(RIGHT_RAIL_WIDTH)
+                            .resizable(false)
+                            .frame(
+                                egui::Frame::new()
+                                    .fill(panel_color(theme.drawer_bg, ui_opacity))
+                                    .inner_margin(4.0),
+                            )
+                            .show(ui, |ui| {
+                                ui.with_layout(
+                                    egui::Layout::bottom_up(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button("<").clicked() {
+                                            open_drawer_requested = true;
+                                        }
+                                    },
+                                );
                             });
                     }
 
@@ -5386,6 +5418,19 @@ impl ApplicationHandler<UserEvent> for App {
                             event_loop.exit();
                             return;
                         }
+                    }
+                    need_redraw = true;
+                }
+                if open_drawer_requested {
+                    self.right_drawer_open = true;
+                    let mut to_refresh = Vec::new();
+                    for (i, pane) in self.right_drawer_panes.iter().enumerate() {
+                        if pane.snapshot.sections.is_empty() && !pane.snapshot.is_loading {
+                            to_refresh.push(i);
+                        }
+                    }
+                    for i in to_refresh {
+                        self.trigger_drawer_refresh_pane(i);
                     }
                     need_redraw = true;
                 }
