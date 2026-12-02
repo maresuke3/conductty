@@ -3,6 +3,7 @@
 mod agent_usage;
 mod browser;
 mod markdown_html;
+mod review;
 mod theme_picker;
 mod updater;
 mod win_backdrop;
@@ -74,6 +75,8 @@ enum UserEvent {
     PaneExited(PaneId),
     DrawerUpdated(DrawerSnapshot),
     FloatingPluginUpdated(usize, DrawerSnapshot),
+    ReviewDiffLoaded(review::ReviewSnapshot),
+    ReviewAiDone(Result<(), String>),
     AgentUsageUpdated(Vec<AgentUsageQuota>),
     MuxDelta(Option<WorkspaceManager>, Vec<(PaneId, GridSnapshot)>),
     IpcRequest(MuxRequest, tokio::sync::oneshot::Sender<MuxResponse>),
@@ -103,6 +106,13 @@ struct QuickTerminalWindow {
     keys_sent_to_pty: std::collections::HashSet<PhysicalKey>,
     wheel_pixel_acc: f64,
     wheel_line_acc: f64,
+}
+
+struct ReviewWindow {
+    window: Arc<Window>,
+    gpu: GpuState,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
 }
 
 fn panel_color([r, g, b]: [u8; 3], opacity: f32) -> Color32 {
@@ -480,6 +490,7 @@ struct App {
     floating_plugin_filtering: bool,
     floating_plugin_query: String,
     floating_plugin_selected_idx: usize,
+    review: review::ReviewModalState,
     keybind_hints_open: bool,
     keybind_hints_scroll_offset: f32,
     keybind_hints_max_scroll: f32,
@@ -499,6 +510,8 @@ struct App {
     floating_terminal_terminal_rect: Option<CoreRect>,
     quick_window: Option<QuickTerminalWindow>,
     pending_open_quick_window: bool,
+    review_window: Option<ReviewWindow>,
+    pending_open_review_window: bool,
     double_ctrl_detector: DoubleCtrlDetector,
     global_hotkey_manager: Option<GlobalHotKeyManager>,
     registered_quick_hotkey: Option<HotKey>,
@@ -813,6 +826,283 @@ impl App {
     fn close_quick_terminal(&mut self) {
         self.quick_window = None;
         self.pending_open_quick_window = false;
+    }
+
+    fn close_review_window(&mut self) {
+        self.review_window = None;
+        self.pending_open_review_window = false;
+        self.review.open = false;
+        if let Some(window) = &self.window {
+            window.focus_window();
+            window.request_redraw();
+        }
+    }
+
+    fn create_review_window(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(rw) = &self.review_window {
+            rw.window.focus_window();
+            rw.window.request_redraw();
+            return;
+        }
+        let attrs = WindowAttributes::default()
+            .with_title("Conductty Code Review")
+            .with_inner_size(winit::dpi::LogicalSize::new(1180.0, 780.0))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(720.0, 480.0));
+        let Ok(window) = event_loop.create_window(attrs) else {
+            return;
+        };
+        let window = Arc::new(window);
+        let egui_ctx = egui::Context::default();
+        configure_fonts(&egui_ctx, &self.config.appearance.font_families);
+        apply_theme_visuals(&egui_ctx, &self.theme);
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        );
+        let gpu = GpuState::new(
+            window.clone(),
+            &self.rt,
+            false,
+            &self.config.appearance.font_families,
+        );
+        window.set_ime_allowed(true);
+        window.focus_window();
+        window.request_redraw();
+        self.review.open = true;
+        self.review_window = Some(ReviewWindow {
+            window,
+            gpu,
+            egui_ctx,
+            egui_state,
+        });
+    }
+
+    fn apply_review_ui_action(&mut self, action: review::ReviewUiAction) -> bool {
+        match action {
+            review::ReviewUiAction::None => false,
+            review::ReviewUiAction::CompleteReview => {
+                if let Some(rf) = &self.review.review_file
+                    && let Err(err) = review::save_review_state(rf, &self.review.state)
+                {
+                    self.review.error = Some(err);
+                }
+                self.close_review_window();
+                false
+            }
+            review::ReviewUiAction::Lgtm => {
+                self.review.state.status = review::ReviewStatus::Lgtm;
+                for t in &mut self.review.state.threads {
+                    t.resolved = true;
+                }
+                if let Some(rf) = &self.review.review_file
+                    && let Err(err) = review::save_review_state(rf, &self.review.state)
+                {
+                    self.review.error = Some(err);
+                }
+                self.close_review_window();
+                false
+            }
+            review::ReviewUiAction::Refresh => {
+                self.trigger_review_refresh();
+                true
+            }
+            review::ReviewUiAction::ToggleScope => {
+                self.review.scope = match self.review.scope {
+                    review::DiffScope::WorkingTree => review::DiffScope::LastCommit,
+                    review::DiffScope::LastCommit => review::DiffScope::WorkingTree,
+                };
+                self.trigger_review_refresh();
+                true
+            }
+            review::ReviewUiAction::SubmitToAi => {
+                self.submit_review_to_ai();
+                true
+            }
+            review::ReviewUiAction::ClearAll => {
+                self.review.state.threads.clear();
+                self.review.state.status = review::ReviewStatus::Open;
+                self.review.state.last_error = None;
+                if let Some(rf) = &self.review.review_file {
+                    let _ = review::save_review_state(rf, &self.review.state);
+                }
+                true
+            }
+            review::ReviewUiAction::SaveState => {
+                if let Some(rf) = &self.review.review_file
+                    && let Err(err) = review::save_review_state(rf, &self.review.state)
+                {
+                    self.review.error = Some(err);
+                }
+                true
+            }
+        }
+    }
+
+    fn handle_review_window_event(&mut self, event: WindowEvent) {
+        let Some(mut rw) = self.review_window.take() else {
+            return;
+        };
+
+        let mut close_now = false;
+        let mut need_redraw = false;
+
+        let is_typing =
+            self.review.draft_target.is_some() || rw.egui_ctx.egui_wants_keyboard_input();
+        if !is_typing
+            && let WindowEvent::KeyboardInput { event: ref key_ev, .. } = event
+            && key_ev.state == ElementState::Pressed
+        {
+            let handled = match &key_ev.logical_key {
+                Key::Named(NamedKey::ArrowDown) => {
+                    if self.review.total_nav_rows > 0 {
+                        self.review.cursor_idx = (self.review.cursor_idx + 1)
+                            .min(self.review.total_nav_rows - 1);
+                        self.review.scroll_to_cursor = true;
+                    }
+                    true
+                }
+                Key::Named(NamedKey::ArrowUp) => {
+                    self.review.cursor_idx = self.review.cursor_idx.saturating_sub(1);
+                    self.review.scroll_to_cursor = true;
+                    true
+                }
+                Key::Character(s) => match s.as_str() {
+                    "j" => {
+                        if self.review.total_nav_rows > 0 {
+                            self.review.cursor_idx = (self.review.cursor_idx + 1)
+                                .min(self.review.total_nav_rows - 1);
+                            self.review.scroll_to_cursor = true;
+                        }
+                        true
+                    }
+                    "k" => {
+                        self.review.cursor_idx = self.review.cursor_idx.saturating_sub(1);
+                        self.review.scroll_to_cursor = true;
+                        true
+                    }
+                    "g" => {
+                        self.review.cursor_idx = 0;
+                        self.review.scroll_to_cursor = true;
+                        true
+                    }
+                    "G" => {
+                        if self.review.total_nav_rows > 0 {
+                            self.review.cursor_idx = self.review.total_nav_rows - 1;
+                            self.review.scroll_to_cursor = true;
+                        }
+                        true
+                    }
+                    "c" => {
+                        if let Some(target) = self.review.cursor_target.clone() {
+                            self.review.draft_target = Some(target);
+                            self.review.draft_buf.clear();
+                            self.review.focus_draft_next_frame = true;
+                        }
+                        true
+                    }
+                    "v" => {
+                        self.review.view_mode = match self.review.view_mode {
+                            review::DiffViewMode::Unified => review::DiffViewMode::Split,
+                            review::DiffViewMode::Split => review::DiffViewMode::Unified,
+                        };
+                        true
+                    }
+                    "r" => {
+                        self.trigger_review_refresh();
+                        true
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if handled {
+                rw.window.request_redraw();
+                self.review_window = Some(rw);
+                return;
+            }
+        }
+
+        let response = rw.egui_state.on_window_event(&rw.window, &event);
+        if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
+            rw.window.request_redraw();
+        }
+
+        match event {
+            WindowEvent::CloseRequested => {
+                close_now = true;
+            }
+            WindowEvent::Resized(size) => {
+                rw.gpu.resize(size.width, size.height);
+                rw.window.request_redraw();
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && matches!(event.logical_key, Key::Named(NamedKey::Escape)) =>
+            {
+                if self.review.draft_target.is_some() {
+                    self.review.draft_target = None;
+                    self.review.draft_buf.clear();
+                    need_redraw = true;
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let raw_input = rw.egui_state.take_egui_input(&rw.window);
+                let theme = self.theme;
+                let pal = UiPalette::new(&theme);
+                let mut review_modal = std::mem::take(&mut self.review);
+                let mut review_action = review::ReviewUiAction::None;
+
+                let mut full_output = rw.egui_ctx.run_ui(raw_input, |ui| {
+                    review_action = review::render_review_panel(
+                        ui,
+                        panel_color(theme.drawer_bg, 1.0),
+                        pal.accent,
+                        pal.fg,
+                        pal.muted,
+                        pal.dim,
+                        pal.card_active,
+                        &mut review_modal,
+                    );
+                });
+
+                self.review = review_modal;
+                let platform_output = std::mem::take(&mut full_output.platform_output);
+                rw.egui_state.handle_platform_output(&rw.window, platform_output);
+
+                let bg = bg_from_rgb(theme.bg, 1.0);
+                match rw.gpu.render_egui(&rw.window, &rw.egui_ctx, full_output, bg) {
+                    RenderStatus::Ok => {}
+                    RenderStatus::Reconfigure => {
+                        let size = rw.window.inner_size();
+                        rw.gpu.resize(size.width, size.height);
+                    }
+                }
+
+                need_redraw = self.apply_review_ui_action(review_action);
+                if self.review_window.is_none() && !self.review.open {
+                    close_now = true;
+                }
+            }
+            _ => {}
+        }
+
+        if close_now {
+            self.review_window = None;
+            self.review.open = false;
+            if let Some(window) = &self.window {
+                window.focus_window();
+                window.request_redraw();
+            }
+        } else {
+            if need_redraw {
+                rw.window.request_redraw();
+            }
+            self.review_window = Some(rw);
+        }
     }
 
     fn create_quick_terminal_window(&mut self, event_loop: &ActiveEventLoop) {
@@ -2268,7 +2558,11 @@ impl App {
 
     fn send_text_to_focused_pane(&mut self, text: &str) {
         let focused = self.active_target_pane();
-        if let Some(pane) = self.overlay_runtime_mut(focused) {
+        self.send_text_to_pane(focused, text);
+    }
+
+    fn send_text_to_pane(&mut self, target: PaneId, text: &str) {
+        if let Some(pane) = self.overlay_runtime_mut(target) {
             let bracketed = pane.grid.lock().map(|g| g.bracketed_paste).unwrap_or(false);
             if bracketed {
                 let wrapped = format!("\x1b[200~{text}\x1b[201~");
@@ -2281,7 +2575,7 @@ impl App {
         if self.config.features.multiplexer_mode {
             let bracketed = self
                 .mux_snapshots
-                .get(&focused)
+                .get(&target)
                 .is_some_and(|s| s.bracketed_paste);
             let payload = if bracketed {
                 format!("\x1b[200~{text}\x1b[201~")
@@ -2289,10 +2583,10 @@ impl App {
                 text.to_string()
             };
             self.send_mux_action(MuxRequest::WriteBytes {
-                pane_id: focused,
+                pane_id: target,
                 bytes: payload.into_bytes(),
             });
-        } else if let Some(pane) = self.panes.get_mut(&focused) {
+        } else if let Some(pane) = self.panes.get_mut(&target) {
             let bracketed = pane.grid.lock().map(|g| g.bracketed_paste).unwrap_or(false);
             if bracketed {
                 let wrapped = format!("\x1b[200~{text}\x1b[201~");
@@ -2300,6 +2594,122 @@ impl App {
             } else {
                 let _ = pane.pty.write_bytes(text.as_bytes());
             }
+        }
+    }
+
+    fn send_prompt_to_pane(&mut self, target: PaneId, prompt: &str) {
+        self.send_text_to_pane(target, prompt);
+        if self.config.features.multiplexer_mode {
+            self.send_mux_action(MuxRequest::WriteBytes {
+                pane_id: target,
+                bytes: b"\r".to_vec(),
+            });
+        } else if let Some(pane) = self.panes.get_mut(&target) {
+            let _ = pane.pty.write_bytes(b"\r");
+        }
+    }
+
+    fn trigger_review_refresh(&mut self) {
+        let focused = self.manager.active_tab().focused_pane;
+        let mut candidate_cwds: Vec<PathBuf> = Vec::new();
+        if let Some(c) = self.pane_title_and_cwd(focused).1 {
+            candidate_cwds.push(PathBuf::from(c));
+        }
+        for tab in &self.manager.active_workspace().tabs {
+            for pid in tab.all_panes() {
+                if pid != focused
+                    && let Some(c) = self.pane_title_and_cwd(pid).1
+                {
+                    candidate_cwds.push(PathBuf::from(c));
+                }
+            }
+        }
+        if let Ok(cur) = std::env::current_dir() {
+            candidate_cwds.push(cur);
+        }
+        let cwd = candidate_cwds
+            .iter()
+            .find(|p| p.join(".git").exists())
+            .or_else(|| candidate_cwds.first())
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("."));
+        let scope = self.review.scope;
+        self.review.loading = true;
+        let proxy = self.proxy.clone();
+        self.rt.spawn_blocking(move || {
+            let snap = review::load_review_snapshot(&cwd, scope);
+            let _ = proxy.send_event(UserEvent::ReviewDiffLoaded(snap));
+        });
+    }
+
+    fn find_active_ai_pane_in_workspace(&mut self) -> Option<PaneId> {
+        self.refresh_agent_states_inner(true);
+        let ws = self.manager.active_workspace();
+        let active_tab = &ws.tabs[ws.active_tab];
+        for pane_id in active_tab.all_panes() {
+            if let Some(st) = self.agent_states.get(&pane_id)
+                && matches!(
+                    st.kind,
+                    term_core::agent::AgentKind::ClaudeCode
+                        | term_core::agent::AgentKind::Codex
+                        | term_core::agent::AgentKind::Antigravity
+                        | term_core::agent::AgentKind::GeminiCli
+                        | term_core::agent::AgentKind::OpenCode
+                )
+            {
+                return Some(pane_id);
+            }
+        }
+        for tab in &ws.tabs {
+            for pane_id in tab.all_panes() {
+                if let Some(st) = self.agent_states.get(&pane_id)
+                    && matches!(
+                        st.kind,
+                        term_core::agent::AgentKind::ClaudeCode
+                            | term_core::agent::AgentKind::Codex
+                            | term_core::agent::AgentKind::Antigravity
+                            | term_core::agent::AgentKind::GeminiCli
+                            | term_core::agent::AgentKind::OpenCode
+                    )
+                {
+                    return Some(pane_id);
+                }
+            }
+        }
+        None
+    }
+
+    fn submit_review_to_ai(&mut self) {
+        let (Some(repo_root), Some(review_file)) =
+            (self.review.repo_root.clone(), self.review.review_file.clone())
+        else {
+            return;
+        };
+        for t in &mut self.review.state.threads {
+            if !t.resolved {
+                t.submitted = true;
+            }
+        }
+        self.review.state.status = review::ReviewStatus::AiWorking;
+        self.review.state.last_error = None;
+        if let Err(err) = review::save_review_state(&review_file, &self.review.state) {
+            self.review.error = Some(err);
+            return;
+        }
+        self.review.last_file_mtime = std::fs::metadata(&review_file)
+            .and_then(|m| m.modified())
+            .ok();
+        self.review.last_poll = std::time::Instant::now();
+
+        let prompt = review::build_ai_review_prompt(&review_file, &self.review.state);
+        if let Some(ai_pane_id) = self.find_active_ai_pane_in_workspace() {
+            self.send_prompt_to_pane(ai_pane_id, &prompt);
+        } else {
+            let proxy = self.proxy.clone();
+            self.rt.spawn_blocking(move || {
+                let res = review::run_headless_ai_review(&repo_root, &review_file, &prompt);
+                let _ = proxy.send_event(UserEvent::ReviewAiDone(res));
+            });
         }
     }
 
@@ -2580,6 +2990,24 @@ impl App {
                 }
             }
             Action::ToggleFloatingPlugin(plugin_idx) => {
+                let is_review = self
+                    .config
+                    .plugins
+                    .get(plugin_idx)
+                    .is_some_and(|p| p.id == "review");
+                if is_review {
+                    self.go_to_open = false;
+                    self.keybind_hints_open = false;
+                    self.floating_plugin_idx = None;
+                    if let Some(rw) = &self.review_window {
+                        rw.window.focus_window();
+                        rw.window.request_redraw();
+                    } else {
+                        self.pending_open_review_window = true;
+                    }
+                    self.trigger_review_refresh();
+                    return;
+                }
                 if self.floating_plugin_idx == Some(plugin_idx) {
                     self.floating_plugin_idx = None;
                     self.floating_plugin_filtering = false;
@@ -3540,6 +3968,53 @@ impl ApplicationHandler<UserEvent> for App {
                     window.request_redraw();
                 }
             }
+            UserEvent::ReviewDiffLoaded(snap) => {
+                self.review.loading = false;
+                self.review.scope = snap.scope;
+                self.review.repo_root = snap.repo_root;
+                self.review.branch = snap.branch;
+                self.review.review_file = snap.review_file.clone();
+                self.review.files = snap.files;
+                self.review.state = snap.state;
+                self.review.error = snap.error;
+                if !self.review.selected_file.is_empty()
+                    && !self
+                        .review
+                        .files
+                        .iter()
+                        .any(|f| f.path == self.review.selected_file)
+                {
+                    self.review.selected_file.clear();
+                }
+                if self.review.selected_file.is_empty()
+                    && let Some(first) = self.review.files.first()
+                {
+                    self.review.selected_file = first.path.clone();
+                }
+                if let Some(rf) = &snap.review_file {
+                    self.review.last_file_mtime =
+                        std::fs::metadata(rf).and_then(|m| m.modified()).ok();
+                }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+                if let Some(rw) = &self.review_window {
+                    rw.window.request_redraw();
+                }
+            }
+            UserEvent::ReviewAiDone(res) => {
+                if let Err(err) = res {
+                    self.review.error = Some(err);
+                    self.review.state.status = review::ReviewStatus::Open;
+                }
+                self.trigger_review_refresh();
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+                if let Some(rw) = &self.review_window {
+                    rw.window.request_redraw();
+                }
+            }
             UserEvent::AgentUsageUpdated(quotas) => {
                 self.agent_usage = quotas;
                 if let Some(window) = &self.window {
@@ -3586,6 +4061,24 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.review_window.is_some()
+            && self.review.state.status == review::ReviewStatus::AiWorking
+            && self.review.last_poll.elapsed() >= std::time::Duration::from_millis(1200)
+        {
+            self.review.last_poll = std::time::Instant::now();
+            if let Some(rf) = &self.review.review_file
+                && let Ok(meta) = std::fs::metadata(rf)
+                && let Ok(mtime) = meta.modified()
+                && self.review.last_file_mtime != Some(mtime)
+            {
+                self.review.last_file_mtime = Some(mtime);
+                self.trigger_review_refresh();
+            }
+        }
+        if self.pending_open_review_window {
+            self.pending_open_review_window = false;
+            self.create_review_window(event_loop);
+        }
         if self.pending_open_quick_window {
             self.pending_open_quick_window = false;
             self.create_quick_terminal_window(event_loop);
@@ -3638,6 +4131,10 @@ impl ApplicationHandler<UserEvent> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if self.quick_window.as_ref().is_some_and(|q| q.window.id() == id) {
             self.handle_quick_window_event(event);
+            return;
+        }
+        if self.review_window.as_ref().is_some_and(|rw| rw.window.id() == id) {
+            self.handle_review_window_event(event);
             return;
         }
         if self.browser.as_ref().is_some_and(|b| b.window_id() == id) {
@@ -10239,6 +10736,7 @@ fn main() {
         floating_plugin_filtering: false,
         floating_plugin_query: String::new(),
         floating_plugin_selected_idx: 0,
+        review: review::ReviewModalState::default(),
         keybind_hints_open: false,
         keybind_hints_scroll_offset: 0.0,
         keybind_hints_max_scroll: 0.0,
@@ -10260,6 +10758,8 @@ fn main() {
         floating_terminal_terminal_rect: None,
         quick_window: None,
         pending_open_quick_window: false,
+        review_window: None,
+        pending_open_review_window: false,
         double_ctrl_detector: DoubleCtrlDetector::default(),
         global_hotkey_manager: None,
         registered_quick_hotkey: None,

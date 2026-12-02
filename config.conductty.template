@@ -187,6 +187,16 @@ enabled = true
 surface = "floating"
 hotkey = "ctrl+shift+a, prefix+a"
 
+[[plugins]]
+id = "review"
+name = "Code Review"
+category = "review"
+command = "conductty-plugin-review"
+args = []
+enabled = true
+surface = "floating"
+hotkey = "prefix+u"
+
 # OS 別の条件分岐上書き（1 つの config.conductty 内で OS ごとに一部だけ変えたい場合）
 # [os.macos.appearance]
 # font_size = 16.0
