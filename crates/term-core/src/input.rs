@@ -123,6 +123,7 @@ pub enum Action {
     /// 前 (-1)・次 (1) のプロンプトへスクロールする
     JumpToPrompt(i8),
     ToggleFloatingTerminal,
+    ToggleFloatingPlugin(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,6 +363,26 @@ impl InputRouter {
         }
         if let Some(b) = KeyBinding::parse("cmd+v", Action::Paste) {
             normal_bindings.push(b);
+        }
+
+        // Floating サーフェスのプラグイン用ホットキーを登録
+        for (idx, plugin) in config.plugins.iter().enumerate() {
+            if !plugin.enabled
+                || plugin.surface != crate::config::PluginSurface::Floating
+                || plugin.hotkey.trim().is_empty()
+            {
+                continue;
+            }
+            let action = Action::ToggleFloatingPlugin(idx);
+            for p in split_binding_list(&plugin.hotkey) {
+                if let Some(rest) = strip_leader_prefix(p) {
+                    if let Some(b) = KeyBinding::parse(rest, action) {
+                        prefix_bindings.push(b);
+                    }
+                } else if let Some(b) = KeyBinding::parse(p, action) {
+                    normal_bindings.push(b);
+                }
+            }
         }
 
         let mut go_to_bindings = Vec::new();

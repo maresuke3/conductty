@@ -73,6 +73,7 @@ enum UserEvent {
     PtyOutput,
     PaneExited(PaneId),
     DrawerUpdated(DrawerSnapshot),
+    FloatingPluginUpdated(usize, DrawerSnapshot),
     AgentUsageUpdated(Vec<AgentUsageQuota>),
     MuxDelta(Option<WorkspaceManager>, Vec<(PaneId, GridSnapshot)>),
     IpcRequest(MuxRequest, tokio::sync::oneshot::Sender<MuxResponse>),
@@ -474,6 +475,11 @@ struct App {
     go_to_filtering: bool,
     go_to_query: String,
     go_to_selected_idx: usize,
+    floating_plugin_idx: Option<usize>,
+    floating_plugin_snapshot: DrawerSnapshot,
+    floating_plugin_filtering: bool,
+    floating_plugin_query: String,
+    floating_plugin_selected_idx: usize,
     keybind_hints_open: bool,
     keybind_hints_scroll_offset: f32,
     keybind_hints_max_scroll: f32,
@@ -1259,9 +1265,166 @@ impl App {
         self.config
             .plugins
             .iter()
-            .filter(|p| p.enabled && !p.command.trim().is_empty())
+            .filter(|p| {
+                p.enabled
+                    && p.surface == term_core::config::PluginSurface::Drawer
+                    && !p.command.trim().is_empty()
+            })
             .cloned()
             .collect()
+    }
+
+    fn build_floating_plugin_config_json(
+        &mut self,
+        plugin: &term_core::config::DrawerPluginConfig,
+    ) -> serde_json::Value {
+        self.refresh_agent_states_inner(true);
+        let mut cfg = serde_json::to_value(&plugin.config).unwrap_or_else(|_| serde_json::json!({}));
+        if !cfg.is_object() {
+            cfg = serde_json::json!({});
+        }
+        let active_ws_idx = self.manager.active_workspace;
+        let mut sessions = Vec::new();
+        for (ws_idx, ws) in self.manager.workspaces.iter().enumerate() {
+            for (tab_idx, tab) in ws.tabs.iter().enumerate() {
+                for pane_id in tab.all_panes() {
+                    if let Some(st) = self.agent_states.get(&pane_id) {
+                        let is_focused = ws_idx == active_ws_idx
+                            && tab_idx == ws.active_tab
+                            && pane_id == tab.focused_pane;
+                        sessions.push(serde_json::json!({
+                            "pane_id": pane_id,
+                            "ws_idx": ws_idx,
+                            "ws_name": ws.name,
+                            "tab_idx": tab_idx,
+                            "tab_name": tab.name,
+                            "pane_name": self.manager.pane_name(pane_id),
+                            "agent": st.kind.label(),
+                            "status": st.status.badge(),
+                            "summary": st.summary,
+                            "is_focused": is_focused,
+                        }));
+                    }
+                }
+            }
+        }
+        if let Some(obj) = cfg.as_object_mut() {
+            obj.insert("_conductty_sessions".to_string(), serde_json::Value::Array(sessions));
+        }
+        cfg
+    }
+
+    fn trigger_floating_plugin_fetch(&mut self, plugin_idx: usize) {
+        let Some(plugin) = self.config.plugins.get(plugin_idx).cloned() else {
+            return;
+        };
+        self.floating_plugin_snapshot.plugin_id = plugin.id.clone();
+        self.floating_plugin_snapshot.title = plugin.name.clone();
+        self.floating_plugin_snapshot.is_loading = true;
+        self.floating_plugin_snapshot.last_error = None;
+        let cfg_json = self.build_floating_plugin_config_json(&plugin);
+        let proxy = self.proxy.clone();
+        self.rt.spawn(async move {
+            let snapshot = fetch_plugin_snapshot(
+                &plugin.id,
+                &plugin.name,
+                &plugin.command,
+                &plugin.args,
+                cfg_json,
+            )
+            .await;
+            let _ = proxy.send_event(UserEvent::FloatingPluginUpdated(plugin_idx, snapshot));
+        });
+    }
+
+    fn trigger_floating_plugin_action(
+        &mut self,
+        plugin_idx: usize,
+        action_id: String,
+        item_id: Option<String>,
+    ) {
+        let Some(plugin) = self.config.plugins.get(plugin_idx).cloned() else {
+            return;
+        };
+        self.floating_plugin_snapshot.is_loading = true;
+        let cfg_json = self.build_floating_plugin_config_json(&plugin);
+        let proxy = self.proxy.clone();
+        self.rt.spawn(async move {
+            let snapshot = invoke_plugin_action(
+                &plugin.id,
+                &plugin.name,
+                &plugin.command,
+                &plugin.args,
+                &action_id,
+                item_id,
+                None,
+                cfg_json,
+            )
+            .await;
+            let _ = proxy.send_event(UserEvent::FloatingPluginUpdated(plugin_idx, snapshot));
+        });
+    }
+
+    fn apply_drawer_effects(&mut self, effects: Vec<DrawerEffect>) {
+        for eff in effects {
+            match eff {
+                DrawerEffect::OpenUrl { url } => open_url(&url),
+                DrawerEffect::PreviewUrl { url } => {
+                    if self.config.features.embedded_browser {
+                        self.right_drawer_open = true;
+                        self.pending_browser_url = Some(url);
+                    }
+                }
+                DrawerEffect::SendToPane { text } => {
+                    self.send_text_to_focused_pane(&text);
+                }
+                DrawerEffect::CopyToClipboard { text } => {
+                    if let Some(cb) = &mut self.clipboard {
+                        let _ = cb.set_text(text);
+                    }
+                }
+                DrawerEffect::FocusPane { pane_id } => {
+                    let target_pid = pane_id as PaneId;
+                    let mut found: Option<(usize, usize)> = None;
+                    for (ws_idx, ws) in self.manager.workspaces.iter().enumerate() {
+                        for (tab_idx, tab) in ws.tabs.iter().enumerate() {
+                            if tab.all_panes().contains(&target_pid) {
+                                found = Some((ws_idx, tab_idx));
+                                break;
+                            }
+                        }
+                        if found.is_some() {
+                            break;
+                        }
+                    }
+                    if let Some((ws_idx, tab_idx)) = found {
+                        self.jump_to_pane(ws_idx, tab_idx, target_pid);
+                    }
+                    self.floating_plugin_idx = None;
+                    self.floating_plugin_filtering = false;
+                    self.floating_plugin_query.clear();
+                    self.floating_plugin_selected_idx = 0;
+                }
+            }
+        }
+    }
+
+    fn activate_floating_plugin_item(&mut self, plugin_idx: usize, item: DrawerItem) {
+        if let Some(first_act) = item.actions.first() {
+            self.trigger_floating_plugin_action(
+                plugin_idx,
+                first_act.id.clone(),
+                Some(item.id),
+            );
+        } else if !item.url.is_empty() {
+            open_url(&item.url);
+            self.floating_plugin_idx = None;
+        } else if let Some(send) = &item.send_text
+            && !send.trim().is_empty()
+        {
+            self.send_text_to_focused_pane(send);
+            self.floating_plugin_idx = None;
+        }
     }
 
     fn focused_drawer_pane(&self) -> &RightDrawerPane {
@@ -2409,9 +2572,27 @@ impl App {
             Action::OpenGoTo => {
                 self.go_to_open = !self.go_to_open;
                 if self.go_to_open {
+                    self.floating_plugin_idx = None;
+                    self.keybind_hints_open = false;
                     self.go_to_filtering = false;
                     self.go_to_query.clear();
                     self.go_to_selected_idx = 0;
+                }
+            }
+            Action::ToggleFloatingPlugin(plugin_idx) => {
+                if self.floating_plugin_idx == Some(plugin_idx) {
+                    self.floating_plugin_idx = None;
+                    self.floating_plugin_filtering = false;
+                    self.floating_plugin_query.clear();
+                    self.floating_plugin_selected_idx = 0;
+                } else {
+                    self.go_to_open = false;
+                    self.keybind_hints_open = false;
+                    self.floating_plugin_idx = Some(plugin_idx);
+                    self.floating_plugin_filtering = false;
+                    self.floating_plugin_query.clear();
+                    self.floating_plugin_selected_idx = 0;
+                    self.trigger_floating_plugin_fetch(plugin_idx);
                 }
             }
             Action::ToggleLeftDrawer => {
@@ -2671,6 +2852,10 @@ impl App {
                     self.kitty_textures.clear();
                 }
                 self.drawer_cache.clear();
+                self.floating_plugin_idx = None;
+                self.floating_plugin_filtering = false;
+                self.floating_plugin_query.clear();
+                self.floating_plugin_selected_idx = 0;
                 let (new_panes, new_ratios) = build_right_drawer_panes(&new_cfg);
                 self.right_drawer_panes = new_panes;
                 self.right_drawer_ratios = new_ratios;
@@ -3318,28 +3503,41 @@ impl ApplicationHandler<UserEvent> for App {
                         .insert(snapshot.plugin_id.clone(), snapshot);
                 }
                 if matched_any {
-                    for eff in effects {
-                        match eff {
-                            DrawerEffect::OpenUrl { url } => open_url(&url),
-                            DrawerEffect::PreviewUrl { url } => {
-                                if self.config.features.embedded_browser {
-                                    self.right_drawer_open = true;
-                                    self.pending_browser_url = Some(url);
-                                }
-                            }
-                            DrawerEffect::SendToPane { text } => {
-                                self.send_text_to_focused_pane(&text);
-                            }
-                            DrawerEffect::CopyToClipboard { text } => {
-                                if let Some(cb) = &mut self.clipboard {
-                                    let _ = cb.set_text(text);
-                                }
-                            }
-                        }
-                    }
+                    self.apply_drawer_effects(effects);
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }
+                }
+            }
+            UserEvent::FloatingPluginUpdated(plugin_idx, mut snapshot) => {
+                if let Some(err) = &snapshot.last_error {
+                    eprintln!("[conductty floating plugin error] {err}");
+                }
+                let effects = std::mem::take(&mut snapshot.effects);
+                if self.floating_plugin_idx == Some(plugin_idx) {
+                    let has_sections = !snapshot.sections.is_empty();
+                    if has_sections || self.floating_plugin_snapshot.sections.is_empty() {
+                        self.floating_plugin_snapshot = snapshot;
+                    } else {
+                        self.floating_plugin_snapshot.is_loading = false;
+                        if snapshot.last_error.is_some() {
+                            self.floating_plugin_snapshot.last_error = snapshot.last_error;
+                        }
+                    }
+                    let total = filtered_floating_plugin_items(
+                        &self.floating_plugin_snapshot,
+                        &self.floating_plugin_query,
+                    )
+                    .len();
+                    if total == 0 {
+                        self.floating_plugin_selected_idx = 0;
+                    } else if self.floating_plugin_selected_idx >= total {
+                        self.floating_plugin_selected_idx = total - 1;
+                    }
+                }
+                self.apply_drawer_effects(effects);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
                 }
             }
             UserEvent::AgentUsageUpdated(quotas) => {
@@ -3625,7 +3823,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.go_to_open || self.keybind_hints_open {
+                if self.go_to_open
+                    || self.keybind_hints_open
+                    || self.floating_plugin_idx.is_some()
+                {
                     return;
                 }
                 let area = if self.floating_terminal_open {
@@ -3769,7 +3970,15 @@ impl ApplicationHandler<UserEvent> for App {
                 {
                     return;
                 }
-                if self.go_to_open {
+                if self.floating_plugin_idx.is_some() {
+                    if self.floating_plugin_filtering {
+                        self.floating_plugin_query.push_str(&text);
+                        self.floating_plugin_selected_idx = 0;
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
+                    }
+                } else if self.go_to_open {
                     if self.go_to_filtering {
                         self.go_to_query.push_str(&text);
                         self.go_to_selected_idx = 0;
@@ -3844,7 +4053,89 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
 
-                if self.go_to_open {
+                if let Some(fp_idx) = self.floating_plugin_idx {
+                    let items = filtered_floating_plugin_items(
+                        &self.floating_plugin_snapshot,
+                        &self.floating_plugin_query,
+                    );
+                    let core_ev = to_core_key_event(&event, self.modifiers);
+                    if let Some(cmd) = core_ev
+                        .as_ref()
+                        .and_then(|ev| self.router.route_go_to(ev, self.floating_plugin_filtering))
+                    {
+                        match cmd {
+                            GoToCommand::Next => {
+                                if !items.is_empty() {
+                                    self.floating_plugin_selected_idx =
+                                        (self.floating_plugin_selected_idx + 1) % items.len();
+                                }
+                            }
+                            GoToCommand::Prev => {
+                                if !items.is_empty() {
+                                    self.floating_plugin_selected_idx =
+                                        if self.floating_plugin_selected_idx == 0 {
+                                            items.len() - 1
+                                        } else {
+                                            self.floating_plugin_selected_idx - 1
+                                        };
+                                }
+                            }
+                            GoToCommand::Select => {
+                                if let Some((_, item)) =
+                                    items.get(self.floating_plugin_selected_idx)
+                                {
+                                    self.activate_floating_plugin_item(fp_idx, item.clone());
+                                } else {
+                                    self.floating_plugin_idx = None;
+                                }
+                                self.floating_plugin_filtering = false;
+                            }
+                            GoToCommand::Close => {
+                                if self.floating_plugin_filtering {
+                                    self.floating_plugin_filtering = false;
+                                } else {
+                                    self.floating_plugin_idx = None;
+                                }
+                            }
+                            GoToCommand::StartFilter => {
+                                self.floating_plugin_filtering = true;
+                            }
+                        }
+                    } else if self.floating_plugin_filtering {
+                        let ctrl = self.modifiers.control_key();
+                        match &event.logical_key {
+                            Key::Named(NamedKey::Backspace) => {
+                                self.floating_plugin_query.pop();
+                                self.floating_plugin_selected_idx = 0;
+                            }
+                            Key::Named(NamedKey::Space) if !ctrl && !self.modifiers.alt_key() => {
+                                self.floating_plugin_query.push(' ');
+                                self.floating_plugin_selected_idx = 0;
+                            }
+                            Key::Character(s)
+                                if !ctrl
+                                    && !self.modifiers.alt_key()
+                                    && !self.modifiers.super_key() =>
+                            {
+                                self.floating_plugin_query.push_str(s.as_str());
+                                self.floating_plugin_selected_idx = 0;
+                            }
+                            _ => {}
+                        }
+                    } else if matches!(
+                        &event.logical_key,
+                        Key::Character(s) if s.as_str().eq_ignore_ascii_case("r")
+                    ) && !self.modifiers.control_key()
+                        && !self.modifiers.alt_key()
+                        && !self.modifiers.super_key()
+                    {
+                        self.trigger_floating_plugin_fetch(fp_idx);
+                    }
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                    return;
+                } else if self.go_to_open {
                     let items = filtered_go_to_items(&self.manager, &self.go_to_query);
                     let core_ev = to_core_key_event(&event, self.modifiers);
                     if let Some(cmd) = core_ev
@@ -4138,6 +4429,41 @@ impl ApplicationHandler<UserEvent> for App {
                 let go_to_selected_target = go_to_items
                     .get(go_to_selected_idx)
                     .map(|it| (it.ws_idx, Some(it.tab_idx)));
+                let floating_plugin_idx = self.floating_plugin_idx;
+                let floating_plugin_filtering = self.floating_plugin_filtering;
+                let floating_plugin_query = self.floating_plugin_query.clone();
+                let floating_plugin_title = if let Some(idx) = floating_plugin_idx {
+                    if !self.floating_plugin_snapshot.title.is_empty() {
+                        self.floating_plugin_snapshot.title.clone()
+                    } else {
+                        self.config
+                            .plugins
+                            .get(idx)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| "Plugin".to_string())
+                    }
+                } else {
+                    String::new()
+                };
+                let floating_plugin_loading = self.floating_plugin_snapshot.is_loading;
+                let floating_plugin_error = self.floating_plugin_snapshot.last_error.clone();
+                let floating_plugin_items = if floating_plugin_idx.is_some() {
+                    filtered_floating_plugin_items(
+                        &self.floating_plugin_snapshot,
+                        &floating_plugin_query,
+                    )
+                } else {
+                    Vec::new()
+                };
+                let floating_plugin_selected_idx = if floating_plugin_items.is_empty() {
+                    0
+                } else {
+                    self.floating_plugin_selected_idx
+                        .min(floating_plugin_items.len() - 1)
+                };
+                let mut floating_plugin_click_target: Option<DrawerItem> = None;
+                let mut floating_plugin_refresh_requested = false;
+                let mut floating_plugin_close_requested = false;
                 let left_drawer_mode = self.left_drawer_mode;
                 let left_drawer_selecting = self.router.mode == InputMode::LeftDrawer;
                 let left_selected = self.left_drawer_selected_idx;
@@ -6049,6 +6375,223 @@ impl ApplicationHandler<UserEvent> for App {
                             });
                     }
 
+                    if floating_plugin_idx.is_some() {
+                        egui::Window::new("floating_plugin_modal")
+                            .title_bar(false)
+                            .collapsible(false)
+                            .resizable(false)
+                            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                            .fixed_size(Vec2::new(560.0, 440.0))
+                            .frame(
+                                egui::Frame::window(ui.style())
+                                    .fill(panel_color(theme.drawer_bg, ui_opacity))
+                                    .stroke(Stroke::new(1.5_f32, pal.accent))
+                                    .corner_radius(8.0)
+                                    .inner_margin(egui::Margin::same(14)),
+                            )
+                            .show(ui.ctx(), |ui| {
+                                ui.horizontal(|ui| {
+                                    let mode_tag = if floating_plugin_filtering {
+                                        "[FILTER]"
+                                    } else {
+                                        "[VIM]"
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{floating_plugin_title}  {mode_tag}"
+                                        ))
+                                        .strong()
+                                        .size(15.0)
+                                        .color(pal.accent),
+                                    );
+                                    if floating_plugin_loading {
+                                        ui.spinner();
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("x").clicked() {
+                                                floating_plugin_close_requested = true;
+                                            }
+                                            if ui.small_button("Refresh").clicked() {
+                                                floating_plugin_refresh_requested = true;
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} item(s)",
+                                                    floating_plugin_items.len()
+                                                ))
+                                                .small()
+                                                .color(pal.muted),
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                egui::Frame::NONE
+                                    .fill(panel_color(theme.drawer_bg, ui_opacity))
+                                    .stroke(Stroke::new(1.0_f32, pal.card_active))
+                                    .corner_radius(4.0)
+                                    .inner_margin(egui::Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        let prompt = if floating_plugin_query.is_empty()
+                                            && !floating_plugin_filtering
+                                        {
+                                            "Press / to filter...".to_string()
+                                        } else if floating_plugin_filtering {
+                                            format!("/{floating_plugin_query}_")
+                                        } else {
+                                            format!("/{floating_plugin_query}")
+                                        };
+                                        let color = if floating_plugin_query.is_empty()
+                                            && !floating_plugin_filtering
+                                        {
+                                            pal.dim
+                                        } else {
+                                            pal.fg
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(prompt)
+                                                .monospace()
+                                                .size(13.0)
+                                                .color(color),
+                                        );
+                                    });
+                                if let Some(err) = &floating_plugin_error {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(err)
+                                            .small()
+                                            .color(Color32::from_rgb(0xff, 0x75, 0x7f)),
+                                    );
+                                }
+                                ui.add_space(8.0);
+
+                                egui::ScrollArea::vertical()
+                                    .max_height(310.0)
+                                    .show(ui, |ui| {
+                                        if floating_plugin_items.is_empty() {
+                                            let empty_msg = if floating_plugin_loading {
+                                                "Loading..."
+                                            } else {
+                                                "No matching sessions"
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(empty_msg).color(pal.muted),
+                                            );
+                                            return;
+                                        }
+                                        let mut last_section: Option<String> = None;
+                                        for (idx, (sec_title, item)) in
+                                            floating_plugin_items.iter().enumerate()
+                                        {
+                                            if !sec_title.is_empty()
+                                                && last_section.as_deref()
+                                                    != Some(sec_title.as_str())
+                                            {
+                                                if last_section.is_some() {
+                                                    ui.add_space(6.0);
+                                                }
+                                                ui.label(
+                                                    egui::RichText::new(sec_title)
+                                                        .small()
+                                                        .strong()
+                                                        .color(pal.muted),
+                                                );
+                                                last_section = Some(sec_title.clone());
+                                            }
+                                            let is_selected = idx == floating_plugin_selected_idx;
+                                            let row_bg = if is_selected {
+                                                pal.card_active
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            };
+                                            let resp = egui::Frame::NONE
+                                                .fill(row_bg)
+                                                .corner_radius(4.0)
+                                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    ui.horizontal(|ui| {
+                                                        let marker =
+                                                            if is_selected { ">" } else { " " };
+                                                        ui.label(
+                                                            egui::RichText::new(marker)
+                                                                .monospace()
+                                                                .color(pal.accent),
+                                                        );
+                                                        if let Some(badge) = &item.badge
+                                                            && !badge.is_empty()
+                                                        {
+                                                            let badge_col = match badge.as_str() {
+                                                                "ASK" => Color32::from_rgb(
+                                                                    0xff, 0x9e, 0x64,
+                                                                ),
+                                                                "RUN" => Color32::from_rgb(
+                                                                    0x9e, 0xce, 0x6a,
+                                                                ),
+                                                                "WAIT" => Color32::from_rgb(
+                                                                    0xe0, 0xaf, 0x68,
+                                                                ),
+                                                                _ => pal.accent,
+                                                            };
+                                                            ui.label(
+                                                                egui::RichText::new(format!(
+                                                                    "[{badge}]"
+                                                                ))
+                                                                .small()
+                                                                .strong()
+                                                                .color(badge_col),
+                                                            );
+                                                        }
+                                                        ui.vertical(|ui| {
+                                                            ui.label(
+                                                                egui::RichText::new(&item.title)
+                                                                    .strong()
+                                                                    .size(13.0)
+                                                                    .color(if is_selected {
+                                                                        pal.accent
+                                                                    } else {
+                                                                        pal.fg
+                                                                    }),
+                                                            );
+                                                            if !item.subtitle.is_empty() {
+                                                                ui.label(
+                                                                    egui::RichText::new(
+                                                                        &item.subtitle,
+                                                                    )
+                                                                    .small()
+                                                                    .color(pal.muted),
+                                                                );
+                                                            }
+                                                        });
+                                                    });
+                                                })
+                                                .response;
+                                            if is_selected {
+                                                resp.scroll_to_me(None);
+                                            }
+                                            let row_resp = resp
+                                                .interact(egui::Sense::click())
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            if row_resp.clicked() {
+                                                floating_plugin_click_target = Some(item.clone());
+                                            }
+                                        }
+                                    });
+
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "j/k: move   /: filter   Enter: jump   r: refresh   q/Esc: close",
+                                    )
+                                    .small()
+                                    .color(pal.muted),
+                                );
+                            });
+                    }
+
                     if let Some(kb_snapshot) = kb_snapshot.as_ref() {
                         let prefix_label = if kb_snapshot.prefix.trim().is_empty() {
                             "(disabled)".to_string()
@@ -6438,6 +6981,21 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(item) = go_to_click_target {
                     self.jump_to_go_to_item(&item);
                     need_redraw = true;
+                }
+                if floating_plugin_close_requested {
+                    self.floating_plugin_idx = None;
+                    self.floating_plugin_filtering = false;
+                    self.floating_plugin_query.clear();
+                    need_redraw = true;
+                } else if let Some(fp_idx) = floating_plugin_idx {
+                    if floating_plugin_refresh_requested {
+                        self.trigger_floating_plugin_fetch(fp_idx);
+                        need_redraw = true;
+                    }
+                    if let Some(item) = floating_plugin_click_target {
+                        self.activate_floating_plugin_item(fp_idx, item);
+                        need_redraw = true;
+                    }
                 }
                 self.rename_buf = rename_buf;
                 self.rename_modal = rename_modal;
@@ -8010,6 +8568,33 @@ fn render_ime_preedit(
 enum RenameTarget {
     Tab { ws_idx: usize, tab_idx: usize },
     Pane(PaneId),
+}
+
+fn filtered_floating_plugin_items(
+    snapshot: &DrawerSnapshot,
+    query: &str,
+) -> Vec<(String, DrawerItem)> {
+    let q = query.trim().to_lowercase();
+    let mut out = Vec::new();
+    for sec in &snapshot.sections {
+        for item in &sec.items {
+            if !q.is_empty() {
+                let hay = format!(
+                    "{} {} {} {}",
+                    sec.title,
+                    item.title,
+                    item.subtitle,
+                    item.badge.as_deref().unwrap_or("")
+                )
+                .to_lowercase();
+                if !hay.contains(&q) {
+                    continue;
+                }
+            }
+            out.push((sec.title.clone(), item.clone()));
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -9649,6 +10234,11 @@ fn main() {
         go_to_filtering: false,
         go_to_query: String::new(),
         go_to_selected_idx: 0,
+        floating_plugin_idx: None,
+        floating_plugin_snapshot: DrawerSnapshot::default(),
+        floating_plugin_filtering: false,
+        floating_plugin_query: String::new(),
+        floating_plugin_selected_idx: 0,
         keybind_hints_open: false,
         keybind_hints_scroll_offset: 0.0,
         keybind_hints_max_scroll: 0.0,

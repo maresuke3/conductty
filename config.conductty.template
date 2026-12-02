@@ -177,6 +177,16 @@ default_dir = "~/notes"
 dirs = ["~/work/obsidian_git/", "./docs"]
 limit = 30
 
+[[plugins]]
+id = "sessions"
+name = "AI Sessions"
+category = "agents"
+command = "conductty-plugin-sessions"
+args = []
+enabled = true
+surface = "floating"
+hotkey = "ctrl+shift+a, prefix+a"
+
 # OS 別の条件分岐上書き（1 つの config.conductty 内で OS ごとに一部だけ変えたい場合）
 # [os.macos.appearance]
 # font_size = 16.0

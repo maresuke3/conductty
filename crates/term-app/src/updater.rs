@@ -148,15 +148,170 @@ fn download_and_install(
     replace_files(&pairs)?;
 
     if let Some(app) = app_bundle_dir(&exe) {
-        println!("re-signing {} ...", app.display());
-        run_cmd(Command::new("xattr").arg("-cr").arg(app))?;
+        update_bundle_plist_version(app, tag);
+        re_sign_macos_bundle(app)?;
+    }
+    println!("updated to {tag} in {}", install_dir.display());
+    Ok(())
+}
+
+const LOCAL_SIGNING_CERT_NAME: &str = "Conductty Local Signing";
+
+fn update_bundle_plist_version(app: &Path, tag: &str) {
+    let plist = app.join("Contents/Info.plist");
+    if !plist.exists() {
+        return;
+    }
+    let ver = tag
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()
+        .unwrap_or(tag);
+    if ver.is_empty() {
+        return;
+    }
+    for key in ["CFBundleVersion", "CFBundleShortVersionString"] {
+        let _ = run_cmd(
+            Command::new("plutil")
+                .args(["-replace", key, "-string", ver])
+                .arg(&plist),
+        );
+    }
+}
+
+fn parse_codesign_identity(output: &str, name: &str) -> Option<String> {
+    let quoted = format!("\"{name}\"");
+    for line in output.lines() {
+        if !line.contains(&quoted) {
+            continue;
+        }
+        for tok in line.split_whitespace() {
+            if tok.len() == 40 && tok.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Some(tok.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn find_signing_identity(name: &str) -> Option<String> {
+    let out = run_cmd(Command::new("security").args(["find-identity", "-v", "-p", "codesigning"]))
+        .ok()?;
+    parse_codesign_identity(&out, name)
+}
+
+fn create_local_signing_identity(name: &str) -> Result<String, String> {
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    let keychain = PathBuf::from(home).join("Library/Keychains/login.keychain-db");
+    if !keychain.exists() {
+        return Err(format!("login keychain not found: {}", keychain.display()));
+    }
+    let tmp = std::env::temp_dir().join(format!("conductty-cert-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+
+    let res = (|| -> Result<String, String> {
+        let cnf_path = tmp.join("openssl.cnf");
+        let key_path = tmp.join("key.pem");
+        let cert_path = tmp.join("cert.pem");
+        let p12_path = tmp.join("cert.p12");
+        let cnf = format!(
+            "[req]\ndistinguished_name = req_dn\nx509_extensions = v3_codesign\nprompt = no\n\n\
+             [req_dn]\nCN = {name}\n\n\
+             [v3_codesign]\nbasicConstraints = critical, CA:FALSE\n\
+             keyUsage = critical, digitalSignature\n\
+             extendedKeyUsage = critical, codeSigning\n"
+        );
+        fs::write(&cnf_path, cnf).map_err(|e| e.to_string())?;
+
+        run_cmd(Command::new("/usr/bin/openssl").args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            &key_path.to_string_lossy(),
+            "-out",
+            &cert_path.to_string_lossy(),
+            "-days",
+            "7300",
+            "-config",
+            &cnf_path.to_string_lossy(),
+        ]))?;
+
+        run_cmd(Command::new("/usr/bin/openssl").args([
+            "pkcs12",
+            "-export",
+            "-out",
+            &p12_path.to_string_lossy(),
+            "-inkey",
+            &key_path.to_string_lossy(),
+            "-in",
+            &cert_path.to_string_lossy(),
+            "-passout",
+            "pass:conductty",
+        ]))?;
+
+        run_cmd(
+            Command::new("security")
+                .arg("import")
+                .arg(&p12_path)
+                .arg("-k")
+                .arg(&keychain)
+                .args(["-P", "conductty", "-T", "/usr/bin/codesign", "-A"]),
+        )?;
+
+        run_cmd(
+            Command::new("security")
+                .args(["add-trusted-cert", "-r", "trustRoot", "-p", "codeSign", "-k"])
+                .arg(&keychain)
+                .arg(&cert_path),
+        )?;
+
+        find_signing_identity(name)
+            .ok_or_else(|| format!("identity '{name}' not valid after import"))
+    })();
+
+    let _ = fs::remove_dir_all(&tmp);
+    res
+}
+
+fn re_sign_macos_bundle(app: &Path) -> Result<(), String> {
+    run_cmd(Command::new("xattr").arg("-cr").arg(app))?;
+    let identity = match find_signing_identity(LOCAL_SIGNING_CERT_NAME) {
+        Some(id) => Some(id),
+        None => match create_local_signing_identity(LOCAL_SIGNING_CERT_NAME) {
+            Ok(id) => Some(id),
+            Err(err) => {
+                eprintln!(
+                    "warning: failed to prepare persistent signing identity '{LOCAL_SIGNING_CERT_NAME}' ({err}); falling back to ad-hoc signing"
+                );
+                None
+            }
+        },
+    };
+    if let Some(id) = identity {
+        println!(
+            "re-signing {} with '{}' ({}) ...",
+            app.display(),
+            LOCAL_SIGNING_CERT_NAME,
+            &id[..8]
+        );
+        run_cmd(
+            Command::new("codesign")
+                .args(["--force", "--deep", "--sign", &id])
+                .arg(app),
+        )?;
+    } else {
+        println!("re-signing {} (ad-hoc) ...", app.display());
         run_cmd(
             Command::new("codesign")
                 .args(["--force", "--deep", "--sign", "-"])
                 .arg(app),
         )?;
     }
-    println!("updated to {tag} in {}", install_dir.display());
     Ok(())
 }
 
@@ -454,6 +609,19 @@ mod tests {
             Some(Path::new("/Applications/Conductty.app"))
         );
         assert_eq!(app_bundle_dir(Path::new("/usr/local/bin/conductty")), None);
+    }
+
+    #[test]
+    fn codesign_identity_parsing() {
+        let sha = "0123456789ABCDEF0123456789ABCDEF01234567";
+        let out = format!(
+            "  1) {sha} \"Conductty Local Signing\"\n  2) FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF \"Other Cert\"\n     2 valid identities found\n"
+        );
+        assert_eq!(
+            parse_codesign_identity(&out, "Conductty Local Signing"),
+            Some(sha.to_string())
+        );
+        assert_eq!(parse_codesign_identity(&out, "Missing"), None);
     }
 
     #[test]

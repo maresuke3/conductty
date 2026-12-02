@@ -35,6 +35,14 @@ impl Default for AppConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginSurface {
+    #[default]
+    Drawer,
+    Floating,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct DrawerPluginConfig {
@@ -45,6 +53,8 @@ pub struct DrawerPluginConfig {
     pub args: Vec<String>,
     pub enabled: bool,
     pub show_send_to_pane: bool,
+    pub surface: PluginSurface,
+    pub hotkey: String,
     pub config: toml::Value,
 }
 
@@ -58,6 +68,8 @@ impl Default for DrawerPluginConfig {
             args: Vec::new(),
             enabled: true,
             show_send_to_pane: true,
+            surface: PluginSurface::Drawer,
+            hotkey: String::new(),
             config: toml::Value::Table(toml::map::Map::new()),
         }
     }
@@ -74,6 +86,8 @@ pub fn default_plugins() -> Vec<DrawerPluginConfig> {
             args: Vec::new(),
             enabled: true,
             show_send_to_pane: true,
+            surface: PluginSurface::Drawer,
+            hotkey: String::new(),
             config: toml::Value::Table(toml::map::Map::new()),
         },
     ]

@@ -69,6 +69,7 @@ pub enum DrawerEffect {
     PreviewUrl { url: String },
     SendToPane { text: String },
     CopyToClipboard { text: String },
+    FocusPane { pane_id: u64 },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -208,6 +209,7 @@ pub fn sanitize_plugin_view(mut view: DrawerPluginView) -> DrawerPluginView {
             !text.is_empty()
         }
         DrawerEffect::CopyToClipboard { text } => !text.is_empty(),
+        DrawerEffect::FocusPane { .. } => true,
     });
     view
 }
