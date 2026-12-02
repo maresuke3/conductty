@@ -124,6 +124,7 @@ pub enum Action {
     OpenGoTo,
     /// 前 (-1)・次 (1) のプロンプトへスクロールする
     JumpToPrompt(i8),
+    ToggleFloatingTerminal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,11 +231,54 @@ impl KeyBinding {
     }
 }
 
+/// `Ctrl` キーの単独 2 回押し（ダブルタップ）を検出する状態機械。
+/// 修飾キーの誤爆を防ぐため、押下中に他のキーや修飾キーが押された場合は無効化する。
+#[derive(Debug, Clone, Default)]
+pub struct DoubleCtrlDetector {
+    ctrl_pressed_alone: bool,
+    last_tap_at: Option<std::time::Instant>,
+}
+
+impl DoubleCtrlDetector {
+    pub const MAX_INTERVAL: std::time::Duration = std::time::Duration::from_millis(400);
+
+    pub fn on_ctrl_press(&mut self, other_mods_active: bool) {
+        if other_mods_active {
+            self.ctrl_pressed_alone = false;
+            self.last_tap_at = None;
+        } else {
+            self.ctrl_pressed_alone = true;
+        }
+    }
+
+    pub fn on_other_input(&mut self) {
+        self.ctrl_pressed_alone = false;
+        self.last_tap_at = None;
+    }
+
+    pub fn on_ctrl_release(&mut self, now: std::time::Instant) -> bool {
+        if !self.ctrl_pressed_alone {
+            self.last_tap_at = None;
+            return false;
+        }
+        self.ctrl_pressed_alone = false;
+        if let Some(prev) = self.last_tap_at
+            && now.duration_since(prev) <= Self::MAX_INTERVAL
+        {
+            self.last_tap_at = None;
+            return true;
+        }
+        self.last_tap_at = Some(now);
+        false
+    }
+}
+
 /// 状態遷移型の純粋入力ルーター
 #[derive(Debug, Clone)]
 pub struct InputRouter {
     pub mode: InputMode,
     pub macos_left_option_as_alt: bool,
+    pub floating_double_ctrl: bool,
     pub normal_bindings: Vec<KeyBinding>,
     pub prefix_trigger: Option<KeyBinding>,
     pub prefix_bindings: Vec<KeyBinding>,
@@ -281,6 +325,7 @@ impl InputRouter {
             (&kb.keybind_hints, Action::ToggleKeybindHints),
             (&kb.jump_to_prev_prompt, Action::JumpToPrompt(-1)),
             (&kb.jump_to_next_prompt, Action::JumpToPrompt(1)),
+            (&kb.floating_terminal, Action::ToggleFloatingTerminal),
         ];
 
         let prefix_trigger = if kb.prefix.trim().is_empty() {
@@ -291,8 +336,18 @@ impl InputRouter {
 
         let mut normal_bindings = Vec::new();
         let mut prefix_bindings = Vec::new();
+        let mut floating_double_ctrl = false;
         for (spec, action) in specs {
             for p in split_binding_list(spec) {
+                if action == Action::ToggleFloatingTerminal
+                    && matches!(
+                        p.trim().to_ascii_lowercase().as_str(),
+                        "ctrl+ctrl" | "double+ctrl" | "ctrl*2"
+                    )
+                {
+                    floating_double_ctrl = true;
+                    continue;
+                }
                 if let Some(rest) = strip_leader_prefix(p) {
                     if let Some(b) = KeyBinding::parse(rest, action) {
                         prefix_bindings.push(b);
@@ -360,6 +415,7 @@ impl InputRouter {
         Self {
             mode: InputMode::Normal,
             macos_left_option_as_alt: config.window.macos_option_as_alt == "left",
+            floating_double_ctrl,
             normal_bindings,
             prefix_trigger,
             prefix_bindings,
@@ -1692,5 +1748,64 @@ mod tests {
             router.route(&period, &ctx),
             InputDecision::Execute(Action::RenamePane)
         );
+    }
+
+    #[test]
+    fn floating_terminal_binds_only_when_hotkey_configured() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.keybinds.floating_terminal.is_empty());
+
+        let ctx = MockCtx { has_right: false };
+        let ev = KeyEvent {
+            code: KeyCode::Backquote,
+            mods: mods(true, false, false),
+            left_alt: false,
+            unshifted: None,
+            base_layout: None,
+            kind: KeyEventKind::Press,
+        };
+
+        let mut router_unset = InputRouter::from_config(&cfg);
+        assert_ne!(
+            router_unset.route(&ev, &ctx),
+            InputDecision::Execute(Action::ToggleFloatingTerminal)
+        );
+
+        cfg.keybinds.floating_terminal = "ctrl+`".to_string();
+        let mut router_set = InputRouter::from_config(&cfg);
+        assert!(!router_set.floating_double_ctrl);
+        assert_eq!(
+            router_set.route(&ev, &ctx),
+            InputDecision::Execute(Action::ToggleFloatingTerminal)
+        );
+
+        cfg.keybinds.floating_terminal = "ctrl+ctrl".to_string();
+        let router_double = InputRouter::from_config(&cfg);
+        assert!(router_double.floating_double_ctrl);
+    }
+
+    #[test]
+    fn double_ctrl_detector_triggers_only_on_two_clean_taps() {
+        let mut det = DoubleCtrlDetector::default();
+        let t0 = std::time::Instant::now();
+
+        // 1回目タップ
+        det.on_ctrl_press(false);
+        assert!(!det.on_ctrl_release(t0));
+
+        // 400ms 以内に2回目タップで発火
+        det.on_ctrl_press(false);
+        assert!(det.on_ctrl_release(t0 + std::time::Duration::from_millis(200)));
+
+        // 発火後はリセットされる（3回目単独では発火しない）
+        det.on_ctrl_press(false);
+        assert!(!det.on_ctrl_release(t0 + std::time::Duration::from_millis(300)));
+
+        // Ctrl 押下中に別キーが押されたら無効化
+        det.on_ctrl_press(false);
+        det.on_other_input();
+        assert!(!det.on_ctrl_release(t0 + std::time::Duration::from_millis(350)));
+        det.on_ctrl_press(false);
+        assert!(!det.on_ctrl_release(t0 + std::time::Duration::from_millis(400)));
     }
 }

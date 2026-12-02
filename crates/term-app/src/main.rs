@@ -16,15 +16,21 @@ use std::thread;
 use agent_usage::AgentUsageQuota;
 use browser::{BrowserBounds, EmbeddedBrowser};
 use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect, Stroke, Vec2};
+use global_hotkey::{
+    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
+    hotkey::{Code as HotKeyCode, HotKey, Modifiers as HotKeyModifiers},
+};
 use markdown_html::{markdown_contains_mermaid, render_markdown_to_html};
 use term_core::agent::{AgentStatus, PaneAgentState, detect_pane_agent, snapshot_visible_lines};
-use term_core::config::{AppConfig, LeftDrawerMode, ResolvedTheme, find_theme};
+use term_core::config::{
+    AppConfig, FloatingTerminalPosition, LeftDrawerMode, ResolvedTheme, find_theme,
+};
 use term_core::grid::{
     Cell, CursorStyle, GridSnapshot, MouseTracking, TerminalGrid, TerminalModes, Underline,
 };
 use term_core::input::{
-    Action, GoToCommand, InputDecision, InputMode, InputRouter, KeyCode as CoreKeyCode,
-    KeyEvent as CoreKeyEvent, KeyEventKind, Modifiers, PerformableContext,
+    Action, DoubleCtrlDetector, GoToCommand, InputDecision, InputMode, InputRouter,
+    KeyCode as CoreKeyCode, KeyEvent as CoreKeyEvent, KeyEventKind, Modifiers, PerformableContext,
 };
 use term_core::layout::{NavDirection, PaneId, Rect as CoreRect, SplitDirection, WorkspaceManager};
 use term_core::mouse::{
@@ -49,7 +55,7 @@ use winit::event::{
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode as WinitKeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 
 const LEFT_DRAWER_WIDTH: f32 = 240.0;
 const LEFT_RAIL_WIDTH: f32 = 32.0;
@@ -57,6 +63,10 @@ const RIGHT_RAIL_WIDTH: f32 = 32.0;
 const TAB_BAR_HEIGHT: f32 = 32.0;
 const RIGHT_DRAWER_WIDTH: f32 = 340.0;
 const RIGHT_BROWSER_WIDTH: f32 = 560.0;
+const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
+const DEFAULT_WINDOW_HEIGHT: f64 = 720.0;
+const FLOATING_PANE_ID: PaneId = PaneId::MAX;
+const QUICK_PANE_ID: PaneId = PaneId::MAX - 1;
 
 #[derive(Debug)]
 enum UserEvent {
@@ -66,12 +76,32 @@ enum UserEvent {
     AgentUsageUpdated(Vec<AgentUsageQuota>),
     MuxDelta(Option<WorkspaceManager>, Vec<(PaneId, GridSnapshot)>),
     IpcRequest(MuxRequest, tokio::sync::oneshot::Sender<MuxResponse>),
+    GlobalHotKey(u32),
 }
 
 struct PaneRuntime {
     pty: PtySession,
     grid: Arc<Mutex<TerminalGrid>>,
     last_size: (usize, usize),
+}
+
+struct QuickTerminalWindow {
+    window: Arc<Window>,
+    gpu: GpuState,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    runtime: PaneRuntime,
+    has_focused: bool,
+    modifiers: ModifiersState,
+    cursor_pos: Pos2,
+    cell_size: (f32, f32),
+    term_rect: Option<CoreRect>,
+    selection: Option<((usize, usize), (usize, usize))>,
+    selecting: bool,
+    ime_preedit: Option<(String, Option<(usize, usize)>)>,
+    keys_sent_to_pty: std::collections::HashSet<PhysicalKey>,
+    wheel_pixel_acc: f64,
+    wheel_line_acc: f64,
 }
 
 fn panel_color([r, g, b]: [u8; 3], opacity: f32) -> Color32 {
@@ -456,6 +486,16 @@ struct App {
     left_drawer_selected_idx: usize,
     hovered_ws_preview: Option<(usize, Option<usize>)>,
     hovered_go_to_preview: Option<(usize, Option<usize>)>,
+    floating_terminal: Option<PaneRuntime>,
+    floating_terminal_open: bool,
+    floating_terminal_rect: Option<CoreRect>,
+    floating_terminal_terminal_rect: Option<CoreRect>,
+    quick_window: Option<QuickTerminalWindow>,
+    pending_open_quick_window: bool,
+    double_ctrl_detector: DoubleCtrlDetector,
+    global_hotkey_manager: Option<GlobalHotKeyManager>,
+    registered_quick_hotkey: Option<HotKey>,
+    global_hotkey_handler_installed: bool,
     renaming_workspace_idx: Option<usize>,
     rename_buf: String,
     rename_modal: Option<(RenameTarget, String)>,
@@ -642,22 +682,18 @@ impl App {
         }
     }
 
-    fn spawn_pane(&mut self) -> Option<PaneId> {
-        self.spawn_pane_for_split(None)
-    }
-
-    fn spawn_pane_for_split(&mut self, split: Option<SplitDirection>) -> Option<PaneId> {
-        let id = self.next_pane_id;
-        self.next_pane_id += 1;
-        let (cols, rows) = self.expected_pane_grid_size(split);
-        // Ghostty と同じく、フォーカス中のペインのカレントディレクトリ (OSC 7) で新しいペインを開く
-        let (_, cwd) = self.pane_title_and_cwd(self.manager.active_tab().focused_pane);
-
+    fn spawn_pty_runtime(
+        &self,
+        id: PaneId,
+        cols: usize,
+        rows: usize,
+        cwd: Option<&str>,
+    ) -> Option<PaneRuntime> {
         match PtySession::spawn(
             cols as u16,
             rows as u16,
             &self.config.shell.windows_default_prog,
-            cwd.as_deref().map(std::path::Path::new),
+            cwd.map(std::path::Path::new),
             self.config.shell.shell_integration,
         ) {
             Ok(mut pty) => {
@@ -693,19 +729,233 @@ impl App {
                         let _ = proxy_exit.send_event(UserEvent::PaneExited(id));
                     }
                 });
-                self.panes.insert(
-                    id,
-                    PaneRuntime {
-                        pty,
-                        grid,
-                        last_size: (cols, rows),
-                    },
-                );
-                Some(id)
+                Some(PaneRuntime {
+                    pty,
+                    grid,
+                    last_size: (cols, rows),
+                })
             }
             Err(err) => {
                 eprintln!("PTY spawn error: {err}");
                 None
+            }
+        }
+    }
+
+    fn spawn_pane(&mut self) -> Option<PaneId> {
+        self.spawn_pane_for_split(None)
+    }
+
+    fn spawn_pane_for_split(&mut self, split: Option<SplitDirection>) -> Option<PaneId> {
+        let id = self.next_pane_id;
+        self.next_pane_id += 1;
+        let (cols, rows) = self.expected_pane_grid_size(split);
+        // Ghostty と同じく、フォーカス中のペインのカレントディレクトリ (OSC 7) で新しいペインを開く
+        let (_, cwd) = self.pane_title_and_cwd(self.manager.active_tab().focused_pane);
+        let runtime = self.spawn_pty_runtime(id, cols, rows, cwd.as_deref())?;
+        self.panes.insert(id, runtime);
+        Some(id)
+    }
+
+    fn active_target_pane(&self) -> PaneId {
+        if self.floating_terminal_open && self.floating_terminal.is_some() {
+            FLOATING_PANE_ID
+        } else {
+            self.manager.active_tab().focused_pane
+        }
+    }
+
+    fn overlay_runtime(&self, pane_id: PaneId) -> Option<&PaneRuntime> {
+        if pane_id == FLOATING_PANE_ID {
+            self.floating_terminal.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn overlay_runtime_mut(&mut self, pane_id: PaneId) -> Option<&mut PaneRuntime> {
+        if pane_id == FLOATING_PANE_ID {
+            self.floating_terminal.as_mut()
+        } else {
+            None
+        }
+    }
+
+    fn clear_pane_interaction_state(&mut self, pane_id: PaneId) {
+        if self.selection.is_some_and(|(pid, _, _)| pid == pane_id) {
+            self.selection = None;
+            self.selecting = false;
+        }
+        if self
+            .mouse_last_cell
+            .is_some_and(|(pid, _, _)| pid == pane_id)
+        {
+            self.mouse_last_cell = None;
+        }
+    }
+
+    fn close_floating_terminal(&mut self) {
+        if self.floating_terminal_open {
+            self.floating_terminal_open = false;
+            self.floating_terminal_rect = None;
+            self.floating_terminal_terminal_rect = None;
+            self.clear_pane_interaction_state(FLOATING_PANE_ID);
+        }
+    }
+
+    fn close_quick_terminal(&mut self) {
+        self.quick_window = None;
+        self.pending_open_quick_window = false;
+    }
+
+    fn create_quick_terminal_window(&mut self, event_loop: &ActiveEventLoop) {
+        self.close_quick_terminal();
+        let monitor = self
+            .window
+            .as_ref()
+            .and_then(|w| w.current_monitor())
+            .or_else(|| event_loop.primary_monitor());
+        let (mon_x, mon_y, mon_w, mon_h) = monitor
+            .map(|m| {
+                let scale = m.scale_factor();
+                let pos = m.position().to_logical::<f64>(scale);
+                let size = m.size().to_logical::<f64>(scale);
+                (pos.x, pos.y, size.width, size.height)
+            })
+            .unwrap_or((0.0, 0.0, 1440.0, 900.0));
+        let (win_x, win_y, win_w, win_h) = quick_terminal_window_bounds(
+            mon_x,
+            mon_y,
+            mon_w,
+            mon_h,
+            self.config.features.quick_terminal_position,
+        );
+
+        let transparent = self.config.appearance.background_opacity < 1.0;
+        let attrs = WindowAttributes::default()
+            .with_title("conductty quick terminal")
+            .with_inner_size(winit::dpi::LogicalSize::new(win_w, win_h))
+            .with_position(winit::dpi::LogicalPosition::new(win_x, win_y))
+            .with_decorations(false)
+            .with_transparent(transparent)
+            .with_window_level(WindowLevel::AlwaysOnTop);
+
+        let Ok(window) = event_loop.create_window(attrs) else {
+            return;
+        };
+        let window = Arc::new(window);
+        win_backdrop::apply(&window, self.config.appearance.background_opacity);
+
+        let egui_ctx = egui::Context::default();
+        configure_fonts(&egui_ctx, &self.config.appearance.font_families);
+        apply_theme_visuals(&egui_ctx, &self.theme);
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        );
+        let gpu = GpuState::new(
+            window.clone(),
+            &self.rt,
+            transparent,
+            &self.config.appearance.font_families,
+        );
+        window.set_ime_allowed(true);
+
+        let cols = ((win_w as f32 - self.config.appearance.window_padding_x * 2.0) / 10.0)
+            .floor()
+            .max(20.0) as usize;
+        let rows = ((win_h as f32 - 36.0 - self.config.appearance.window_padding_y * 2.0) / 22.0)
+            .floor()
+            .max(6.0) as usize;
+        let (_, cwd) = self.pane_title_and_cwd(self.manager.active_tab().focused_pane);
+        let Some(runtime) = self.spawn_pty_runtime(QUICK_PANE_ID, cols, rows, cwd.as_deref()) else {
+            return;
+        };
+
+        window.set_outer_position(winit::dpi::LogicalPosition::new(win_x, win_y));
+        window.focus_window();
+        window.request_redraw();
+        self.quick_window = Some(QuickTerminalWindow {
+            window,
+            gpu,
+            egui_ctx,
+            egui_state,
+            runtime,
+            has_focused: false,
+            modifiers: ModifiersState::empty(),
+            cursor_pos: Pos2::ZERO,
+            cell_size: self.cell_size,
+            term_rect: None,
+            selection: None,
+            selecting: false,
+            ime_preedit: None,
+            keys_sent_to_pty: std::collections::HashSet::new(),
+            wheel_pixel_acc: 0.0,
+            wheel_line_acc: 0.0,
+        });
+    }
+
+    fn open_floating_terminal(&mut self) {
+        if self.floating_terminal.is_none() {
+            let (cols, rows) = self.expected_pane_grid_size(None);
+            let (_, cwd) = self.pane_title_and_cwd(self.manager.active_tab().focused_pane);
+            self.floating_terminal =
+                self.spawn_pty_runtime(FLOATING_PANE_ID, cols, rows, cwd.as_deref());
+        }
+        if self.floating_terminal.is_some() {
+            self.floating_terminal_open = true;
+            self.go_to_open = false;
+            self.keybind_hints_open = false;
+            self.rename_modal = None;
+            self.router.mode = InputMode::Normal;
+        }
+    }
+
+    fn toggle_floating_terminal(&mut self) {
+        if self.config.keybinds.floating_terminal.trim().is_empty() {
+            return;
+        }
+        if self.floating_terminal_open {
+            self.close_floating_terminal();
+            return;
+        }
+        self.open_floating_terminal();
+    }
+
+    fn sync_quick_terminal_hotkey(&mut self) {
+        if !self.global_hotkey_handler_installed {
+            let proxy = self.proxy.clone();
+            GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+                if event.state == HotKeyState::Pressed {
+                    let _ = proxy.send_event(UserEvent::GlobalHotKey(event.id()));
+                }
+            }));
+            self.global_hotkey_handler_installed = true;
+        }
+        let next = parse_global_hotkey(&self.config.keybinds.quick_terminal);
+        if next == self.registered_quick_hotkey {
+            return;
+        }
+        if self.global_hotkey_manager.is_none() && next.is_some() {
+            match GlobalHotKeyManager::new() {
+                Ok(mgr) => self.global_hotkey_manager = Some(mgr),
+                Err(err) => eprintln!("[conductty] global hotkey manager init failed: {err}"),
+            }
+        }
+        if let Some(mgr) = &self.global_hotkey_manager {
+            if let Some(old) = self.registered_quick_hotkey.take() {
+                let _ = mgr.unregister(old);
+            }
+            if let Some(hk) = next {
+                if let Err(err) = mgr.register(hk) {
+                    eprintln!("[conductty] failed to register quick_terminal hotkey: {err}");
+                } else {
+                    self.registered_quick_hotkey = Some(hk);
+                }
             }
         }
     }
@@ -1169,13 +1419,26 @@ impl App {
     }
 
     fn hit_test_cell(&self, pos: Pos2) -> Option<(PaneId, usize, usize)> {
+        let (char_w, row_h) = self.cell_size;
+        let pad_x = self.config.appearance.window_padding_x;
+        let pad_y = self.config.appearance.window_padding_y;
+        if self.floating_terminal_open {
+            if let Some(rect) = self.floating_terminal_terminal_rect
+                && pos.x >= rect.x
+                && pos.x <= rect.x + rect.width
+                && pos.y >= rect.y
+                && pos.y <= rect.y + rect.height
+            {
+                let col = ((pos.x - rect.x - pad_x).max(0.0) / char_w).floor() as usize;
+                let row = ((pos.y - rect.y - pad_y).max(0.0) / row_h).floor() as usize;
+                return Some((FLOATING_PANE_ID, col, row));
+            }
+            return None;
+        }
         let area = self.terminal_area();
         if pos.x < area.x || pos.x >= area.x + area.width {
             return None;
         }
-        let (char_w, row_h) = self.cell_size;
-        let pad_x = self.config.appearance.window_padding_x;
-        let pad_y = self.config.appearance.window_padding_y;
         for (pane_id, rect) in self.manager.active_tab().visible_rects(area) {
             if pos.x >= rect.x
                 && pos.x <= rect.x + rect.width
@@ -1197,7 +1460,13 @@ impl App {
         if start == end {
             return;
         }
-        let text = if let Some(pane) = self.panes.get(&pane_id) {
+        let text = if let Some(pane) = self.overlay_runtime(pane_id) {
+            pane.grid
+                .lock()
+                .ok()
+                .map(|g| g.extract_text(start, end))
+                .unwrap_or_default()
+        } else if let Some(pane) = self.panes.get(&pane_id) {
             pane.grid
                 .lock()
                 .ok()
@@ -1229,8 +1498,24 @@ impl App {
             && !text.is_empty()
         {
             let normalized = text.replace("\r\n", "\n");
-            let focused = self.manager.active_tab().focused_pane;
-            if self.config.features.multiplexer_mode {
+            let focused = self.active_target_pane();
+            if let Some(pane) = self.overlay_runtime_mut(focused) {
+                    let bracketed = if let Ok(mut g) = pane.grid.lock() {
+                        g.reset_scroll();
+                        g.bracketed_paste
+                    } else {
+                        false
+                    };
+                    if bracketed {
+                        let mut payload = Vec::with_capacity(normalized.len() + 12);
+                        payload.extend_from_slice(b"\x1b[200~");
+                        payload.extend_from_slice(normalized.as_bytes());
+                        payload.extend_from_slice(b"\x1b[201~");
+                        let _ = pane.pty.write_bytes(&payload);
+                    } else {
+                        let _ = pane.pty.write_bytes(normalized.as_bytes());
+                    }
+            } else if self.config.features.multiplexer_mode {
                 let bracketed = self
                     .mux_snapshots
                     .get(&focused)
@@ -1514,6 +1799,14 @@ impl App {
     }
 
     fn pane_modes(&self, pane_id: PaneId) -> TerminalModes {
+        if let Some(pane) = self.overlay_runtime(pane_id) {
+            return pane
+                .grid
+                .lock()
+                .ok()
+                .map(|g| g.modes)
+                .unwrap_or_default();
+        }
         if self.config.features.multiplexer_mode {
             return self
                 .mux_snapshots
@@ -1528,6 +1821,10 @@ impl App {
     }
 
     fn write_pane_bytes(&mut self, pane_id: PaneId, bytes: Vec<u8>) {
+        if let Some(pane) = self.overlay_runtime_mut(pane_id) {
+            let _ = pane.pty.write_bytes(&bytes);
+            return;
+        }
         if self.config.features.multiplexer_mode {
             let _ = self.rt.block_on(send_request(
                 DEFAULT_MUX_SERVER_ADDR,
@@ -1588,7 +1885,7 @@ impl App {
     fn sync_focus_events(&mut self) {
         let target = self
             .window_focused
-            .then(|| self.manager.active_tab().focused_pane);
+            .then(|| self.active_target_pane());
         if target == self.focus_reported {
             return;
         }
@@ -1607,6 +1904,15 @@ impl App {
 
     /// grid が OSC の色の問い合わせに今のテーマで答えるよう、テーマを渡す
     fn apply_theme_to_grids(&self) {
+        for pane in self
+            .floating_terminal
+            .iter()
+            .chain(self.quick_window.as_ref().map(|q| &q.runtime))
+        {
+            if let Ok(mut g) = pane.grid.lock() {
+                g.set_theme(&self.theme);
+            }
+        }
         if self.config.features.multiplexer_mode {
             // grid は server にあるので、server にもテーマを切り替えてもらう
             let req = MuxRequest::SetTheme {
@@ -1793,6 +2099,9 @@ impl App {
     }
 
     fn focus_pane(&mut self, pane_id: PaneId) {
+        if pane_id == FLOATING_PANE_ID || pane_id == QUICK_PANE_ID {
+            return;
+        }
         let prev = self.manager.active_tab().focused_pane;
         self.manager.active_tab_mut().focused_pane = pane_id;
         if self.config.features.multiplexer_mode && prev != pane_id {
@@ -1821,7 +2130,17 @@ impl App {
     }
 
     fn send_text_to_focused_pane(&mut self, text: &str) {
-        let focused = self.manager.active_tab().focused_pane;
+        let focused = self.active_target_pane();
+        if let Some(pane) = self.overlay_runtime_mut(focused) {
+            let bracketed = pane.grid.lock().map(|g| g.bracketed_paste).unwrap_or(false);
+            if bracketed {
+                let wrapped = format!("\x1b[200~{text}\x1b[201~");
+                let _ = pane.pty.write_bytes(wrapped.as_bytes());
+            } else {
+                let _ = pane.pty.write_bytes(text.as_bytes());
+            }
+            return;
+        }
         if self.config.features.multiplexer_mode {
             let bracketed = self
                 .mux_snapshots
@@ -2350,8 +2669,12 @@ impl App {
                 self.paste_clipboard();
             }
             Action::JumpToPrompt(delta) => {
-                let focused = self.manager.active_tab().focused_pane;
-                if self.config.features.multiplexer_mode {
+                let focused = self.active_target_pane();
+                if let Some(pane) = self.overlay_runtime(focused) {
+                    if let Ok(mut g) = pane.grid.lock() {
+                        g.jump_to_prompt(delta as isize);
+                    }
+                } else if self.config.features.multiplexer_mode {
                     self.send_mux_action(MuxRequest::JumpToPrompt {
                         pane_id: focused,
                         delta: delta as isize,
@@ -2365,12 +2688,21 @@ impl App {
                     window.request_redraw();
                 }
             }
+            Action::ToggleFloatingTerminal => {
+                self.toggle_floating_terminal();
+            }
             Action::ReloadConfig => {
                 let new_cfg = AppConfig::load();
                 self.theme = new_cfg.resolve_theme();
                 self.apply_theme_to_grids();
                 self.router = InputRouter::from_config(&new_cfg);
                 self.left_drawer_mode = new_cfg.features.left_drawer_mode;
+                if new_cfg.keybinds.floating_terminal.trim().is_empty() {
+                    self.close_floating_terminal();
+                }
+                if new_cfg.keybinds.quick_terminal.trim().is_empty() {
+                    self.close_quick_terminal();
+                }
                 if !new_cfg.features.right_drawer {
                     self.right_drawer_open = false;
                     self.browser = None;
@@ -2404,6 +2736,7 @@ impl App {
                     win_backdrop::apply(window, new_cfg.appearance.background_opacity);
                 }
                 self.config = new_cfg;
+                self.sync_quick_terminal_hotkey();
             }
             Action::EnterPaneMoveMode
             | Action::ExitPaneMoveMode
@@ -2411,6 +2744,436 @@ impl App {
             | Action::ExitPaneResizeMode => {}
         }
     }
+
+    fn handle_quick_window_event(&mut self, event: WindowEvent) {
+        let Some(mut q) = self.quick_window.take() else {
+            return;
+        };
+
+        let response = q.egui_state.on_window_event(&q.window, &event);
+        if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
+            q.window.request_redraw();
+        }
+
+        let mut close_now = false;
+        match event {
+            WindowEvent::CloseRequested => {
+                close_now = true;
+            }
+            WindowEvent::Focused(focused) => {
+                if focused {
+                    q.has_focused = true;
+                } else {
+                    q.modifiers = ModifiersState::empty();
+                    if q.has_focused {
+                        close_now = true;
+                    }
+                }
+            }
+            WindowEvent::Resized(size) => {
+                q.gpu.resize(size.width, size.height);
+                q.window.request_redraw();
+            }
+            WindowEvent::ModifiersChanged(new_mods) => {
+                q.modifiers = new_mods.state();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let scale = q.window.scale_factor() as f32;
+                q.cursor_pos = Pos2::new(position.x as f32 / scale, position.y as f32 / scale);
+                if q.selecting
+                    && let Some(rect) = q.term_rect
+                    && q.cursor_pos.x >= rect.x
+                    && q.cursor_pos.x <= rect.x + rect.width
+                    && q.cursor_pos.y >= rect.y
+                    && q.cursor_pos.y <= rect.y + rect.height
+                    && let Some((start, _)) = q.selection
+                {
+                    let (char_w, row_h) = q.cell_size;
+                    let col = ((q.cursor_pos.x - rect.x - self.config.appearance.window_padding_x)
+                        .max(0.0)
+                        / char_w)
+                        .floor() as usize;
+                    let row = ((q.cursor_pos.y - rect.y - self.config.appearance.window_padding_y)
+                        .max(0.0)
+                        / row_h)
+                        .floor() as usize;
+                    q.selection = Some((start, (col, row)));
+                    q.window.request_redraw();
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => match (button, state) {
+                (MouseButton::Left, ElementState::Pressed) => {
+                    if let Some(rect) = q.term_rect
+                        && q.cursor_pos.x >= rect.x
+                        && q.cursor_pos.x <= rect.x + rect.width
+                        && q.cursor_pos.y >= rect.y
+                        && q.cursor_pos.y <= rect.y + rect.height
+                    {
+                        let (char_w, row_h) = q.cell_size;
+                        let col =
+                            ((q.cursor_pos.x - rect.x - self.config.appearance.window_padding_x)
+                                .max(0.0)
+                                / char_w)
+                                .floor() as usize;
+                        let row =
+                            ((q.cursor_pos.y - rect.y - self.config.appearance.window_padding_y)
+                                .max(0.0)
+                                / row_h)
+                                .floor() as usize;
+                        q.selection = Some(((col, row), (col, row)));
+                        q.selecting = true;
+                        q.window.request_redraw();
+                    }
+                }
+                (MouseButton::Left, ElementState::Released) if q.selecting => {
+                    q.selecting = false;
+                    if let Some((start, end)) = q.selection {
+                        if start == end {
+                            q.selection = None;
+                            q.window.request_redraw();
+                        } else if self.config.features.copy_on_select
+                            && let Ok(g) = q.runtime.grid.lock()
+                        {
+                            let text = g.extract_text(start, end);
+                            if !text.is_empty()
+                                && let Some(cb) = &mut self.clipboard
+                            {
+                                let _ = cb.set_text(text);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            WindowEvent::MouseWheel { delta, .. } => {
+                let consume = |acc: &mut f64, d: f64| -> i32 {
+                    *acc += d;
+                    let n = acc.trunc() as i32;
+                    *acc -= n as f64;
+                    n
+                };
+                let (_, lines) = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => {
+                        let t = consume(&mut q.wheel_line_acc, y as f64);
+                        (t, t * 3)
+                    }
+                    MouseScrollDelta::PixelDelta(pos) => {
+                        let n = consume(&mut q.wheel_pixel_acc, pos.y / 16.0);
+                        (n, n)
+                    }
+                };
+                if lines != 0
+                    && let Ok(mut g) = q.runtime.grid.lock()
+                {
+                    if lines > 0 {
+                        g.scroll_up(lines as usize);
+                    } else {
+                        g.scroll_down((-lines) as usize);
+                    }
+                    q.window.request_redraw();
+                }
+            }
+            WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
+                q.ime_preedit = if text.is_empty() {
+                    None
+                } else {
+                    Some((text, cursor))
+                };
+                q.window.request_redraw();
+            }
+            WindowEvent::Ime(Ime::Disabled) => {
+                if q.ime_preedit.take().is_some() {
+                    q.window.request_redraw();
+                }
+            }
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                q.ime_preedit = None;
+                if !(q.modifiers.alt_key() && self.router.macos_left_option_as_alt) {
+                    let _ = q.runtime.pty.write_bytes(text.as_bytes());
+                    q.window.request_redraw();
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Released => {
+                if q.keys_sent_to_pty.remove(&event.physical_key)
+                    && let Some(core_ev) = to_core_key_event(&event, q.modifiers)
+                {
+                    let kitty = q
+                        .runtime
+                        .grid
+                        .lock()
+                        .ok()
+                        .map(|g| g.modes.kitty_keyboard)
+                        .unwrap_or(0);
+                    let mut router = self.router.clone();
+                    router.kitty_flags = kitty;
+                    if let Some(bytes) = router.encode_vt_bytes(&core_ev) {
+                        let _ = q.runtime.pty.write_bytes(&bytes);
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                if let Some(core_ev) = to_core_key_event(&event, q.modifiers) {
+                    let modes = q
+                        .runtime
+                        .grid
+                        .lock()
+                        .ok()
+                        .map(|g| g.modes)
+                        .unwrap_or_default();
+                    let mut router = self.router.clone();
+                    router.mode = InputMode::Normal;
+                    router.app_cursor_keys = modes.app_cursor_keys;
+                    router.kitty_flags = modes.kitty_keyboard;
+                    let ctx = TabNavCtx {
+                        manager: &self.manager,
+                        area: q.term_rect.unwrap_or(CoreRect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 800.0,
+                            height: 400.0,
+                        }),
+                    };
+                    match router.route(&core_ev, &ctx) {
+                        InputDecision::Execute(Action::Copy) => {
+                            if let Some((start, end)) = q.selection.take()
+                                && start != end
+                                && let Ok(g) = q.runtime.grid.lock()
+                            {
+                                let text = g.extract_text(start, end);
+                                if !text.is_empty()
+                                    && let Some(cb) = &mut self.clipboard
+                                {
+                                    let _ = cb.set_text(text);
+                                }
+                            }
+                        }
+                        InputDecision::Execute(Action::Paste) => {
+                            if let Some(cb) = &mut self.clipboard
+                                && let Ok(text) = cb.get_text()
+                                && !text.is_empty()
+                            {
+                                let normalized = text.replace("\r\n", "\n");
+                                let bracketed = q
+                                    .runtime
+                                    .grid
+                                    .lock()
+                                    .ok()
+                                    .map(|mut g| {
+                                        g.reset_scroll();
+                                        g.bracketed_paste
+                                    })
+                                    .unwrap_or(false);
+                                if bracketed {
+                                    let mut p = Vec::with_capacity(normalized.len() + 12);
+                                    p.extend_from_slice(b"\x1b[200~");
+                                    p.extend_from_slice(normalized.as_bytes());
+                                    p.extend_from_slice(b"\x1b[201~");
+                                    let _ = q.runtime.pty.write_bytes(&p);
+                                } else {
+                                    let _ = q.runtime.pty.write_bytes(normalized.as_bytes());
+                                }
+                            }
+                        }
+                        InputDecision::SendToPty(bytes) => {
+                            q.keys_sent_to_pty.insert(event.physical_key);
+                            if let Ok(mut g) = q.runtime.grid.lock() {
+                                g.reset_scroll();
+                            }
+                            let _ = q.runtime.pty.write_bytes(&bytes);
+                        }
+                        _ => {}
+                    }
+                    q.window.request_redraw();
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let raw_input = q.egui_state.take_egui_input(&q.window);
+                let theme = self.theme;
+                let pal = UiPalette::new(&theme);
+                let ui_opacity = self.config.appearance.background_opacity;
+                let font_size = self.config.appearance.font_size;
+                let cell_extra_h = self.config.appearance.adjust_cell_height;
+                let pad_x = self.config.appearance.window_padding_x;
+                let pad_y = self.config.appearance.window_padding_y;
+                let cursor_look = self.cursor_look();
+                let quick_hotkey = self.config.keybinds.quick_terminal.trim().to_string();
+                let mut computed_cell_size = q.cell_size;
+                let mut computed_term_rect: Option<CoreRect> = None;
+                let mut pending_resize: Option<(usize, usize)> = None;
+                let mut ime_cursor_rect: Option<Rect> = None;
+                let selection = q.selection;
+                let ime_preedit = q.ime_preedit.clone();
+
+                let mut full_output = q.egui_ctx.run_ui(raw_input, |ui| {
+                    let accent = Color32::from_rgb(0xff, 0x9e, 0x64);
+                    let win_bg = panel_color(theme.bg, ui_opacity.max(0.92));
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::new()
+                                .fill(win_bg)
+                                .stroke(Stroke::new(1.5_f32, accent))
+                                .inner_margin(egui::Margin::same(8)),
+                        )
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Quick Terminal")
+                                        .strong()
+                                        .size(13.0)
+                                        .color(accent),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            close_now = true;
+                                        }
+                                        if !quick_hotkey.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(&quick_hotkey)
+                                                    .small()
+                                                    .monospace()
+                                                    .color(pal.muted),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+                            ui.separator();
+
+                            let avail = ui.available_rect_before_wrap();
+                            let term_egui_rect = Rect::from_min_size(
+                                avail.min,
+                                Vec2::new(avail.width().max(100.0), avail.height().max(80.0)),
+                            );
+                            let _ = ui.allocate_rect(term_egui_rect, egui::Sense::hover());
+                            let core_rect = CoreRect {
+                                x: term_egui_rect.min.x,
+                                y: term_egui_rect.min.y,
+                                width: term_egui_rect.width(),
+                                height: term_egui_rect.height(),
+                            };
+                            computed_term_rect = Some(core_rect);
+
+                            let font_id = FontId::new(font_size, FontFamily::Monospace);
+                            let (char_w, row_h) = ui.fonts_mut(|f| {
+                                let w = f
+                                    .glyph_width(&font_id, 'M')
+                                    .max(f.glyph_width(&font_id, 'W'))
+                                    .max(f.glyph_width(&font_id, '0'))
+                                    .max(font_size * 0.5);
+                                let h = (f.row_height(&font_id).max(font_size) + cell_extra_h)
+                                    .ceil();
+                                (w, h)
+                            });
+                            computed_cell_size = (char_w, row_h);
+
+                            let target_cols =
+                                ((core_rect.width - pad_x * 2.0) / char_w).floor().max(10.0)
+                                    as usize;
+                            let target_rows =
+                                ((core_rect.height - pad_y * 2.0) / row_h).floor().max(4.0)
+                                    as usize;
+                            if (target_cols, target_rows) != q.runtime.last_size {
+                                pending_resize = Some((target_cols, target_rows));
+                            }
+
+                            let painter = ui.painter().with_clip_rect(term_egui_rect);
+                            let mut glyph_cells: Vec<DrawGlyphCell> = Vec::new();
+                            if let Ok(g) = q.runtime.grid.lock() {
+                                let snap = g.snapshot();
+                                render_grid_snapshot(
+                                    &painter,
+                                    &snap,
+                                    &core_rect,
+                                    pad_x,
+                                    pad_y,
+                                    char_w,
+                                    row_h,
+                                    &font_id,
+                                    true,
+                                    selection.map(|(s, e)| (QUICK_PANE_ID, s, e)),
+                                    &theme,
+                                    cursor_look,
+                                    None,
+                                    &mut glyph_cells,
+                                );
+                                ime_cursor_rect = Some(render_ime_preedit(
+                                    &painter,
+                                    &snap,
+                                    &core_rect,
+                                    pad_x,
+                                    pad_y,
+                                    char_w,
+                                    row_h,
+                                    &font_id,
+                                    &theme,
+                                    ime_preedit.as_ref(),
+                                ));
+                            }
+                            if !glyph_cells.is_empty() {
+                                painter.add(egui_wgpu::Callback::new_paint_callback(
+                                    term_egui_rect,
+                                    TermTextCallback {
+                                        font_size,
+                                        row_h,
+                                        cells: glyph_cells,
+                                    },
+                                ));
+                            }
+                        });
+                });
+
+                q.cell_size = computed_cell_size;
+                q.term_rect = computed_term_rect;
+
+                let mut platform_output = std::mem::take(&mut full_output.platform_output);
+                if platform_output.ime.is_none() {
+                    let cursor_rect = ime_cursor_rect.unwrap_or_else(|| {
+                        Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(10.0, 20.0))
+                    });
+                    platform_output.ime = Some(egui::output::IMEOutput {
+                        purpose: egui::IMEPurpose::Terminal,
+                        rect: cursor_rect,
+                        cursor_rect,
+                        should_interrupt_composition: false,
+                    });
+                }
+                q.egui_state.handle_platform_output(&q.window, platform_output);
+
+                let bg_alpha = self.config.appearance.background_opacity;
+                let mut bg = if q.gpu.config.alpha_mode == wgpu::CompositeAlphaMode::PostMultiplied
+                {
+                    bg_from_rgb(self.theme.bg, 1.0)
+                } else {
+                    bg_from_rgb(self.theme.bg, bg_alpha)
+                };
+                bg.a = bg_alpha.clamp(0.0, 1.0) as f64;
+                match q.gpu.render_egui(&q.window, &q.egui_ctx, full_output, bg) {
+                    RenderStatus::Ok => {}
+                    RenderStatus::Reconfigure => {
+                        let size = q.window.inner_size();
+                        q.gpu.resize(size.width, size.height);
+                    }
+                }
+
+                if let Some((cols, rows)) = pending_resize {
+                    q.runtime.last_size = (cols, rows);
+                    if let Ok(mut g) = q.runtime.grid.lock() {
+                        g.resize(cols, rows);
+                    }
+                    let _ = q.runtime.pty.resize(cols as u16, rows as u16);
+                    q.window.request_redraw();
+                }
+            }
+            _ => {}
+        }
+
+        if !close_now {
+            self.quick_window = Some(q);
+        }
+    }
+
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -2423,6 +3186,10 @@ impl ApplicationHandler<UserEvent> for App {
             #[allow(unused_mut)]
             let mut attrs = WindowAttributes::default()
                 .with_title("conductty")
+                .with_inner_size(winit::dpi::LogicalSize::new(
+                    DEFAULT_WINDOW_WIDTH,
+                    DEFAULT_WINDOW_HEIGHT,
+                ))
                 .with_transparent(transparent)
                 .with_window_icon(load_window_icon(32));
             #[cfg(target_os = "windows")]
@@ -2464,6 +3231,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             self.trigger_agent_usage_refresh();
             self.start_ipc_server();
+            self.sync_quick_terminal_hotkey();
         }
 
         if self.config.features.multiplexer_mode {
@@ -2495,7 +3263,12 @@ impl ApplicationHandler<UserEvent> for App {
                 self.pty_dirty
                     .store(false, std::sync::atomic::Ordering::Release);
                 // ConPTY からの DSR (\x1b[6n) 等に対する応答があれば PTY へ返す
-                for pane in self.panes.values_mut() {
+                for pane in self
+                    .panes
+                    .values_mut()
+                    .chain(self.floating_terminal.iter_mut())
+                    .chain(self.quick_window.as_mut().map(|q| &mut q.runtime))
+                {
                     let replies = if let Ok(mut g) = pane.grid.lock() {
                         g.take_replies()
                     } else {
@@ -2504,6 +3277,9 @@ impl ApplicationHandler<UserEvent> for App {
                     for reply in replies {
                         let _ = pane.pty.write_bytes(&reply);
                     }
+                }
+                if let Some(q) = &self.quick_window {
+                    q.window.request_redraw();
                 }
                 if let Some(window) = &self.window {
                     let is_minimized = window.is_minimized().unwrap_or(false);
@@ -2531,6 +3307,21 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::PaneExited(id) => {
+                if id == FLOATING_PANE_ID {
+                    self.floating_terminal = None;
+                    self.close_floating_terminal();
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                    return;
+                }
+                if id == QUICK_PANE_ID {
+                    self.close_quick_terminal();
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                    return;
+                }
                 self.cleanup_closed_pane(id);
                 if !self.manager.close_pane(id) {
                     self.save_session();
@@ -2623,10 +3414,26 @@ impl ApplicationHandler<UserEvent> for App {
                     window.request_redraw();
                 }
             }
+            UserEvent::GlobalHotKey(id) => {
+                if self
+                    .registered_quick_hotkey
+                    .is_some_and(|hk| hk.id() == id)
+                {
+                    if self.quick_window.is_some() {
+                        self.close_quick_terminal();
+                    } else {
+                        self.pending_open_quick_window = true;
+                    }
+                }
+            }
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.pending_open_quick_window {
+            self.pending_open_quick_window = false;
+            self.create_quick_terminal_window(event_loop);
+        }
         let pending = (self.pending_browser_url.take().map(|u| (u, false)))
             .or_else(|| self.pending_browser_html.take().map(|h| (h, true)));
         if let Some((content, is_html)) = pending {
@@ -2673,6 +3480,10 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.quick_window.as_ref().is_some_and(|q| q.window.id() == id) {
+            self.handle_quick_window_event(event);
+            return;
+        }
         if self.browser.as_ref().is_some_and(|b| b.window_id() == id) {
             let should_close = matches!(event, WindowEvent::CloseRequested)
                 || matches!(
@@ -2715,6 +3526,12 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
+                if !focused && self.floating_terminal_open {
+                    self.close_floating_terminal();
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
                 self.sync_focus_events();
                 if !focused {
                     self.modifiers = ModifiersState::empty();
@@ -2774,6 +3591,25 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Pressed {
+                    self.double_ctrl_detector.on_other_input();
+                }
+                if state == ElementState::Pressed
+                    && self.floating_terminal_open
+                    && self.floating_terminal_rect.is_some_and(|r| {
+                        self.cursor_pos.x < r.x
+                            || self.cursor_pos.x > r.x + r.width
+                            || self.cursor_pos.y < r.y
+                            || self.cursor_pos.y > r.y + r.height
+                    })
+                {
+                    self.close_floating_terminal();
+                    self.sync_focus_events();
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                    return;
+                }
                 // Cmd（Mac 以外は Ctrl）+クリックで OSC 8 のリンクを開く。マウスの報告や選択より先に見る
                 if (button, state) == (MouseButton::Left, ElementState::Pressed)
                     && let Some(url) = self.hovered_link.clone()
@@ -2834,7 +3670,12 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.go_to_open || self.keybind_hints_open {
                     return;
                 }
-                let area = self.terminal_area();
+                let area = if self.floating_terminal_open {
+                    self.floating_terminal_terminal_rect
+                        .unwrap_or_else(|| self.terminal_area())
+                } else {
+                    self.terminal_area()
+                };
                 if self.cursor_pos.x >= area.x
                     && self.cursor_pos.x < area.x + area.width
                     && self.cursor_pos.y >= area.y
@@ -2884,9 +3725,16 @@ impl ApplicationHandler<UserEvent> for App {
                         };
                         self.write_pane_bytes(pane_id, key.repeat(lines.unsigned_abs() as usize));
                     } else if lines != 0 {
-                        let target =
-                            hovered.unwrap_or_else(|| self.manager.active_tab().focused_pane);
-                        if self.config.features.multiplexer_mode {
+                        let target = hovered.unwrap_or_else(|| self.active_target_pane());
+                        if let Some(pane) = self.overlay_runtime(target)
+                            && let Ok(mut g) = pane.grid.lock()
+                        {
+                            if lines > 0 {
+                                g.scroll_up(lines as usize);
+                            } else {
+                                g.scroll_down((-lines) as usize);
+                            }
+                        } else if self.config.features.multiplexer_mode {
                             self.send_mux_action(MuxRequest::ScrollPane {
                                 pane_id: target,
                                 delta: lines as isize,
@@ -2972,8 +3820,10 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                     }
                 } else if self.router.mode == InputMode::Normal && !self.pane_mode_active {
-                    let focused = self.manager.active_tab().focused_pane;
-                    if self.config.features.multiplexer_mode {
+                    let focused = self.active_target_pane();
+                    if let Some(pane) = self.overlay_runtime_mut(focused) {
+                        let _ = pane.pty.write_bytes(text.as_bytes());
+                    } else if self.config.features.multiplexer_mode {
                         self.send_mux_action(MuxRequest::WriteBytes {
                             pane_id: focused,
                             bytes: text.into_bytes(),
@@ -2988,10 +3838,24 @@ impl ApplicationHandler<UserEvent> for App {
             }
             // キティのキーボードプロトコルで離したことを求められていれば送る。押したことを PTY に送ったキーだけ
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Released => {
+                if self.router.floating_double_ctrl
+                    && matches!(event.logical_key, Key::Named(NamedKey::Control))
+                {
+                    if self
+                        .double_ctrl_detector
+                        .on_ctrl_release(std::time::Instant::now())
+                    {
+                        self.toggle_floating_terminal();
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
+                    }
+                    return;
+                }
                 if self.keys_sent_to_pty.remove(&event.physical_key)
                     && let Some(core_ev) = to_core_key_event(&event, self.modifiers)
                 {
-                    let focused = self.manager.active_tab().focused_pane;
+                    let focused = self.active_target_pane();
                     self.router.kitty_flags = self.pane_modes(focused).kitty_keyboard;
                     if let Some(bytes) = self.router.encode_vt_bytes(&core_ev) {
                         self.write_pane_bytes(focused, bytes);
@@ -2999,6 +3863,18 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                if self.router.floating_double_ctrl {
+                    if matches!(event.logical_key, Key::Named(NamedKey::Control)) {
+                        if !event.repeat {
+                            let other_mods = self.modifiers.alt_key()
+                                || self.modifiers.shift_key()
+                                || self.modifiers.super_key();
+                            self.double_ctrl_detector.on_ctrl_press(other_mods);
+                        }
+                        return;
+                    }
+                    self.double_ctrl_detector.on_other_input();
+                }
                 // Workspace 名のリネームや右 Drawer のテキスト入力中は egui TextEdit にキー入力を委ねる
                 if self.renaming_workspace_idx.is_some()
                     || self.rename_modal.is_some()
@@ -3163,7 +4039,8 @@ impl ApplicationHandler<UserEvent> for App {
                 }
 
                 if let Some(core_ev) = to_core_key_event(&event, self.modifiers) {
-                    let modes = self.pane_modes(self.manager.active_tab().focused_pane);
+                    let target_pane = self.active_target_pane();
+                    let modes = self.pane_modes(target_pane);
                     self.router.app_cursor_keys = modes.app_cursor_keys;
                     self.router.kitty_flags = modes.kitty_keyboard;
                     let area = self.terminal_area();
@@ -3180,10 +4057,15 @@ impl ApplicationHandler<UserEvent> for App {
                             self.cursor_blink_epoch = std::time::Instant::now();
                             self.keys_sent_to_pty.insert(event.physical_key);
                             self.suppress_next_ime_commit = false;
-                            let focused = self.manager.active_tab().focused_pane;
+                            let focused = target_pane;
                             self.last_user_input_at
                                 .insert(focused, std::time::Instant::now());
-                            if self.config.features.multiplexer_mode {
+                            if let Some(pane) = self.overlay_runtime_mut(focused) {
+                                if let Ok(mut g) = pane.grid.lock() {
+                                    g.reset_scroll();
+                                }
+                                let _ = pane.pty.write_bytes(&bytes);
+                            } else if self.config.features.multiplexer_mode {
                                 let _ = self.rt.block_on(send_request(
                                     DEFAULT_MUX_SERVER_ADDR,
                                     &MuxRequest::ResetScroll { pane_id: focused },
@@ -3264,6 +4146,14 @@ impl ApplicationHandler<UserEvent> for App {
                 let pane_mode_active = self.pane_mode_active;
                 let go_to_open = self.go_to_open;
                 let keybind_hints_open = self.keybind_hints_open;
+                let floating_terminal_open =
+                    self.floating_terminal_open && self.floating_terminal.is_some();
+                let mut floating_close_requested = false;
+                let mut floating_window_rect: Option<CoreRect> = None;
+                let mut floating_term_rect: Option<CoreRect> = None;
+                let mut floating_resize: Option<(usize, usize)> = None;
+                let floating_hotkey_label =
+                    self.config.keybinds.floating_terminal.trim().to_string();
                 let copy_toast = self.copy_toast.clone();
                 let mut hints_scroll_offset = self.keybind_hints_scroll_offset;
                 let mut hints_max_scroll = self.keybind_hints_max_scroll;
@@ -4577,7 +5467,9 @@ impl ApplicationHandler<UserEvent> for App {
                                     Pos2::new(rect.x, rect.y),
                                     Vec2::new(rect.width, rect.height),
                                 );
-                                let is_focused = !is_previewing && *pane_id == display_focused_pane;
+                                let is_focused = !is_previewing
+                                    && !floating_terminal_open
+                                    && *pane_id == display_focused_pane;
                                 let pane_selection = if is_previewing {
                                     None
                                 } else {
@@ -5216,6 +6108,22 @@ impl ApplicationHandler<UserEvent> for App {
                                     ("Go To (Space/Pane)", kb_snapshot.go_to.clone()),
                                     ("Left Drawer (Spaces/AI)", kb_snapshot.toggle_left_drawer.clone()),
                                     ("Right Drawer (Plugins)", kb_snapshot.toggle_right_drawer.clone()),
+                                    (
+                                        "Floating Terminal",
+                                        if kb_snapshot.floating_terminal.trim().is_empty() {
+                                            "(unset)".to_string()
+                                        } else {
+                                            kb_snapshot.floating_terminal.clone()
+                                        },
+                                    ),
+                                    (
+                                        "Quick Terminal (Global)",
+                                        if kb_snapshot.quick_terminal.trim().is_empty() {
+                                            "(unset)".to_string()
+                                        } else {
+                                            kb_snapshot.quick_terminal.clone()
+                                        },
+                                    ),
                                 ],
                             ),
                             (
@@ -5318,6 +6226,133 @@ impl ApplicationHandler<UserEvent> for App {
                                 .max(0.0);
                             });
                     }
+                    if floating_terminal_open
+                        && let Some(floating_rt) = &self.floating_terminal
+                    {
+                        let screen_rect = ui.ctx().content_rect();
+                        let float_rect = floating_terminal_rect(
+                            screen_rect,
+                            self.config.features.floating_terminal_position,
+                        );
+                        let win_bg = panel_color(theme.bg, ui_opacity.max(0.94));
+                        let font_id = FontId::new(font_size, FontFamily::Monospace);
+                        let (char_w, row_h) = computed_cell_size;
+                        let win_resp = egui::Area::new(egui::Id::NULL.with("floating_terminal"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(float_rect.min)
+                            .show(ui.ctx(), |ui| {
+                                egui::Frame::window(ui.style())
+                                    .fill(win_bg)
+                                    .stroke(Stroke::new(1.5_f32, pal.accent))
+                                    .corner_radius(8.0)
+                                    .inner_margin(egui::Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.set_min_size(float_rect.size());
+                                        ui.set_max_size(float_rect.size());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Floating Terminal")
+                                            .strong()
+                                            .size(13.0)
+                                            .color(pal.accent),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("×").clicked() {
+                                                floating_close_requested = true;
+                                            }
+                                            if !floating_hotkey_label.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new(&floating_hotkey_label)
+                                                        .small()
+                                                        .monospace()
+                                                        .color(pal.muted),
+                                                );
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.separator();
+
+                                let avail = ui.available_rect_before_wrap();
+                                let term_egui_rect = Rect::from_min_size(
+                                    avail.min,
+                                    Vec2::new(avail.width().max(100.0), avail.height().max(80.0)),
+                                );
+                                let _ = ui.allocate_rect(term_egui_rect, egui::Sense::hover());
+                                let core_rect = CoreRect {
+                                    x: term_egui_rect.min.x,
+                                    y: term_egui_rect.min.y,
+                                    width: term_egui_rect.width(),
+                                    height: term_egui_rect.height(),
+                                };
+                                floating_term_rect = Some(core_rect);
+
+                                let target_cols =
+                                    ((core_rect.width - pad_x * 2.0) / char_w).floor().max(10.0)
+                                        as usize;
+                                let target_rows =
+                                    ((core_rect.height - pad_y * 2.0) / row_h).floor().max(4.0)
+                                        as usize;
+                                if (target_cols, target_rows) != floating_rt.last_size {
+                                    floating_resize = Some((target_cols, target_rows));
+                                }
+
+                                let painter = ui.painter().with_clip_rect(term_egui_rect);
+                                painter.rect_filled(term_egui_rect, 4.0, win_bg);
+                                let mut float_glyphs: Vec<DrawGlyphCell> = Vec::new();
+                                if let Ok(g) = floating_rt.grid.lock() {
+                                    let snap = g.snapshot();
+                                    render_grid_snapshot(
+                                        &painter,
+                                        &snap,
+                                        &core_rect,
+                                        pad_x,
+                                        pad_y,
+                                        char_w,
+                                        row_h,
+                                        &font_id,
+                                        true,
+                                        selection.filter(|(p, _, _)| *p == FLOATING_PANE_ID),
+                                        &theme,
+                                        cursor_look,
+                                        hovered_link.as_deref(),
+                                        &mut float_glyphs,
+                                    );
+                                    ime_cursor_rect = Some(render_ime_preedit(
+                                        &painter,
+                                        &snap,
+                                        &core_rect,
+                                        pad_x,
+                                        pad_y,
+                                        char_w,
+                                        row_h,
+                                        &font_id,
+                                        &theme,
+                                        ime_preedit.as_ref(),
+                                    ));
+                                }
+                                if !float_glyphs.is_empty() {
+                                    painter.add(egui_wgpu::Callback::new_paint_callback(
+                                        term_egui_rect,
+                                        TermTextCallback {
+                                            font_size,
+                                            row_h,
+                                            cells: float_glyphs,
+                                        },
+                                    ));
+                                }
+                                    });
+                            });
+                        let r = win_resp.response.rect;
+                        floating_window_rect = Some(CoreRect {
+                            x: r.min.x,
+                            y: r.min.y,
+                            width: r.width(),
+                            height: r.height(),
+                        });
+                    }
                     if let Some((ref msg, started)) = copy_toast {
                         let elapsed = started.elapsed().as_secs_f32();
                         let duration = 1.6_f32;
@@ -5358,6 +6393,8 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(actual_area) = computed_terminal_area {
                     self.last_terminal_area = Some(actual_area);
                 }
+                self.floating_terminal_rect = floating_window_rect;
+                self.floating_terminal_terminal_rect = floating_term_rect;
                 self.keybind_hints_scroll_offset = hints_scroll_offset;
                 self.keybind_hints_max_scroll = hints_max_scroll;
                 let egui_wants_repaint = full_output
@@ -5397,6 +6434,20 @@ impl ApplicationHandler<UserEvent> for App {
                 }
 
                 let mut need_redraw = egui_wants_repaint;
+                if let Some((cols, rows)) = floating_resize
+                    && let Some(pane) = self.floating_terminal.as_mut()
+                {
+                    pane.last_size = (cols, rows);
+                    if let Ok(mut g) = pane.grid.lock() {
+                        g.resize(cols, rows);
+                    }
+                    let _ = pane.pty.resize(cols as u16, rows as u16);
+                    need_redraw = true;
+                }
+                if floating_close_requested {
+                    self.close_floating_terminal();
+                    need_redraw = true;
+                }
                 if let Some((ws_idx, tab_idx, pane_id)) = jump_agent_target {
                     self.jump_to_pane(ws_idx, tab_idx, pane_id);
                     need_redraw = true;
@@ -6667,6 +7718,204 @@ fn select_effective_preview_hover(
         .or_else(|| left_drawer_selecting.then_some((left_selected, None)))
 }
 
+fn parse_global_hotkey(spec: &str) -> Option<HotKey> {
+    let first = spec
+        .split(',')
+        .map(str::trim)
+        .find(|s| !s.is_empty())?;
+    let trimmed = first
+        .strip_prefix("global:")
+        .or_else(|| first.strip_prefix("GLOBAL:"))
+        .unwrap_or(first)
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut mods = HotKeyModifiers::empty();
+    let mut key_part: Option<&str> = None;
+    for token in trimmed.split('+') {
+        let t = token.trim().to_ascii_lowercase();
+        match t.as_str() {
+            "ctrl" | "control" => mods |= HotKeyModifiers::CONTROL,
+            "alt" | "option" => mods |= HotKeyModifiers::ALT,
+            "shift" => mods |= HotKeyModifiers::SHIFT,
+            "cmd" | "super" | "logo" | "meta" => mods |= HotKeyModifiers::META,
+            _ => key_part = Some(token.trim()),
+        }
+    }
+
+    let code = match key_part?.to_ascii_lowercase().as_str() {
+        "a" => HotKeyCode::KeyA,
+        "b" => HotKeyCode::KeyB,
+        "c" => HotKeyCode::KeyC,
+        "d" => HotKeyCode::KeyD,
+        "e" => HotKeyCode::KeyE,
+        "f" => HotKeyCode::KeyF,
+        "g" => HotKeyCode::KeyG,
+        "h" => HotKeyCode::KeyH,
+        "i" => HotKeyCode::KeyI,
+        "j" => HotKeyCode::KeyJ,
+        "k" => HotKeyCode::KeyK,
+        "l" => HotKeyCode::KeyL,
+        "m" => HotKeyCode::KeyM,
+        "n" => HotKeyCode::KeyN,
+        "o" => HotKeyCode::KeyO,
+        "p" => HotKeyCode::KeyP,
+        "q" => HotKeyCode::KeyQ,
+        "r" => HotKeyCode::KeyR,
+        "s" => HotKeyCode::KeyS,
+        "t" => HotKeyCode::KeyT,
+        "u" => HotKeyCode::KeyU,
+        "v" => HotKeyCode::KeyV,
+        "w" => HotKeyCode::KeyW,
+        "x" => HotKeyCode::KeyX,
+        "y" => HotKeyCode::KeyY,
+        "z" => HotKeyCode::KeyZ,
+        "0" => HotKeyCode::Digit0,
+        "1" => HotKeyCode::Digit1,
+        "2" => HotKeyCode::Digit2,
+        "3" => HotKeyCode::Digit3,
+        "4" => HotKeyCode::Digit4,
+        "5" => HotKeyCode::Digit5,
+        "6" => HotKeyCode::Digit6,
+        "7" => HotKeyCode::Digit7,
+        "8" => HotKeyCode::Digit8,
+        "9" => HotKeyCode::Digit9,
+        "space" => HotKeyCode::Space,
+        "enter" | "return" => HotKeyCode::Enter,
+        "tab" => HotKeyCode::Tab,
+        "escape" | "esc" => HotKeyCode::Escape,
+        "backspace" => HotKeyCode::Backspace,
+        "backquote" | "`" => HotKeyCode::Backquote,
+        "comma" | "," => HotKeyCode::Comma,
+        "period" | "." => HotKeyCode::Period,
+        "minus" | "-" => HotKeyCode::Minus,
+        "equal" | "=" => HotKeyCode::Equal,
+        "slash" | "/" => HotKeyCode::Slash,
+        "backslash" | "\\" => HotKeyCode::Backslash,
+        "semicolon" | ";" => HotKeyCode::Semicolon,
+        "quote" | "'" => HotKeyCode::Quote,
+        "bracketleft" | "[" => HotKeyCode::BracketLeft,
+        "bracketright" | "]" => HotKeyCode::BracketRight,
+        "up" => HotKeyCode::ArrowUp,
+        "down" => HotKeyCode::ArrowDown,
+        "left" => HotKeyCode::ArrowLeft,
+        "right" => HotKeyCode::ArrowRight,
+        "f1" => HotKeyCode::F1,
+        "f2" => HotKeyCode::F2,
+        "f3" => HotKeyCode::F3,
+        "f4" => HotKeyCode::F4,
+        "f5" => HotKeyCode::F5,
+        "f6" => HotKeyCode::F6,
+        "f7" => HotKeyCode::F7,
+        "f8" => HotKeyCode::F8,
+        "f9" => HotKeyCode::F9,
+        "f10" => HotKeyCode::F10,
+        "f11" => HotKeyCode::F11,
+        "f12" => HotKeyCode::F12,
+        _ => return None,
+    };
+
+    Some(HotKey::new((!mods.is_empty()).then_some(mods), code))
+}
+
+fn quick_terminal_window_bounds(
+    mon_x: f64,
+    mon_y: f64,
+    mon_w: f64,
+    mon_h: f64,
+    position: FloatingTerminalPosition,
+) -> (f64, f64, f64, f64) {
+    match position {
+        FloatingTerminalPosition::Top => {
+            let w = (mon_w * 0.56).clamp(640.0, (mon_w - 48.0).max(640.0));
+            let h = (mon_h * 0.42).clamp(320.0, (mon_h - 96.0).max(320.0));
+            (mon_x + (mon_w - w) * 0.5, mon_y + 44.0, w, h)
+        }
+        FloatingTerminalPosition::Bottom => {
+            let w = (mon_w * 0.56).clamp(640.0, (mon_w - 48.0).max(640.0));
+            let h = (mon_h * 0.42).clamp(320.0, (mon_h - 96.0).max(320.0));
+            (mon_x + (mon_w - w) * 0.5, mon_y + mon_h - h - 24.0, w, h)
+        }
+        FloatingTerminalPosition::Center => {
+            let w = (mon_w * 0.56).clamp(640.0, (mon_w - 48.0).max(640.0));
+            let h = (mon_h * 0.48).clamp(320.0, (mon_h - 96.0).max(320.0));
+            (
+                mon_x + (mon_w - w) * 0.5,
+                mon_y + (mon_h - h) * 0.5,
+                w,
+                h,
+            )
+        }
+        FloatingTerminalPosition::Left => {
+            let w = (mon_w * 0.42).clamp(480.0, (mon_w - 96.0).max(480.0));
+            let h = (mon_h * 0.84).clamp(320.0, (mon_h - 64.0).max(320.0));
+            (mon_x + 20.0, mon_y + (mon_h - h) * 0.5, w, h)
+        }
+        FloatingTerminalPosition::Right => {
+            let w = (mon_w * 0.42).clamp(480.0, (mon_w - 96.0).max(480.0));
+            let h = (mon_h * 0.84).clamp(320.0, (mon_h - 64.0).max(320.0));
+            (mon_x + mon_w - w - 20.0, mon_y + (mon_h - h) * 0.5, w, h)
+        }
+    }
+}
+
+fn floating_terminal_rect(
+    screen_rect: Rect,
+    position: FloatingTerminalPosition,
+) -> Rect {
+    let sw = screen_rect.width();
+    let sh = screen_rect.height();
+    let margin_x = 12.0_f32;
+    let margin_y = 12.0_f32;
+    match position {
+        FloatingTerminalPosition::Center => {
+            let w = (sw * 0.72).clamp(420.0, (sw - 32.0).max(420.0));
+            let h = (sh * 0.68).clamp(260.0, (sh - 32.0).max(260.0));
+            Rect::from_center_size(screen_rect.center(), Vec2::new(w, h))
+        }
+        FloatingTerminalPosition::Top => {
+            let w = (sw - margin_x * 2.0).max(420.0);
+            let h = (sh * 0.45).clamp(240.0, (sh - margin_y * 2.0).max(240.0));
+            Rect::from_min_size(
+                Pos2::new(screen_rect.min.x + margin_x, screen_rect.min.y + margin_y),
+                Vec2::new(w, h),
+            )
+        }
+        FloatingTerminalPosition::Bottom => {
+            let w = (sw - margin_x * 2.0).max(420.0);
+            let h = (sh * 0.45).clamp(240.0, (sh - margin_y * 2.0).max(240.0));
+            Rect::from_min_size(
+                Pos2::new(
+                    screen_rect.min.x + margin_x,
+                    screen_rect.max.y - margin_y - h,
+                ),
+                Vec2::new(w, h),
+            )
+        }
+        FloatingTerminalPosition::Left => {
+            let w = (sw * 0.45).clamp(360.0, (sw - margin_x * 2.0).max(360.0));
+            let h = (sh - margin_y * 2.0).max(260.0);
+            Rect::from_min_size(
+                Pos2::new(screen_rect.min.x + margin_x, screen_rect.min.y + margin_y),
+                Vec2::new(w, h),
+            )
+        }
+        FloatingTerminalPosition::Right => {
+            let w = (sw * 0.45).clamp(360.0, (sw - margin_x * 2.0).max(360.0));
+            let h = (sh - margin_y * 2.0).max(260.0);
+            Rect::from_min_size(
+                Pos2::new(
+                    screen_rect.max.x - margin_x - w,
+                    screen_rect.min.y + margin_y,
+                ),
+                Vec2::new(w, h),
+            )
+        }
+    }
+}
+
 struct TermTextCallback {
     font_size: f32,
     row_h: f32,
@@ -7323,6 +8572,8 @@ fn key_to_core_code(key: &Key, mods: ModifiersState) -> Option<CoreKeyCode> {
             let ch = chars.next()?;
             if ch == ' ' {
                 Some(CoreKeyCode::Space)
+            } else if ch == '`' {
+                Some(CoreKeyCode::Backquote)
             } else if mods.control_key() && ('\x01'..='\x1a').contains(&ch) {
                 // Windows winit は Ctrl+文字 を制御文字 (\x01..\x1a) として渡すことがあるため英字に戻す
                 let letter = (b'a' + (ch as u8 - 1)) as char;
@@ -8031,6 +9282,16 @@ fn main() {
         left_drawer_selected_idx: 0,
         hovered_ws_preview: None,
         hovered_go_to_preview: None,
+        floating_terminal: None,
+        floating_terminal_open: false,
+        floating_terminal_rect: None,
+        floating_terminal_terminal_rect: None,
+        quick_window: None,
+        pending_open_quick_window: false,
+        double_ctrl_detector: DoubleCtrlDetector::default(),
+        global_hotkey_manager: None,
+        registered_quick_hotkey: None,
+        global_hotkey_handler_installed: false,
         renaming_workspace_idx: None,
         rename_buf: String::new(),
         rename_modal: None,
@@ -8350,5 +9611,85 @@ mod tests {
             select_effective_preview_hover(None, false, None, Some((3, Some(0))), false, 4),
             None
         );
+    }
+
+    #[test]
+    fn floating_terminal_rect_places_window_per_position() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
+
+        let center = floating_terminal_rect(screen, FloatingTerminalPosition::Center);
+        assert_eq!(center.center(), screen.center());
+        assert!(center.width() > 800.0 && center.height() > 500.0);
+
+        let top = floating_terminal_rect(screen, FloatingTerminalPosition::Top);
+        assert_eq!(top.min, Pos2::new(12.0, 12.0));
+        assert!(top.width() > 1100.0 && top.height() < 400.0);
+
+        let bottom = floating_terminal_rect(screen, FloatingTerminalPosition::Bottom);
+        assert_eq!(bottom.min.x, 12.0);
+        assert!((bottom.max.y - 788.0).abs() < 1e-3);
+        assert!(bottom.width() > 1100.0 && bottom.height() < 400.0);
+
+        let left = floating_terminal_rect(screen, FloatingTerminalPosition::Left);
+        assert_eq!(left.min, Pos2::new(12.0, 12.0));
+        assert!((left.height() - 776.0).abs() < 1e-3);
+        assert!(left.width() < 600.0);
+
+        let right = floating_terminal_rect(screen, FloatingTerminalPosition::Right);
+        assert!((right.max.x - 1188.0).abs() < 1e-3);
+        assert_eq!(right.min.y, 12.0);
+        assert!((right.height() - 776.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn key_to_core_code_maps_backquote_character() {
+        let code = key_to_core_code(&Key::Character("`".into()), ModifiersState::CONTROL);
+        assert_eq!(code, Some(CoreKeyCode::Backquote));
+    }
+
+    #[test]
+    fn parse_global_hotkey_handles_empty_global_prefix_and_mods() {
+        assert_eq!(parse_global_hotkey(""), None);
+        assert_eq!(parse_global_hotkey("   "), None);
+        assert_eq!(
+            parse_global_hotkey("ctrl+alt+space"),
+            Some(HotKey::new(
+                Some(HotKeyModifiers::CONTROL | HotKeyModifiers::ALT),
+                HotKeyCode::Space
+            ))
+        );
+        assert_eq!(
+            parse_global_hotkey("global:cmd+shift+`"),
+            Some(HotKey::new(
+                Some(HotKeyModifiers::META | HotKeyModifiers::SHIFT),
+                HotKeyCode::Backquote
+            ))
+        );
+    }
+
+    #[test]
+    fn quick_terminal_window_bounds_places_window_per_position() {
+        let (x, y, w, h) =
+            quick_terminal_window_bounds(0.0, 0.0, 1440.0, 900.0, FloatingTerminalPosition::Top);
+        assert!(y < 100.0 && x > 200.0 && w > h);
+
+        let (x, y, w, h) =
+            quick_terminal_window_bounds(0.0, 0.0, 1440.0, 900.0, FloatingTerminalPosition::Bottom);
+        assert!(y + h > 850.0 && x > 200.0 && w > h);
+
+        let (x, y, w, h) =
+            quick_terminal_window_bounds(0.0, 0.0, 1440.0, 900.0, FloatingTerminalPosition::Center);
+        assert!((x + w * 0.5 - 720.0).abs() < 1e-6);
+        assert!((y + h * 0.5 - 450.0).abs() < 1e-6);
+
+        let (x, y, w, h) =
+            quick_terminal_window_bounds(0.0, 0.0, 1440.0, 900.0, FloatingTerminalPosition::Left);
+        assert_eq!(x, 20.0);
+        assert!(h > w && (y + h * 0.5 - 450.0).abs() < 1e-6);
+
+        let (x, y, w, h) =
+            quick_terminal_window_bounds(0.0, 0.0, 1440.0, 900.0, FloatingTerminalPosition::Right);
+        assert!((x + w - 1420.0).abs() < 1e-6);
+        assert!(h > w && (y + h * 0.5 - 450.0).abs() < 1e-6);
     }
 }

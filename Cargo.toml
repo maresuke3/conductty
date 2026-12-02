@@ -20,6 +20,7 @@ bytemuck = { version = "1.21", features = ["derive"] }
 egui = "0.37"
 egui-wgpu = "0.37"
 egui-winit = "0.37"
+global-hotkey = "0.10"
 image = { version = "0.25", default-features = false, features = ["png"] }
 portable-pty = "0.9"
 serde = { version = "1.0", features = ["derive"] }

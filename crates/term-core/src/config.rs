@@ -89,6 +89,17 @@ pub enum LeftDrawerMode {
     Hidden,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FloatingTerminalPosition {
+    Center,
+    Top,
+    Bottom,
+    #[default]
+    Left,
+    Right,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FeaturesConfig {
@@ -115,6 +126,10 @@ pub struct FeaturesConfig {
     pub bell_sound: bool,
     /// AI Agent の Ask・完了時に OS の通知センターへデスクトップ通知を出す（既定: false）
     pub agent_desktop_notifications: bool,
+    /// Floating Terminal の表示位置: "center" / "top" / "bottom" / "left" / "right"
+    pub floating_terminal_position: FloatingTerminalPosition,
+    /// Quick Terminal の表示位置: "center" / "top" / "bottom" / "left" / "right"
+    pub quick_terminal_position: FloatingTerminalPosition,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +216,10 @@ pub struct KeybindsConfig {
     /// 前・次のプロンプトへスクロールする（シェル連携が要る）
     pub jump_to_prev_prompt: String,
     pub jump_to_next_prompt: String,
+    /// Floating Terminal を開く／閉じるホットキー（未設定・空文字なら無効）
+    pub floating_terminal: String,
+    /// 他アプリ使用中でも前面に呼び出すグローバルホットキー（未設定・空文字なら無効）
+    pub quick_terminal: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +333,8 @@ impl Default for FeaturesConfig {
             bell: true,
             bell_sound: false,
             agent_desktop_notifications: false,
+            floating_terminal_position: FloatingTerminalPosition::Left,
+            quick_terminal_position: FloatingTerminalPosition::Top,
         }
     }
 }
@@ -387,6 +408,8 @@ impl Default for KeybindsConfig {
             keybind_hints: "prefix+?".to_string(),
             jump_to_prev_prompt: "cmd+up".to_string(),
             jump_to_next_prompt: "cmd+down".to_string(),
+            floating_terminal: String::new(),
+            quick_terminal: String::new(),
         }
     }
 }
@@ -1911,5 +1934,32 @@ enabled = false
         assert!(!slack.enabled);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn floating_terminal_position_parses_all_variants() {
+        let def = AppConfig::default();
+        assert_eq!(
+            def.features.floating_terminal_position,
+            FloatingTerminalPosition::Left
+        );
+        assert_eq!(
+            def.features.quick_terminal_position,
+            FloatingTerminalPosition::Top
+        );
+        for (raw, expected) in [
+            ("center", FloatingTerminalPosition::Center),
+            ("top", FloatingTerminalPosition::Top),
+            ("bottom", FloatingTerminalPosition::Bottom),
+            ("left", FloatingTerminalPosition::Left),
+            ("right", FloatingTerminalPosition::Right),
+        ] {
+            let toml_str = format!(
+                "[features]\nfloating_terminal_position = \"{raw}\"\nquick_terminal_position = \"{raw}\"\n"
+            );
+            let cfg: AppConfig = toml::from_str(&toml_str).unwrap();
+            assert_eq!(cfg.features.floating_terminal_position, expected);
+            assert_eq!(cfg.features.quick_terminal_position, expected);
+        }
     }
 }

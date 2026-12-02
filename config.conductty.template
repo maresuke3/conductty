@@ -43,6 +43,10 @@ bell = true
 bell_sound = false
 # AI Agent の Ask・完了時に OS の通知センターへ通知を出す（既定: false）
 agent_desktop_notifications = false
+# Floating Terminal の表示位置: "center" | "top" | "bottom" | "left" | "right"
+floating_terminal_position = "left"
+# Quick Terminal の表示位置: "center" | "top" | "bottom" | "left" | "right"
+quick_terminal_position = "top"
 
 [appearance]
 font_families = ["Cica", "FiraCode Nerd Font", "Fira Code"]
@@ -125,6 +129,12 @@ keybind_hints = "prefix+?"
 # 前・次のプロンプトへスクロールする（シェル連携が要る。Ghostty と同じキー）
 jump_to_prev_prompt = "cmd+up"
 jump_to_next_prompt = "cmd+down"
+# Floating Terminal を開閉するホットキー（未設定・空文字なら無効。"ctrl+ctrl" で Ctrl 2回押しも可）
+# floating_terminal = "ctrl+ctrl"
+floating_terminal = ""
+# 他アプリ使用中でも前面に呼び出すグローバルホットキー（未設定・空文字なら無効）
+# quick_terminal = "ctrl+alt+space"
+quick_terminal = ""
 
 [shell]
 # Windows で起動するデフォルトシェル（既定値: ["powershell.exe"]）
