@@ -13,18 +13,28 @@ pub fn print_version() {
 }
 
 pub fn run(args: &[String]) -> i32 {
-    let (mut check, mut force) = (false, false);
+    let (mut check, mut force, mut re_sign) = (false, false, false);
     for a in args {
         match a.as_str() {
             "--check" => check = true,
             "--force" => force = true,
+            "--re-sign" => re_sign = true,
             other => {
                 eprintln!(
-                    "unknown option for update: {other}\nusage: conductty update [--check] [--force]"
+                    "unknown option for update: {other}\nusage: conductty update [--check] [--force] [--re-sign]"
                 );
                 return 2;
             }
         }
+    }
+    if re_sign {
+        return match re_sign_current_bundle() {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("re-sign failed: {err}");
+                1
+            }
+        };
     }
     match update(check, force) {
         Ok(()) => 0,
@@ -128,6 +138,15 @@ fn download_and_install(
         .and_then(|p| p.canonicalize())
         .map_err(|e| format!("cannot locate current executable: {e}"))?;
     let install_dir = exe.parent().ok_or("executable has no parent directory")?;
+    let bundle = app_bundle_dir(&exe).map(Path::to_path_buf);
+
+    // Prepare persistent macOS signing identity BEFORE replacing binaries on disk,
+    // so a cancelled keychain/trust prompt leaves the existing install untouched.
+    let signing_id = if bundle.is_some() {
+        Some(ensure_macos_signing_identity()?)
+    } else {
+        None
+    };
 
     let suffix = std::env::consts::EXE_SUFFIX;
     let mut files = vec![
@@ -147,12 +166,22 @@ fn download_and_install(
     }
     replace_files(&pairs)?;
 
-    if let Some(app) = app_bundle_dir(&exe) {
+    if let (Some(app), Some(id)) = (&bundle, &signing_id) {
         update_bundle_plist_version(app, tag);
-        re_sign_macos_bundle(app)?;
+        re_sign_macos_bundle(app, id)?;
     }
     println!("updated to {tag} in {}", install_dir.display());
     Ok(())
+}
+
+fn re_sign_current_bundle() -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .map_err(|e| format!("cannot locate current executable: {e}"))?;
+    let app = app_bundle_dir(&exe)
+        .ok_or_else(|| format!("not running inside a macOS .app bundle ({})", exe.display()))?;
+    let id = ensure_macos_signing_identity()?;
+    re_sign_macos_bundle(app, &id)
 }
 
 const LOCAL_SIGNING_CERT_NAME: &str = "Conductty Local Signing";
@@ -278,39 +307,44 @@ fn create_local_signing_identity(name: &str) -> Result<String, String> {
     res
 }
 
-fn re_sign_macos_bundle(app: &Path) -> Result<(), String> {
+fn ensure_macos_signing_identity() -> Result<String, String> {
+    if let Some(id) = find_signing_identity(LOCAL_SIGNING_CERT_NAME) {
+        return Ok(id);
+    }
+    println!("creating persistent macOS signing certificate '{LOCAL_SIGNING_CERT_NAME}' ...");
+    create_local_signing_identity(LOCAL_SIGNING_CERT_NAME)
+}
+
+fn re_sign_macos_bundle(app: &Path, identity: &str) -> Result<(), String> {
     run_cmd(Command::new("xattr").arg("-cr").arg(app))?;
-    let identity = match find_signing_identity(LOCAL_SIGNING_CERT_NAME) {
-        Some(id) => Some(id),
-        None => match create_local_signing_identity(LOCAL_SIGNING_CERT_NAME) {
-            Ok(id) => Some(id),
-            Err(err) => {
-                eprintln!(
-                    "warning: failed to prepare persistent signing identity '{LOCAL_SIGNING_CERT_NAME}' ({err}); falling back to ad-hoc signing"
-                );
-                None
-            }
-        },
-    };
-    if let Some(id) = identity {
-        println!(
-            "re-signing {} with '{}' ({}) ...",
-            app.display(),
-            LOCAL_SIGNING_CERT_NAME,
-            &id[..8]
+    println!(
+        "re-signing {} with '{}' ({}) ...",
+        app.display(),
+        LOCAL_SIGNING_CERT_NAME,
+        &identity[..identity.len().min(8)]
+    );
+    run_cmd(
+        Command::new("codesign")
+            .args(["--force", "--deep", "--sign", identity])
+            .arg(app),
+    )?;
+    // Verify the designated requirement is certificate-based (not cdhash),
+    // so macOS TCC permissions survive future updates.
+    let verify_out = Command::new("codesign")
+        .args(["-dv", "-r", "-"])
+        .arg(app)
+        .output()
+        .map_err(|e| format!("codesign verify failed: {e}"))?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&verify_out.stdout),
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    if combined.contains("cdhash") {
+        return Err(
+            "bundle designated requirement still uses cdhash; macOS permissions would reset on update"
+                .to_string(),
         );
-        run_cmd(
-            Command::new("codesign")
-                .args(["--force", "--deep", "--sign", &id])
-                .arg(app),
-        )?;
-    } else {
-        println!("re-signing {} (ad-hoc) ...", app.display());
-        run_cmd(
-            Command::new("codesign")
-                .args(["--force", "--deep", "--sign", "-"])
-                .arg(app),
-        )?;
     }
     Ok(())
 }

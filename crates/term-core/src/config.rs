@@ -936,6 +936,7 @@ pub const THEME_PRESETS: &[&str] = &[
     "Cyberpunk",
     "Cyberpunk-icy",
     "Dopagaki",
+    "Mesugaki",
 ];
 
 fn normalize_theme_key(name: &str) -> String {
@@ -1259,6 +1260,38 @@ pub fn resolve_theme_preset(name: &str) -> Option<(&'static str, ResolvedTheme)>
                 ..ResolvedTheme::default()
             },
         )),
+        "mesugaki" => Some(("Mesugaki", {
+            const MESUGAKI_ANSI: [[u8; 3]; 16] = [
+                [0x2a, 0x14, 0x26], // black
+                [0xff, 0x4d, 0x7d], // red
+                [0x6e, 0xe7, 0xb7], // green
+                [0xff, 0xd1, 0x66], // yellow
+                [0xa5, 0xb4, 0xfc], // blue
+                [0xff, 0x6e, 0xc7], // magenta
+                [0x7d, 0xd3, 0xfc], // cyan
+                [0xfc, 0xe7, 0xf3], // white
+                [0x8f, 0x62, 0x82], // bright black
+                [0xff, 0x75, 0x97], // bright red
+                [0x99, 0xf6, 0xe4], // bright green
+                [0xff, 0xe0, 0x8a], // bright yellow
+                [0xc4, 0xb5, 0xfd], // bright blue
+                [0xff, 0x94, 0xd6], // bright magenta
+                [0xba, 0xe6, 0xfd], // bright cyan
+                [0xff, 0xf5, 0xfb], // bright white
+            ];
+            let mut theme = ResolvedTheme {
+                bg: [0x1a, 0x0a, 0x16],
+                fg: [0xff, 0xe8, 0xf6],
+                accent: [0xff, 0x4d, 0xa6],
+                drawer_bg: [0x12, 0x06, 0x10],
+                card_bg: [0x2b, 0x12, 0x26],
+                cursor: [0xff, 0x1e, 0x8a],
+                selection_bg: Some([0x59, 0x1b, 0x47]),
+                ..ResolvedTheme::default()
+            };
+            theme.palette[..16].copy_from_slice(&MESUGAKI_ANSI);
+            theme
+        })),
         _ => None,
     }
 }
