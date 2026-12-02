@@ -107,8 +107,6 @@ pub enum Action {
     CloseRightDrawer,
     DrawerNext,
     DrawerPrev,
-    DrawerNextPlugin,
-    DrawerPrevPlugin,
     DrawerNextPane,
     DrawerPrevPane,
     DrawerToggleZoom,
@@ -394,8 +392,6 @@ impl InputRouter {
             (&kb.drawer_close, Action::CloseRightDrawer),
             (&kb.drawer_next, Action::DrawerNext),
             (&kb.drawer_prev, Action::DrawerPrev),
-            (&kb.drawer_prev_plugin, Action::DrawerPrevPlugin),
-            (&kb.drawer_next_plugin, Action::DrawerNextPlugin),
             (&kb.drawer_next_pane, Action::DrawerNextPane),
             (&kb.drawer_prev_pane, Action::DrawerPrevPane),
             (&kb.drawer_toggle_zoom, Action::DrawerToggleZoom),
@@ -1324,10 +1320,7 @@ mod tests {
             base_layout: None,
             kind: KeyEventKind::Press,
         };
-        assert_eq!(
-            router.route(&l, &ctx),
-            InputDecision::Execute(Action::DrawerNextPlugin)
-        );
+        assert_eq!(router.route(&l, &ctx), InputDecision::Ignore);
 
         let h = KeyEvent {
             code: KeyCode::Char('h'),
@@ -1337,10 +1330,7 @@ mod tests {
             base_layout: None,
             kind: KeyEventKind::Press,
         };
-        assert_eq!(
-            router.route(&h, &ctx),
-            InputDecision::Execute(Action::DrawerPrevPlugin)
-        );
+        assert_eq!(router.route(&h, &ctx), InputDecision::Ignore);
 
         let q = KeyEvent {
             code: KeyCode::Char('q'),

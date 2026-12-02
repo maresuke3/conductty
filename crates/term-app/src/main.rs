@@ -403,6 +403,7 @@ struct RightDrawerPane {
     snapshot: DrawerSnapshot,
     selected_idx: usize,
     scroll_to_selected: bool,
+    hovered_item_idx: Option<usize>,
     input_action: Option<(String, Option<String>, String)>,
     input_buf: String,
 }
@@ -1347,33 +1348,6 @@ impl App {
         }
         self.right_drawer_open = true;
         self.drawer_preview_item = Some(item);
-    }
-
-    fn switch_drawer_plugin(&mut self, pane_idx: usize, plugin_idx: usize) {
-        let plugins = self.enabled_plugins();
-        let Some(pane) = self.right_drawer_panes.get_mut(pane_idx) else {
-            return;
-        };
-        let prev = std::mem::take(&mut pane.snapshot);
-        if !prev.plugin_id.is_empty() {
-            self.drawer_cache.insert(prev.plugin_id.clone(), prev);
-        }
-        pane.plugin_idx = plugin_idx;
-        pane.selected_idx = 0;
-        pane.scroll_to_selected = true;
-        pane.input_action = None;
-        self.drawer_preview_item = None;
-        let cached = plugins
-            .get(plugin_idx)
-            .and_then(|p| self.drawer_cache.get(&p.id).cloned());
-        match cached {
-            Some(snapshot) => {
-                if let Some(p) = self.right_drawer_panes.get_mut(pane_idx) {
-                    p.snapshot = snapshot;
-                }
-            }
-            None => self.trigger_drawer_refresh_pane(pane_idx),
-        }
     }
 
     fn trigger_drawer_action(
@@ -2569,22 +2543,6 @@ impl App {
                 let pane = self.focused_drawer_pane_mut();
                 pane.selected_idx = pane.selected_idx.saturating_sub(1);
                 pane.scroll_to_selected = true;
-            }
-            Action::DrawerNextPlugin => {
-                let plugins = self.enabled_plugins();
-                if plugins.len() > 1 {
-                    let pane_idx = self.focused_drawer_pane;
-                    let cur = self.focused_drawer_pane().plugin_idx;
-                    self.switch_drawer_plugin(pane_idx, (cur + 1) % plugins.len());
-                }
-            }
-            Action::DrawerPrevPlugin => {
-                let plugins = self.enabled_plugins();
-                if plugins.len() > 1 {
-                    let pane_idx = self.focused_drawer_pane;
-                    let cur = self.focused_drawer_pane().plugin_idx;
-                    self.switch_drawer_plugin(pane_idx, (cur + plugins.len() - 1) % plugins.len());
-                }
             }
             Action::DrawerOpen => {
                 if let Some(item) = self.selected_drawer_item() {
@@ -5162,90 +5120,117 @@ impl ApplicationHandler<UserEvent> for App {
                                                         );
                                                     }
 
-                                                    let scroll_h = ui.available_height().max(40.0);
-                                                    egui::ScrollArea::vertical()
-                                                        .id_salt((
-                                                            "right_drawer_pane_scroll",
+                                                    let is_calendar_pane = enabled_plugins
+                                                        .get(pane.plugin_idx)
+                                                        .is_some_and(|p| {
+                                                            p.id == "calendar"
+                                                                || p.category == "calendar"
+                                                        });
+                                                    let show_send_to_pane = enabled_plugins
+                                                        .get(pane.plugin_idx)
+                                                        .is_none_or(|p| p.show_send_to_pane);
+                                                    let mut pane_invoke = None;
+                                                    let mut pane_prompt = None;
+
+                                                    if is_calendar_pane
+                                                        && pane.snapshot.last_error.is_none()
+                                                    {
+                                                        render_calendar_timeline_pane(
+                                                            ui,
+                                                            pane,
                                                             pane_idx,
-                                                        ))
-                                                        .max_height(scroll_h)
-                                                        .auto_shrink([false, false])
-                                                        .scroll_bar_visibility(
-                                                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                                                        )
-                                                        .show(ui, |ui| {
-                                                            if let Some(err) =
-                                                                &pane.snapshot.last_error
-                                                            {
-                                                                ui.horizontal_wrapped(|ui| {
-                                                                    ui.add(
-                                                                        egui::Label::new(
-                                                                            egui::RichText::new(
-                                                                                format!(
-                                                                                    "Error: {err}"
+                                                            show_send_to_pane,
+                                                            &mut open_url_target,
+                                                            &mut preview_url_target,
+                                                            &mut preview_body_item,
+                                                            &mut send_to_pane_text,
+                                                            &mut pane_invoke,
+                                                            &mut pane_prompt,
+                                                            &pal,
+                                                        );
+                                                    } else {
+                                                        let scroll_h =
+                                                            ui.available_height().max(40.0);
+                                                        egui::ScrollArea::vertical()
+                                                            .id_salt((
+                                                                "right_drawer_pane_scroll",
+                                                                pane_idx,
+                                                            ))
+                                                            .max_height(scroll_h)
+                                                            .auto_shrink([false, false])
+                                                            .scroll_bar_visibility(
+                                                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                                            )
+                                                            .show(ui, |ui| {
+                                                                if let Some(err) =
+                                                                    &pane.snapshot.last_error
+                                                                {
+                                                                    ui.horizontal_wrapped(|ui| {
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                egui::RichText::new(
+                                                                                    format!(
+                                                                                        "Error: {err}"
+                                                                                    ),
+                                                                                )
+                                                                                .color(
+                                                                                    Color32::from_rgb(
+                                                                                        0xff, 0x75,
+                                                                                        0x7f,
+                                                                                    ),
                                                                                 ),
                                                                             )
-                                                                            .color(
-                                                                                Color32::from_rgb(
-                                                                                    0xff, 0x75,
-                                                                                    0x7f,
-                                                                                ),
-                                                                            ),
-                                                                        )
-                                                                        .selectable(true),
-                                                                    );
-                                                                    if ui
-                                                                        .small_button("Copy")
-                                                                        .clicked()
-                                                                    {
-                                                                        ui.ctx()
-                                                                            .copy_text(err.clone());
-                                                                    }
-                                                                });
-                                                                ui.separator();
-                                                            }
+                                                                            .selectable(true),
+                                                                        );
+                                                                        if ui
+                                                                            .small_button("Copy")
+                                                                            .clicked()
+                                                                        {
+                                                                            ui.ctx()
+                                                                                .copy_text(err.clone());
+                                                                        }
+                                                                    });
+                                                                    ui.separator();
+                                                                }
 
-                                                            let show_send_to_pane = enabled_plugins
-                                                                .get(pane.plugin_idx)
-                                                                .is_none_or(|p| p.show_send_to_pane);
-                                                            let mut global_idx = 0usize;
-                                                            let mut pane_invoke = None;
-                                                            let mut pane_prompt = None;
-                                                            for section in &pane.snapshot.sections {
-                                                                render_drawer_section(
-                                                                    ui,
-                                                                    section,
-                                                                    &mut global_idx,
-                                                                    pane.selected_idx,
-                                                                    pane.scroll_to_selected,
-                                                                    show_send_to_pane,
-                                                                    &mut open_url_target,
-                                                                    &mut preview_url_target,
-                                                                    &mut preview_body_item,
-                                                                    &mut send_to_pane_text,
-                                                                    &mut pane_invoke,
-                                                                    &mut pane_prompt,
-                                                                    &pal,
-                                                                );
-                                                            }
-                                                            if let Some((act_id, item_id, input)) =
-                                                                pane_invoke
-                                                            {
-                                                                focused_drawer_pane = pane_idx;
-                                                                invoke_action_target = Some((
-                                                                    pane_idx, act_id, item_id,
-                                                                    input,
-                                                                ));
-                                                            }
-                                                            if let Some((act_id, item_id, ph)) =
-                                                                pane_prompt
-                                                            {
-                                                                focused_drawer_pane = pane_idx;
-                                                                prompt_action_target = Some((
-                                                                    pane_idx, act_id, item_id, ph,
-                                                                ));
-                                                            }
-                                                        });
+                                                                let mut global_idx = 0usize;
+                                                                for section in
+                                                                    &pane.snapshot.sections
+                                                                {
+                                                                    render_drawer_section(
+                                                                        ui,
+                                                                        section,
+                                                                        &mut global_idx,
+                                                                        pane.selected_idx,
+                                                                        pane.scroll_to_selected,
+                                                                        show_send_to_pane,
+                                                                        &mut open_url_target,
+                                                                        &mut preview_url_target,
+                                                                        &mut preview_body_item,
+                                                                        &mut send_to_pane_text,
+                                                                        &mut pane_invoke,
+                                                                        &mut pane_prompt,
+                                                                        &pal,
+                                                                    );
+                                                                }
+                                                            });
+                                                    }
+                                                    if let Some((act_id, item_id, input)) =
+                                                        pane_invoke
+                                                    {
+                                                        focused_drawer_pane = pane_idx;
+                                                        invoke_action_target = Some((
+                                                            pane_idx, act_id, item_id, input,
+                                                        ));
+                                                    }
+                                                    if let Some((act_id, item_id, ph)) =
+                                                        pane_prompt
+                                                    {
+                                                        focused_drawer_pane = pane_idx;
+                                                        prompt_action_target = Some((
+                                                            pane_idx, act_id, item_id, ph,
+                                                        ));
+                                                    }
                                                 });
                                         },
                                     );
@@ -6141,8 +6126,6 @@ impl ApplicationHandler<UserEvent> for App {
                                 vec![
                                     ("Next Item", kb_snapshot.drawer_next.clone()),
                                     ("Prev Item", kb_snapshot.drawer_prev.clone()),
-                                    ("Next Plugin", kb_snapshot.drawer_next_plugin.clone()),
-                                    ("Prev Plugin", kb_snapshot.drawer_prev_plugin.clone()),
                                     ("Next Split Pane", kb_snapshot.drawer_next_pane.clone()),
                                     ("Prev Split Pane", kb_snapshot.drawer_prev_pane.clone()),
                                     ("Zoom Split Pane", kb_snapshot.drawer_toggle_zoom.clone()),
@@ -6642,6 +6625,15 @@ impl ApplicationHandler<UserEvent> for App {
                 for (i, pane_ui) in drawer_panes.into_iter().enumerate() {
                     if let Some(pane) = self.right_drawer_panes.get_mut(i) {
                         pane.input_buf = pane_ui.input_buf;
+                        if pane.selected_idx != pane_ui.selected_idx {
+                            pane.selected_idx = pane_ui.selected_idx;
+                            pane.scroll_to_selected = pane_ui.scroll_to_selected;
+                            need_redraw = true;
+                        }
+                        if pane.hovered_item_idx != pane_ui.hovered_item_idx {
+                            pane.hovered_item_idx = pane_ui.hovered_item_idx;
+                            need_redraw = true;
+                        }
                     }
                 }
                 if close_body_preview {
@@ -7184,13 +7176,110 @@ fn render_markdown_preview(ui: &mut egui::Ui, markdown: &str, pal: &UiPalette) {
     }
 }
 
+fn parse_hhmm_minutes(s: &str) -> Option<u16> {
+    let (h_str, m_str) = s.trim().split_once(':')?;
+    let h: u16 = h_str.trim().parse().ok()?;
+    let m: u16 = m_str.trim().parse().ok()?;
+    if (h == 24 && m == 0) || (h < 24 && m < 60) {
+        Some(h * 60 + m)
+    } else {
+        None
+    }
+}
+
+/// カレンダープラグインの `subtitle` 先頭（`"10:00 - 11:30 · ..."` 等）から
+/// 1 日の開始時刻・終了時刻（分単位 `0..=1440`）を抽出する。
+fn parse_calendar_time_range(subtitle: &str) -> Option<(u16, u16)> {
+    let head = subtitle.split(" · ").next()?.trim();
+    if head.is_empty() || head.eq_ignore_ascii_case("all day") {
+        return None;
+    }
+    if let Some((start_s, end_s)) = head.split_once('-') {
+        let start = parse_hhmm_minutes(start_s)?;
+        let raw_end = parse_hhmm_minutes(end_s)?;
+        let end = if raw_end <= start {
+            1440
+        } else {
+            raw_end.min(1440)
+        };
+        Some((start, end.max((start + 15).min(1440))))
+    } else {
+        let start = parse_hhmm_minutes(head)?;
+        Some((start, (start + 30).min(1440)))
+    }
+}
+
+fn current_local_minutes() -> Option<u16> {
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct Tm {
+            tm_sec: i32,
+            tm_min: i32,
+            tm_hour: i32,
+            tm_mday: i32,
+            tm_mon: i32,
+            tm_year: i32,
+            tm_wday: i32,
+            tm_yday: i32,
+            tm_isdst: i32,
+            tm_gmtoff: isize,
+            tm_zone: *const i8,
+        }
+        unsafe extern "C" {
+            fn time(tloc: *mut isize) -> isize;
+            fn localtime_r(timep: *const isize, result: *mut Tm) -> *mut Tm;
+        }
+        let mut now: isize = 0;
+        let mut tm = std::mem::MaybeUninit::<Tm>::uninit();
+        unsafe {
+            time(&mut now);
+            if localtime_r(&now, tm.as_mut_ptr()).is_null() {
+                return None;
+            }
+            let tm = tm.assume_init();
+            let h = u16::try_from(tm.tm_hour).ok()?;
+            let m = u16::try_from(tm.tm_min).ok()?;
+            Some((h * 60 + m).min(1440))
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTime {
+            w_year: u16,
+            w_month: u16,
+            w_day_of_week: u16,
+            w_day: u16,
+            w_hour: u16,
+            w_minute: u16,
+            w_second: u16,
+            w_milliseconds: u16,
+        }
+        unsafe extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SystemTime);
+        }
+        let mut st = std::mem::MaybeUninit::<SystemTime>::uninit();
+        unsafe {
+            GetLocalTime(st.as_mut_ptr());
+            let st = st.assume_init();
+            Some((st.w_hour * 60 + st.w_minute).min(1440))
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn render_drawer_section(
+fn render_drawer_section_inner(
     ui: &mut egui::Ui,
     section: &DrawerSection,
     global_idx: &mut usize,
     selected_idx: usize,
     scroll_to_selected: bool,
+    hovered_idx: Option<usize>,
     show_send_to_pane: bool,
     _open_url_target: &mut Option<String>,
     _preview_url_target: &mut Option<String>,
@@ -7198,6 +7287,9 @@ fn render_drawer_section(
     send_to_pane_text: &mut Option<String>,
     invoke_action_target: &mut Option<(String, Option<String>, Option<String>)>,
     prompt_action_target: &mut Option<(String, Option<String>, String)>,
+    mut out_hovered: Option<&mut Option<usize>>,
+    mut out_clicked: Option<&mut Option<usize>>,
+    mut out_card_anchors: Option<&mut HashMap<usize, Pos2>>,
     pal: &UiPalette,
 ) {
     let accent = parse_drawer_accent(section.accent.as_deref(), pal.accent);
@@ -7228,7 +7320,9 @@ fn render_drawer_section(
     }
 
     for item in &section.items {
-        let is_selected = *global_idx == selected_idx;
+        let item_idx = *global_idx;
+        let is_selected = item_idx == selected_idx;
+        let is_hovered = hovered_idx == Some(item_idx);
         *global_idx += 1;
 
         let fill = if is_selected {
@@ -7238,6 +7332,8 @@ fn render_drawer_section(
         };
         let stroke = if is_selected {
             Stroke::new(1.5_f32, pal.accent)
+        } else if is_hovered {
+            Stroke::new(1.2_f32, accent)
         } else {
             Stroke::NONE
         };
@@ -7303,11 +7399,297 @@ fn render_drawer_section(
                     });
                 }
             });
+        if frame_resp.response.contains_pointer()
+            && let Some(h) = out_hovered.as_deref_mut()
+        {
+            *h = Some(item_idx);
+        }
+        if let Some(c) = out_clicked.as_deref_mut()
+            && frame_resp.response.interact(egui::Sense::click()).clicked()
+        {
+            *c = Some(item_idx);
+        }
+        if let Some(anchors) = out_card_anchors.as_deref_mut() {
+            let r = frame_resp.response.rect;
+            anchors.insert(item_idx, Pos2::new(r.center().x, r.top()));
+        }
         if is_selected && scroll_to_selected {
             frame_resp.response.scroll_to_me(None);
         }
         ui.add_space(4.0);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_drawer_section(
+    ui: &mut egui::Ui,
+    section: &DrawerSection,
+    global_idx: &mut usize,
+    selected_idx: usize,
+    scroll_to_selected: bool,
+    show_send_to_pane: bool,
+    open_url_target: &mut Option<String>,
+    preview_url_target: &mut Option<String>,
+    preview_body_item: &mut Option<DrawerItem>,
+    send_to_pane_text: &mut Option<String>,
+    invoke_action_target: &mut Option<(String, Option<String>, Option<String>)>,
+    prompt_action_target: &mut Option<(String, Option<String>, String)>,
+    pal: &UiPalette,
+) {
+    render_drawer_section_inner(
+        ui,
+        section,
+        global_idx,
+        selected_idx,
+        scroll_to_selected,
+        None,
+        show_send_to_pane,
+        open_url_target,
+        preview_url_target,
+        preview_body_item,
+        send_to_pane_text,
+        invoke_action_target,
+        prompt_action_target,
+        None,
+        None,
+        None,
+        pal,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_calendar_timeline_pane(
+    ui: &mut egui::Ui,
+    pane: &mut RightDrawerPane,
+    pane_idx: usize,
+    show_send_to_pane: bool,
+    open_url_target: &mut Option<String>,
+    preview_url_target: &mut Option<String>,
+    preview_body_item: &mut Option<DrawerItem>,
+    send_to_pane_text: &mut Option<String>,
+    invoke_action_target: &mut Option<(String, Option<String>, Option<String>)>,
+    prompt_action_target: &mut Option<(String, Option<String>, String)>,
+    pal: &UiPalette,
+) {
+    struct TimelineSlot<'a> {
+        item_idx: usize,
+        start_min: u16,
+        end_min: u16,
+        color: Color32,
+        title: &'a str,
+        subtitle: &'a str,
+    }
+
+    let mut slots = Vec::new();
+    let mut flat_idx = 0usize;
+    for section in &pane.snapshot.sections {
+        let sec_accent = parse_drawer_accent(section.accent.as_deref(), pal.accent);
+        for item in &section.items {
+            if let Some((start_min, end_min)) = parse_calendar_time_range(&item.subtitle) {
+                let color = match item.badge.as_deref() {
+                    Some("NOW") => Color32::from_rgb(0xff, 0x9e, 0x64),
+                    Some("DONE") => pal.dim,
+                    _ => sec_accent,
+                };
+                slots.push(TimelineSlot {
+                    item_idx: flat_idx,
+                    start_min,
+                    end_min,
+                    color,
+                    title: &item.title,
+                    subtitle: &item.subtitle,
+                });
+            }
+            flat_idx += 1;
+        }
+    }
+
+    let full_rect = ui.available_rect_before_wrap();
+    let total_h = full_rect.height().max(180.0);
+    let timeline_h = 46.0_f32;
+    let gap_h = 6.0_f32;
+    let cards_h = (total_h - timeline_h - gap_h).max(100.0);
+
+    let mut next_hovered: Option<usize> = None;
+    let mut clicked_idx: Option<usize> = None;
+    let mut timeline_anchors: HashMap<usize, Pos2> = HashMap::new();
+    let mut card_anchors: HashMap<usize, Pos2> = HashMap::new();
+    let mut cards_clip_rect = Rect::NOTHING;
+
+    ui.allocate_ui(Vec2::new(full_rect.width(), total_h), |ui| {
+        // 上段: 横 24 時間タイムライン 1 本（予定がある区間を太くする）
+        let (tl_rect, _) = ui.allocate_exact_size(
+            Vec2::new(full_rect.width(), timeline_h),
+            egui::Sense::hover(),
+        );
+        let painter = ui.painter().with_clip_rect(tl_rect);
+        let left_x = tl_rect.min.x + 10.0;
+        let right_x = (tl_rect.max.x - 10.0).max(left_x + 60.0);
+        const TIMELINE_START_MIN: u16 = 9 * 60;
+        const TIMELINE_END_MIN: u16 = 20 * 60;
+        let x_for_min = |m: u16| -> f32 {
+            let clamped = m.clamp(TIMELINE_START_MIN, TIMELINE_END_MIN);
+            let t = (clamped - TIMELINE_START_MIN) as f32
+                / (TIMELINE_END_MIN - TIMELINE_START_MIN) as f32;
+            left_x + (right_x - left_x) * t
+        };
+        let line_y = tl_rect.min.y + 18.0;
+
+        // 1 本の横ベースライン (09:00 ~ 20:00)
+        painter.line_segment(
+            [Pos2::new(left_x, line_y), Pos2::new(right_x, line_y)],
+            Stroke::new(2.0, pal.dim.linear_multiply(0.55)),
+        );
+
+        // 時刻目盛り (09, 10, 12, 14, 16, 18, 20)
+        let tick_font = FontId::new(10.0, FontFamily::Monospace);
+        for hour in [9u16, 10, 12, 14, 16, 18, 20] {
+            let x = x_for_min(hour * 60);
+            painter.line_segment(
+                [Pos2::new(x, line_y - 4.0), Pos2::new(x, line_y + 4.0)],
+                Stroke::new(1.0, pal.dim.linear_multiply(0.6)),
+            );
+            let align = match hour {
+                9 => egui::Align2::LEFT_TOP,
+                20 => egui::Align2::RIGHT_TOP,
+                _ => egui::Align2::CENTER_TOP,
+            };
+            painter.text(
+                Pos2::new(x, line_y + 8.0),
+                align,
+                format!("{hour:02}"),
+                tick_font.clone(),
+                pal.muted,
+            );
+        }
+
+        // 予定がある時間帯をライン上に太く描画
+        for slot in &slots {
+            if slot.end_min <= TIMELINE_START_MIN || slot.start_min >= TIMELINE_END_MIN {
+                continue;
+            }
+            let x0 = x_for_min(slot.start_min);
+            let x1 = x_for_min(slot.end_min).max(x0 + 7.0);
+            let is_hi = pane.hovered_item_idx == Some(slot.item_idx)
+                || pane.selected_idx == slot.item_idx;
+            let bar_h = if is_hi { 11.0 } else { 7.5 };
+            let bar_rect = Rect::from_min_max(
+                Pos2::new(x0, line_y - bar_h * 0.5),
+                Pos2::new(x1, line_y + bar_h * 0.5),
+            );
+            painter.rect_filled(bar_rect, 3.0, slot.color);
+            if is_hi {
+                painter.rect_stroke(
+                    bar_rect.expand(1.0),
+                    3.5,
+                    Stroke::new(1.5, pal.fg),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            timeline_anchors.insert(
+                slot.item_idx,
+                Pos2::new(bar_rect.center().x, bar_rect.bottom()),
+            );
+
+            let resp = ui
+                .interact(
+                    bar_rect.expand(4.0),
+                    egui::Id::NULL.with(("cal_slot", pane_idx, slot.item_idx)),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!("{}\n{}", slot.subtitle, slot.title));
+            if resp.hovered() {
+                next_hovered = Some(slot.item_idx);
+            }
+            if resp.clicked() {
+                clicked_idx = Some(slot.item_idx);
+            }
+        }
+
+        // 現在時刻インジケータ
+        if let Some(now_min) = current_local_minutes()
+            && (TIMELINE_START_MIN..=TIMELINE_END_MIN).contains(&now_min)
+        {
+            let now_x = x_for_min(now_min);
+            let now_color = Color32::from_rgb(0xff, 0x75, 0x7f);
+            painter.line_segment(
+                [Pos2::new(now_x, line_y - 9.0), Pos2::new(now_x, line_y + 7.0)],
+                Stroke::new(1.5, now_color),
+            );
+            painter.circle_filled(Pos2::new(now_x, line_y), 3.0, now_color);
+        }
+
+        ui.add_space(gap_h);
+
+        // 下段: 予定カード一覧
+        let scroll_out = ui.allocate_ui(Vec2::new(full_rect.width(), cards_h), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(("drawer_pane_scroll", pane_idx))
+                .auto_shrink([false, false])
+                .max_height(cards_h)
+                .show(ui, |ui| {
+                    let mut global_idx = 0usize;
+                    let mut pane_invoke = None;
+                    let mut pane_prompt = None;
+                    for section in &pane.snapshot.sections {
+                        render_drawer_section_inner(
+                            ui,
+                            section,
+                            &mut global_idx,
+                            pane.selected_idx,
+                            pane.scroll_to_selected,
+                            pane.hovered_item_idx,
+                            show_send_to_pane,
+                            open_url_target,
+                            preview_url_target,
+                            preview_body_item,
+                            send_to_pane_text,
+                            &mut pane_invoke,
+                            &mut pane_prompt,
+                            Some(&mut next_hovered),
+                            Some(&mut clicked_idx),
+                            Some(&mut card_anchors),
+                            pal,
+                        );
+                    }
+                    if let Some((act_id, item_id, input)) = pane_invoke {
+                        *invoke_action_target = Some((act_id, item_id, input));
+                    }
+                    if let Some((act_id, item_id, ph)) = pane_prompt {
+                        *prompt_action_target = Some((act_id, item_id, ph));
+                    }
+                })
+        });
+        cards_clip_rect = scroll_out.inner.inner_rect;
+
+        // ホバー中または選択中の予定について、上の横ラインと下の予定カードを紐づける
+        let link_idx = next_hovered.or(Some(pane.selected_idx));
+        if let Some(idx) = link_idx
+            && let (Some(&from), Some(&to)) = (timeline_anchors.get(&idx), card_anchors.get(&idx))
+            && cards_clip_rect.y_range().contains(to.y)
+        {
+            let link_color = pal.accent.linear_multiply(0.85);
+            let mid_y = (from.y + to.y) * 0.5;
+            let shape = egui::epaint::CubicBezierShape::from_points_stroke(
+                [from, Pos2::new(from.x, mid_y), Pos2::new(to.x, mid_y), to],
+                false,
+                Color32::TRANSPARENT,
+                Stroke::new(1.5, link_color),
+            );
+            ui.painter().add(shape);
+            ui.painter().circle_filled(from, 2.5, link_color);
+            ui.painter().circle_filled(to, 2.5, link_color);
+        }
+    });
+
+    if let Some(idx) = clicked_idx {
+        pane.selected_idx = idx;
+        pane.scroll_to_selected = true;
+    } else {
+        pane.scroll_to_selected = false;
+    }
+    pane.hovered_item_idx = next_hovered;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9691,5 +10073,20 @@ mod tests {
             quick_terminal_window_bounds(0.0, 0.0, 1440.0, 900.0, FloatingTerminalPosition::Right);
         assert!((x + w - 1420.0).abs() < 1e-6);
         assert!(h > w && (y + h * 0.5 - 450.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_calendar_time_range_extracts_ranges_and_skips_all_day() {
+        assert_eq!(
+            parse_calendar_time_range("10:00 - 11:30 · Work · Zoom"),
+            Some((600, 690))
+        );
+        assert_eq!(parse_calendar_time_range("09:00 · Standup"), Some((540, 570)));
+        assert_eq!(
+            parse_calendar_time_range("23:30 - 00:30 · Late"),
+            Some((1410, 1440))
+        );
+        assert_eq!(parse_calendar_time_range("All day · Holiday"), None);
+        assert_eq!(parse_calendar_time_range(""), None);
     }
 }
