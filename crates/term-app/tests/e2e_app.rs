@@ -1,0 +1,558 @@
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use term_mux::{
+    AuthEnvelope, MAX_IPC_RESPONSE_BYTES, MUX_PROTOCOL_VERSION, MuxRequest, MuxResponse, SpawnKind,
+    read_bounded_line, read_or_create_ipc_token_at,
+};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+
+struct E2eHarness {
+    child: Child,
+    mux_server_child: Option<Child>,
+    temp_home: PathBuf,
+    ipc_addr: String,
+    mux_addr: Option<String>,
+    token_path: PathBuf,
+    rt: tokio::runtime::Runtime,
+}
+
+fn reserve_ephemeral_addr() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().expect("local addr").port();
+    drop(listener);
+    format!("127.0.0.1:{port}")
+}
+
+fn send_ipc_raw(
+    rt: &tokio::runtime::Runtime,
+    addr: &str,
+    token_path: &Path,
+    req: &MuxRequest,
+) -> Result<MuxResponse, String> {
+    let token = read_or_create_ipc_token_at(token_path)?;
+    let env = AuthEnvelope {
+        token,
+        req: req.clone(),
+    };
+    let mut line = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+    line.push('\n');
+
+    let addr = addr.to_string();
+    rt.block_on(async move {
+        let stream = TcpStream::connect(&addr)
+            .await
+            .map_err(|e| format!("connect {addr} failed: {e}"))?;
+        let (reader, mut writer) = stream.into_split();
+        writer
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("write failed: {e}"))?;
+        writer.flush().await.map_err(|e| format!("flush failed: {e}"))?;
+
+        let mut buf_reader = BufReader::new(reader);
+        let resp_line = read_bounded_line(&mut buf_reader, MAX_IPC_RESPONSE_BYTES)
+            .await?
+            .ok_or_else(|| "empty IPC response".to_string())?;
+        serde_json::from_str::<MuxResponse>(&resp_line).map_err(|e| e.to_string())
+    })
+}
+
+impl E2eHarness {
+    fn spawn(mux_mode: bool) -> Self {
+        let unique = format!(
+            "conductty-e2e-{}-{}-{}",
+            if mux_mode { "mux" } else { "local" },
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let temp_home = std::env::temp_dir().join(unique);
+        let config_dir = temp_home.join(".config").join("conductty");
+        std::fs::create_dir_all(&config_dir).expect("create isolated config dir");
+
+        let config_path = config_dir.join("config.conductty");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[appearance]\nbackground_opacity = 0.7\n\n[features]\nmultiplexer_mode = {mux_mode}\n"
+            ),
+        )
+        .expect("write isolated config");
+
+        let token_path = config_dir.join(".ipc_token");
+        let _ = read_or_create_ipc_token_at(&token_path).expect("pre-create isolated ipc token");
+
+        let ipc_addr = reserve_ephemeral_addr();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+
+        let (mux_addr, mux_server_child) = if mux_mode {
+            let m_addr = reserve_ephemeral_addr();
+            let app_bin = PathBuf::from(env!("CARGO_BIN_EXE_conductty"));
+            let server_name = if cfg!(target_os = "windows") {
+                "conductty-server.exe"
+            } else {
+                "conductty-server"
+            };
+            let server_bin = app_bin
+                .parent()
+                .map(|d| d.join(server_name))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| PathBuf::from(server_name));
+            let mut srv = Command::new(&server_bin)
+                .env("HOME", &temp_home)
+                .env("USERPROFILE", &temp_home)
+                .env("CONDUCTTY_MUX_ADDR", &m_addr)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap_or_else(|e| panic!("spawn {} failed: {e}", server_bin.display()));
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match send_ipc_raw(&rt, &m_addr, &token_path, &MuxRequest::Hello) {
+                    Ok(MuxResponse::Hello { protocol }) if protocol == MUX_PROTOCOL_VERSION => break,
+                    Ok(other) => panic!("unexpected conductty-server Hello: {other:?}"),
+                    Err(err) => {
+                        if let Some(status) = srv.try_wait().expect("try_wait mux server") {
+                            panic!("conductty-server exited prematurely ({status}): {err}");
+                        }
+                        if Instant::now() >= deadline {
+                            panic!("timed out waiting for conductty-server readiness: {err}");
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+            (Some(m_addr), Some(srv))
+        } else {
+            (None, None)
+        };
+
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_conductty"));
+        cmd.env("HOME", &temp_home)
+            .env("USERPROFILE", &temp_home)
+            .env("CONDUCTTY_IPC_ADDR", &ipc_addr);
+        if let Some(ref m_addr) = mux_addr {
+            cmd.env("CONDUCTTY_MUX_ADDR", m_addr);
+        }
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn conductty binary");
+
+        Self {
+            child,
+            mux_server_child,
+            temp_home,
+            ipc_addr,
+            mux_addr,
+            token_path,
+            rt,
+        }
+    }
+
+    fn send_gui(&mut self, req: &MuxRequest) -> Result<MuxResponse, String> {
+        if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
+            return Err(format!("conductty exited prematurely with status: {status}"));
+        }
+        send_ipc_raw(&self.rt, &self.ipc_addr, &self.token_path, req)
+    }
+
+    /// 機能操作リクエストを、local モード時は GUI IPC へ、mux モード時は conductty-server へ送信する
+    fn send_action(&mut self, req: &MuxRequest) -> Result<MuxResponse, String> {
+        if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
+            return Err(format!("conductty exited prematurely with status: {status}"));
+        }
+        let target = self.mux_addr.as_deref().unwrap_or(&self.ipc_addr).to_string();
+        send_ipc_raw(&self.rt, &target, &self.token_path, req)
+    }
+
+    fn try_wait_ready(&mut self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.send_gui(&MuxRequest::Ping) {
+                Ok(MuxResponse::Pong) => return Ok(()),
+                Ok(other) => return Err(format!("unexpected Ping response: {other:?}")),
+                Err(err) => {
+                    if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
+                        return Err(format!("conductty crashed during startup ({status}): {err}"));
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!("timed out waiting for conductty IPC readiness: {err}"));
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for E2eHarness {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(mut srv) = self.mux_server_child.take() {
+            let _ = srv.kill();
+            let _ = srv.wait();
+        }
+        remove_dir_best_effort(&self.temp_home);
+    }
+}
+
+fn remove_dir_best_effort(path: &Path) {
+    let _ = std::fs::remove_dir_all(path);
+}
+
+fn expect_ok_or_state(resp: MuxResponse, ctx: &str) -> Result<(), String> {
+    match resp {
+        MuxResponse::Ok { .. } | MuxResponse::State { .. } => Ok(()),
+        other => Err(format!("unexpected {ctx} response: {other:?}")),
+    }
+}
+
+fn run_e2e_suite(app: &mut E2eHarness, mode_label: &str) -> Vec<(&'static str, Result<(), String>)> {
+    let mut results: Vec<(&'static str, Result<(), String>)> = Vec::new();
+
+    // Case 1: アプリ起動 & IPC 応答確認
+    println!("[e2e:{mode_label}] [1/9] waiting for conductty GUI & IPC readiness ({})...", app.ipc_addr);
+    let case1 = app.try_wait_ready(Duration::from_secs(15));
+    let ready = case1.is_ok();
+    results.push(("アプリ起動 & IPC 応答確認", case1));
+    if !ready {
+        return results;
+    }
+
+    // Case 2: 初期ワークスペース / ペイン状態確認
+    println!("[e2e:{mode_label}] [2/9] checking initial workspace/tab/pane state...");
+    let mut initial_pane_opt = None;
+    let case2 = match app.send_action(&MuxRequest::ListPanes) {
+        Ok(MuxResponse::Panes { panes }) => {
+            if panes.len() != 1 {
+                Err(format!("expected 1 initial pane, got {}", panes.len()))
+            } else if !panes[0].focused {
+                Err("initial pane is not focused".to_string())
+            } else {
+                initial_pane_opt = Some(panes[0].pane_id);
+                Ok(())
+            }
+        }
+        Ok(other) => Err(format!("unexpected ListPanes response: {other:?}")),
+        Err(e) => Err(e),
+    };
+    results.push(("初期ワークスペース / ペイン状態確認", case2));
+    let Some(initial_pane) = initial_pane_opt else {
+        return results;
+    };
+
+    // Case 3: シェル実行 & 画面バッファ出力確認（ASCII + 日本語マルチバイト）
+    let marker = "__CONDUCTTY_E2E_OK__";
+    let jp_marker = "日本語表示確認";
+    println!("[e2e:{mode_label}] [3/9] sending `echo {marker} {jp_marker}` to pane {initial_pane} and capturing output...");
+    let case3 = (|| -> Result<(), String> {
+        let resp = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: format!("echo {marker} {jp_marker}\r"),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(resp, "SendKeys")?;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match app.send_action(&MuxRequest::CapturePane {
+                pane_id: initial_pane,
+            })? {
+                MuxResponse::Captured { text, .. } => {
+                    let compact = text.replace(' ', "");
+                    if text.contains(marker) && compact.contains(jp_marker) {
+                        return Ok(());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out waiting for `{marker} {jp_marker}` in:\n{text}"
+                        ));
+                    }
+                }
+                other => return Err(format!("unexpected CapturePane response: {other:?}")),
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    })();
+    results.push(("シェル実行 & 画面バッファ出力確認 (ASCII/日本語)", case3));
+
+    // Case 4: ペイン左右・上下分割
+    println!("[e2e:{mode_label}] [4/9] splitting pane right and down...");
+    let mut split_right_pane = None;
+    let mut split_down_pane = None;
+    let case4 = (|| -> Result<(), String> {
+        let r1 = app.send_action(&MuxRequest::SpawnPane {
+            kind: SpawnKind::SplitRight,
+        })?;
+        expect_ok_or_state(r1, "SplitRight")?;
+        match app.send_action(&MuxRequest::ListPanes)? {
+            MuxResponse::Panes { panes } => {
+                if panes.len() != 2 {
+                    return Err(format!("expected 2 panes after SplitRight, got {}", panes.len()));
+                }
+                split_right_pane = panes
+                    .iter()
+                    .find(|p| p.pane_id != initial_pane)
+                    .map(|p| p.pane_id);
+            }
+            other => return Err(format!("unexpected ListPanes response: {other:?}")),
+        }
+
+        let r2 = app.send_action(&MuxRequest::SpawnPane {
+            kind: SpawnKind::SplitDown,
+        })?;
+        expect_ok_or_state(r2, "SplitDown")?;
+        match app.send_action(&MuxRequest::ListPanes)? {
+            MuxResponse::Panes { panes } => {
+                if panes.len() != 3 {
+                    return Err(format!("expected 3 panes after SplitDown, got {}", panes.len()));
+                }
+                split_down_pane = panes
+                    .iter()
+                    .find(|p| p.pane_id != initial_pane && Some(p.pane_id) != split_right_pane)
+                    .map(|p| p.pane_id);
+                if split_right_pane.is_none() || split_down_pane.is_none() {
+                    return Err("failed to resolve split pane IDs".to_string());
+                }
+                Ok(())
+            }
+            other => Err(format!("unexpected ListPanes response: {other:?}")),
+        }
+    })();
+    results.push(("ペイン左右・上下分割", case4));
+
+    // Case 5: ペインフォーカス切替 & リネーム
+    println!("[e2e:{mode_label}] [5/9] testing FocusPane & RenamePane...");
+    let case5 = (|| -> Result<(), String> {
+        let target = split_right_pane.unwrap_or(initial_pane);
+        let r1 = app.send_action(&MuxRequest::FocusPane { pane_id: target })?;
+        expect_ok_or_state(r1, "FocusPane")?;
+        let r2 = app.send_action(&MuxRequest::RenamePane {
+            pane_id: target,
+            name: "e2e-pane".to_string(),
+        })?;
+        expect_ok_or_state(r2, "RenamePane")?;
+        match app.send_action(&MuxRequest::ListPanes)? {
+            MuxResponse::Panes { panes } => {
+                let found = panes
+                    .iter()
+                    .find(|p| p.pane_id == target)
+                    .ok_or_else(|| format!("pane {target} missing"))?;
+                if !found.focused {
+                    return Err(format!("pane {target} was not focused"));
+                }
+                if found.name.as_deref() != Some("e2e-pane") {
+                    return Err(format!("pane name mismatch: {:?}", found.name));
+                }
+                Ok(())
+            }
+            other => Err(format!("unexpected ListPanes response: {other:?}")),
+        }
+    })();
+    results.push(("ペインフォーカス切替 & リネーム", case5));
+
+    // Case 6: 新規タブ作成 & タブリネーム
+    println!("[e2e:{mode_label}] [6/9] creating new tab and renaming it...");
+    let mut tab_pane_opt = None;
+    let case6 = (|| -> Result<(), String> {
+        let r1 = app.send_action(&MuxRequest::SpawnPane {
+            kind: SpawnKind::NewTab,
+        })?;
+        expect_ok_or_state(r1, "NewTab")?;
+        let r2 = app.send_action(&MuxRequest::RenameTab {
+            ws_idx: 0,
+            tab_idx: 1,
+            name: "e2e-tab".to_string(),
+        })?;
+        expect_ok_or_state(r2, "RenameTab")?;
+        match app.send_action(&MuxRequest::ListPanes)? {
+            MuxResponse::Panes { panes } => {
+                if panes.len() != 4 {
+                    return Err(format!("expected 4 panes after NewTab, got {}", panes.len()));
+                }
+                tab_pane_opt = panes
+                    .iter()
+                    .find(|p| {
+                        p.pane_id != initial_pane
+                            && Some(p.pane_id) != split_right_pane
+                            && Some(p.pane_id) != split_down_pane
+                    })
+                    .map(|p| p.pane_id);
+            }
+            other => return Err(format!("unexpected ListPanes response: {other:?}")),
+        }
+        match app.send_action(&MuxRequest::ListSpaces)? {
+            MuxResponse::Spaces { spaces } => {
+                if spaces.len() != 1 || spaces[0].tabs != 2 || spaces[0].panes != 4 {
+                    return Err(format!("unexpected spaces state after NewTab: {spaces:?}"));
+                }
+                Ok(())
+            }
+            other => Err(format!("unexpected ListSpaces response: {other:?}")),
+        }
+    })();
+    results.push(("新規タブ作成 & タブリネーム", case6));
+
+    // Case 7: ワークスペース作成・保護・終了
+    println!("[e2e:{mode_label}] [7/9] testing NewWorkspace, RenameWorkspace, Master Space protection & CloseWorkspace...");
+    let case7 = (|| -> Result<(), String> {
+        let r1 = app.send_action(&MuxRequest::SpawnPane {
+            kind: SpawnKind::NewWorkspace,
+        })?;
+        expect_ok_or_state(r1, "NewWorkspace")?;
+        let r2 = app.send_action(&MuxRequest::RenameWorkspace {
+            idx: 1,
+            name: "E2E Space".to_string(),
+        })?;
+        expect_ok_or_state(r2, "RenameWorkspace")?;
+        match app.send_action(&MuxRequest::ListSpaces)? {
+            MuxResponse::Spaces { spaces } => {
+                if spaces.len() != 2 || spaces[1].name != "E2E Space" {
+                    return Err(format!("unexpected workspaces after create/rename: {spaces:?}"));
+                }
+            }
+            other => return Err(format!("unexpected ListSpaces response: {other:?}")),
+        }
+        match app.send_action(&MuxRequest::CloseWorkspace { idx: 0 })? {
+            MuxResponse::Error { .. } => {}
+            other => return Err(format!("Master Space should be protected, got: {other:?}")),
+        }
+        let r3 = app.send_action(&MuxRequest::CloseWorkspace { idx: 1 })?;
+        expect_ok_or_state(r3, "CloseWorkspace")?;
+        match app.send_action(&MuxRequest::ListSpaces)? {
+            MuxResponse::Spaces { spaces } => {
+                if spaces.len() != 1 {
+                    return Err(format!("expected 1 workspace after CloseWorkspace, got {}", spaces.len()));
+                }
+                Ok(())
+            }
+            other => Err(format!("unexpected ListSpaces response: {other:?}")),
+        }
+    })();
+    results.push(("ワークスペース作成・保護・終了", case7));
+
+    // Case 8: テーマ切替 & 不正テーマエラー処理
+    println!("[e2e:{mode_label}] [8/9] switching theme to Mesugaki and checking invalid theme error...");
+    let case8 = (|| -> Result<(), String> {
+        let r1 = app.send_gui(&MuxRequest::SetTheme {
+            theme: "Mesugaki".to_string(),
+        })?;
+        expect_ok_or_state(r1, "SetTheme(Mesugaki)")?;
+        match app.send_gui(&MuxRequest::SetTheme {
+            theme: "__nonexistent_e2e_theme__".to_string(),
+        })? {
+            MuxResponse::Error { .. } => Ok(()),
+            other => Err(format!("expected Error for unknown theme, got: {other:?}")),
+        }
+    })();
+    results.push(("テーマ切替 & 不正テーマエラー処理", case8));
+
+    // Case 9: タブ / ペイン終了 & プロセス生存確認
+    println!("[e2e:{mode_label}] [9/9] closing extra panes via `exit` & ClosePane, then verifying process health...");
+    let case9 = (|| -> Result<(), String> {
+        if let Some(pid) = tab_pane_opt {
+            let r = app.send_action(&MuxRequest::SendKeys {
+                pane_id: Some(pid),
+                text: "exit\r".to_string(),
+                broadcast: false,
+            })?;
+            expect_ok_or_state(r, "SendKeys exit")?;
+        }
+        for pid in [split_down_pane, split_right_pane].into_iter().flatten() {
+            let r = app.send_action(&MuxRequest::ClosePane { pane_id: pid })?;
+            expect_ok_or_state(r, &format!("ClosePane({pid})"))?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match app.send_action(&MuxRequest::ListSpaces)? {
+                MuxResponse::Spaces { spaces } => {
+                    if spaces.len() == 1 && spaces[0].tabs == 1 && spaces[0].panes == 1 {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!("timed out waiting for teardown: {spaces:?}"));
+                    }
+                }
+                other => return Err(format!("unexpected ListSpaces response: {other:?}")),
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        match app.child.try_wait() {
+            Ok(None) => Ok(()),
+            Ok(Some(status)) => Err(format!("conductty exited unexpectedly: {status}")),
+            Err(e) => Err(format!("try_wait failed: {e}")),
+        }
+    })();
+    results.push(("タブ / ペイン終了 & プロセス生存確認", case9));
+
+    results
+}
+
+fn print_e2e_report(title: &str, results: &[(&'static str, Result<(), String>)]) -> usize {
+    const GREEN_OK: &str = "\x1b[32mOK\x1b[0m";
+    const RED_NG: &str = "\x1b[31mNG\x1b[0m";
+
+    let mut ok_count = 0usize;
+    let mut ng_count = 0usize;
+
+    println!();
+    println!("================ {title} ================");
+    for (name, res) in results {
+        match res {
+            Ok(()) => {
+                ok_count += 1;
+                println!("  {name} : {GREEN_OK}");
+            }
+            Err(err) => {
+                ng_count += 1;
+                println!("  {name} : {RED_NG} ({err})");
+            }
+        }
+    }
+    println!("--------------------------------------------------------");
+    println!(
+        "  合計: {} 件 / {}: {} / {}: {}",
+        results.len(),
+        GREEN_OK,
+        ok_count,
+        RED_NG,
+        ng_count
+    );
+    println!("========================================================");
+    println!();
+
+    ng_count
+}
+
+#[test]
+#[ignore = "launches real conductty GUI window; run via `make e2e`"]
+fn e2e_launch_shell_split_tab_theme_and_teardown() {
+    let mut app_local = E2eHarness::spawn(false);
+    let local_results = run_e2e_suite(&mut app_local, "local");
+    drop(app_local);
+
+    let mut app_mux = E2eHarness::spawn(true);
+    let mux_results = run_e2e_suite(&mut app_mux, "mux");
+    drop(app_mux);
+
+    let ng_local = print_e2e_report("E2E テスト結果レポート (multiplexer_mode = OFF)", &local_results);
+    let ng_mux = print_e2e_report("E2E テスト結果レポート (multiplexer_mode = ON)", &mux_results);
+    let total_ng = ng_local + ng_mux;
+    assert_eq!(total_ng, 0, "{total_ng} E2E test case(s) failed");
+}

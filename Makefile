@@ -1,4 +1,4 @@
-.PHONY: run run-wsl build-win run-win test check clippy build setup-hooks
+.PHONY: run run-wsl build-win run-win test e2e check clippy build setup-hooks
 
 # WSL 環境なら自動で X11 + ソフトウェアGL フラグを付与して起動する
 run:
@@ -24,6 +24,10 @@ run-win: build-win
 
 test:
 	cargo test --workspace
+
+e2e:
+	cargo build -p term-mux --bin conductty-server
+	cargo test -p term-app --test e2e_app -- --ignored --nocapture
 
 check:
 	cargo check --workspace
