@@ -140,6 +140,9 @@ pub struct FeaturesConfig {
     pub bell_sound: bool,
     /// AI Agent の Ask・完了時に OS の通知センターへデスクトップ通知を出す（既定: false）
     pub agent_desktop_notifications: bool,
+    /// この秒数以上かかったコマンド (OSC 133 ; C → D) が終わったら、終了コードと時間を知らせる（0 で無効）。
+    /// ウィンドウを見ていればトースト、見ていなければ desktop_notifications に従ってデスクトップの通知
+    pub command_notify_after_secs: u64,
     /// Floating Terminal の表示位置: "center" / "top" / "bottom" / "left" / "right"
     pub floating_terminal_position: FloatingTerminalPosition,
     /// Quick Terminal の表示位置: "center" / "top" / "bottom" / "left" / "right"
@@ -345,6 +348,7 @@ impl Default for FeaturesConfig {
             bell: true,
             bell_sound: false,
             agent_desktop_notifications: false,
+            command_notify_after_secs: 5,
             floating_terminal_position: FloatingTerminalPosition::Left,
             quick_terminal_position: FloatingTerminalPosition::Top,
         }
