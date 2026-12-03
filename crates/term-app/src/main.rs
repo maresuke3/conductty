@@ -61,7 +61,10 @@ const LEFT_DRAWER_WIDTH: f32 = 240.0;
 const LEFT_RAIL_WIDTH: f32 = 32.0;
 const RIGHT_RAIL_WIDTH: f32 = 32.0;
 const TAB_BAR_HEIGHT: f32 = 32.0;
-const MACOS_TITLEBAR_HEIGHT: f32 = 28.0;
+/// macOS ではタイトルバーとタブバーを 1 本に統合する
+const MACOS_TITLEBAR_HEIGHT: f32 = 32.0;
+/// 信号機ボタン（閉じる/最小化/最大化）を避ける左余白
+const MACOS_TRAFFIC_LIGHT_PAD: f32 = 76.0;
 const RIGHT_DRAWER_WIDTH: f32 = 340.0;
 const RIGHT_BROWSER_WIDTH: f32 = 560.0;
 const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
@@ -618,19 +621,14 @@ fn compute_terminal_area(
         0.0
     };
 
-    let macos_titlebar_h = if is_macos_non_fullscreen {
+    // macOS ではタブがタイトルバー内に入るため、タブ数に関わらず 1 本分だけ
+    let top_y = if is_macos_non_fullscreen {
         MACOS_TITLEBAR_HEIGHT
+    } else if tab_count > 1 {
+        TAB_BAR_HEIGHT
     } else {
         0.0
     };
-    let top_y = macos_titlebar_h
-        + if tab_count > 1 {
-            TAB_BAR_HEIGHT
-        } else if right_toggle_enabled {
-            RIGHT_RAIL_WIDTH
-        } else {
-            0.0
-        };
 
     CoreRect {
         x: left_w,
@@ -5180,6 +5178,12 @@ impl ApplicationHandler<UserEvent> for App {
                     can_collapse_left && self.config.features.left_drawer_toggle_button;
                 let show_right_toggle = self.config.features.right_drawer
                     && self.config.features.right_drawer_toggle_button;
+                let right_drawer_enabled = self.config.features.right_drawer;
+                let busy_agent_count = self
+                    .agent_states
+                    .values()
+                    .filter(|st| st.status != AgentStatus::Done)
+                    .count();
                 let mut open_drawer_requested = false;
                 let mut switch_ws_target: Option<usize> = None;
                 let mut switch_tab_target: Option<(usize, usize)> = None;
@@ -5232,6 +5236,79 @@ impl ApplicationHandler<UserEvent> for App {
                 let mut titlebar_toggle_maximize = false;
 
                 let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
+                    // タブ列（macOS はタイトルバー内、それ以外は専用タブバーに描画）
+                    let mut tab_strip = |ui: &mut egui::Ui| -> egui::Response {
+                        ui.horizontal(|ui| {
+                            for (t_idx, (_tab_id, title)) in active_tabs.iter().enumerate() {
+                                let is_active = t_idx == active_tab_idx;
+                                let fill = if is_active {
+                                    pal.card_active
+                                } else {
+                                    pal.card
+                                };
+                                let stroke = if is_active {
+                                    Stroke::new(1.0_f32, pal.accent)
+                                } else {
+                                    Stroke::NONE
+                                };
+
+                                egui::Frame::new()
+                                    .fill(fill)
+                                    .stroke(stroke)
+                                    .corner_radius(4.0)
+                                    .inner_margin(egui::Margin::symmetric(8, 2))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let label_color = if is_active {
+                                                pal.fg
+                                            } else {
+                                                pal.muted
+                                            };
+                                            let tab_btn = ui.add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(title)
+                                                        .small()
+                                                        .color(label_color),
+                                                )
+                                                .frame(false),
+                                            );
+                                            if tab_btn.double_clicked() {
+                                                start_tab_rename = Some(t_idx);
+                                            } else if tab_btn.clicked() {
+                                                select_tab_idx = Some(t_idx);
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("x")
+                                                            .small()
+                                                            .color(pal.muted),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .clicked()
+                                            {
+                                                close_tab_idx = Some(t_idx);
+                                            }
+                                        });
+                                    });
+                            }
+
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("+")
+                                            .color(pal.accent),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                new_tab_requested = true;
+                            }
+                        })
+                        .response
+                    };
                     if show_macos_titlebar {
                         egui::Panel::top("conductty_macos_titlebar")
                             .exact_size(MACOS_TITLEBAR_HEIGHT)
@@ -5241,29 +5318,114 @@ impl ApplicationHandler<UserEvent> for App {
                             )
                             .show(ui, |ui| {
                                 let rect = ui.max_rect();
+                                // 先に登録して、後から置くタブ/ボタンがクリックを優先して受け取れるようにする
                                 let resp = ui.interact(
                                     rect,
                                     ui.scope_id().with("macos_titlebar_drag"),
                                     egui::Sense::click_and_drag(),
                                 );
-                                if resp.drag_started() {
+                                // egui はボタン下の背景にもドラッグを渡すので、操作部品上のドラッグは除外する
+                                let mut control_rects: Vec<Rect> = Vec::new();
+                                let badge = |ui: &mut egui::Ui, text: &str, color: Color32| {
+                                    egui::Frame::new()
+                                        .fill(pal.card)
+                                        .corner_radius(8.0)
+                                        .inner_margin(egui::Margin::symmetric(7, 1))
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(text).small().color(color),
+                                                )
+                                                .selectable(false),
+                                            );
+                                        });
+                                };
+                                let bar = rect.with_min_x(rect.left() + MACOS_TRAFFIC_LIGHT_PAD);
+                                ui.scope_builder(
+                                    egui::UiBuilder::new()
+                                        .max_rect(bar)
+                                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                                    |ui| {
+                                        ui.add_space(8.0);
+                                        if right_drawer_enabled {
+                                            let btn = ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new(if right_drawer_open {
+                                                            "»"
+                                                        } else {
+                                                            "«"
+                                                        })
+                                                        .color(pal.muted),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text("Toggle right drawer");
+                                            control_rects.push(btn.rect);
+                                            if btn.clicked() {
+                                                if right_drawer_open {
+                                                    close_drawer_requested = true;
+                                                } else {
+                                                    open_drawer_requested = true;
+                                                }
+                                            }
+                                        }
+                                        if busy_agent_count > 0 {
+                                            let label = if busy_agent_count == 1 {
+                                                "● 1 agent".to_string()
+                                            } else {
+                                                format!("● {busy_agent_count} agents")
+                                            };
+                                            let color = if has_ask_agent {
+                                                Color32::from_rgb(0xff, 0xc7, 0x77)
+                                            } else {
+                                                pal.accent
+                                            };
+                                            badge(ui, &label, color);
+                                        }
+                                        if let Some((ws_name, ..)) =
+                                            ws_summaries.get(active_ws_idx)
+                                        {
+                                            badge(ui, ws_name, pal.fg);
+                                        }
+                                        ui.add_space(6.0);
+
+                                        let rest = ui.available_rect_before_wrap();
+                                        if active_tabs.len() > 1 {
+                                            ui.scope_builder(
+                                                egui::UiBuilder::new().max_rect(rest).layout(
+                                                    egui::Layout::left_to_right(egui::Align::Center),
+                                                ),
+                                                |ui| {
+                                                    ui.set_clip_rect(rest.intersect(ui.clip_rect()));
+                                                    control_rects.push(tab_strip(ui).rect);
+                                                },
+                                            );
+                                        } else {
+                                            let title_text = if window_title.is_empty() {
+                                                "conductty"
+                                            } else {
+                                                window_title.as_str()
+                                            };
+                                            ui.painter_at(rest).text(
+                                                rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                title_text,
+                                                egui::FontId::proportional(12.5),
+                                                pal.muted,
+                                            );
+                                        }
+                                    },
+                                );
+                                let press_on_control = ui
+                                    .input(|i| i.pointer.press_origin())
+                                    .is_some_and(|p| control_rects.iter().any(|r| r.contains(p)));
+                                if resp.drag_started() && !press_on_control {
                                     titlebar_drag_started = true;
                                 }
                                 if resp.double_clicked() {
                                     titlebar_toggle_maximize = true;
                                 }
-                                let title_text = if window_title.is_empty() {
-                                    "conductty"
-                                } else {
-                                    window_title.as_str()
-                                };
-                                ui.painter().text(
-                                    rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    title_text,
-                                    egui::FontId::proportional(12.5),
-                                    pal.muted,
-                                );
                             });
                     }
                     match left_drawer_mode {
@@ -6255,7 +6417,7 @@ impl ApplicationHandler<UserEvent> for App {
                             });
                     }
 
-                    if active_tabs.len() > 1 {
+                    if !show_macos_titlebar && active_tabs.len() > 1 {
                         egui::Panel::top("conductty_tab_bar")
                             .exact_size(TAB_BAR_HEIGHT)
                             .frame(
@@ -6264,75 +6426,7 @@ impl ApplicationHandler<UserEvent> for App {
                                     .inner_margin(egui::Margin::symmetric(8, 4)),
                             )
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    for (t_idx, (_tab_id, title)) in active_tabs.iter().enumerate() {
-                                        let is_active = t_idx == active_tab_idx;
-                                        let fill = if is_active {
-                                            pal.card_active
-                                        } else {
-                                            pal.card
-                                        };
-                                        let stroke = if is_active {
-                                            Stroke::new(1.0_f32, pal.accent)
-                                        } else {
-                                            Stroke::NONE
-                                        };
-
-                                        egui::Frame::new()
-                                            .fill(fill)
-                                            .stroke(stroke)
-                                            .corner_radius(4.0)
-                                            .inner_margin(egui::Margin::symmetric(8, 2))
-                                            .show(ui, |ui| {
-                                                ui.horizontal(|ui| {
-                                                    let label_color = if is_active {
-                                                        pal.fg
-                                                    } else {
-                                                        pal.muted
-                                                    };
-                                                    let tab_btn = ui.add(
-                                                        egui::Button::new(
-                                                            egui::RichText::new(title)
-                                                                .small()
-                                                                .color(label_color),
-                                                        )
-                                                        .frame(false),
-                                                    );
-                                                    if tab_btn.double_clicked() {
-                                                        start_tab_rename = Some(t_idx);
-                                                    } else if tab_btn.clicked() {
-                                                        select_tab_idx = Some(t_idx);
-                                                    }
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                egui::RichText::new("x")
-                                                                    .small()
-                                                                    .color(pal.muted),
-                                                            )
-                                                            .frame(false),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        close_tab_idx = Some(t_idx);
-                                                    }
-                                                });
-                                            });
-                                    }
-
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("+")
-                                                    .color(pal.accent),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .clicked()
-                                    {
-                                        new_tab_requested = true;
-                                    }
-                                });
+                                tab_strip(ui);
                             });
                     }
 
@@ -11396,10 +11490,49 @@ mod tests {
             2,
             true,
         );
+        // macOS: タブはタイトルバーに統合されるので上端はバー 1 本分
         assert_eq!(r.x, LEFT_DRAWER_WIDTH);
-        assert_eq!(r.y, MACOS_TITLEBAR_HEIGHT + TAB_BAR_HEIGHT);
+        assert_eq!(r.y, MACOS_TITLEBAR_HEIGHT);
         assert_eq!(r.width, 1280.0 - LEFT_DRAWER_WIDTH - RIGHT_DRAWER_WIDTH);
-        assert_eq!(r.height, 720.0 - (MACOS_TITLEBAR_HEIGHT + TAB_BAR_HEIGHT));
+        assert_eq!(r.height, 720.0 - MACOS_TITLEBAR_HEIGHT);
+
+        let mac_single = compute_terminal_area(
+            1280.0,
+            720.0,
+            LeftDrawerMode::Hidden,
+            false,
+            false,
+            true,
+            1,
+            true,
+        );
+        assert_eq!(mac_single.y, MACOS_TITLEBAR_HEIGHT);
+
+        // macOS 以外 / フルスクリーン: タブが複数のときだけタブバー分下げる
+        let other_tabs = compute_terminal_area(
+            1280.0,
+            720.0,
+            LeftDrawerMode::Hidden,
+            false,
+            false,
+            true,
+            2,
+            false,
+        );
+        assert_eq!(other_tabs.y, TAB_BAR_HEIGHT);
+        assert_eq!(other_tabs.width, 1280.0 - RIGHT_RAIL_WIDTH);
+
+        let other_single = compute_terminal_area(
+            1280.0,
+            720.0,
+            LeftDrawerMode::Hidden,
+            false,
+            false,
+            true,
+            1,
+            false,
+        );
+        assert_eq!(other_single.y, 0.0);
 
         let full = compute_terminal_area(
             1280.0,
