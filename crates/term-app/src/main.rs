@@ -2,6 +2,7 @@
 
 mod agent_usage;
 mod browser;
+mod macos_notify;
 mod markdown_html;
 mod review;
 mod theme_picker;
@@ -84,6 +85,7 @@ enum UserEvent {
     MuxDelta(Option<WorkspaceManager>, Vec<(PaneId, GridSnapshot)>),
     IpcRequest(MuxRequest, tokio::sync::oneshot::Sender<MuxResponse>),
     GlobalHotKey(u32),
+    NotificationClicked(PaneId),
 }
 
 struct PaneRuntime {
@@ -2246,7 +2248,7 @@ impl App {
                 && self.config.features.desktop_notifications
                 && !watching
             {
-                self.show_notification(&title, &body);
+                self.show_notification(&title, &body, Some(pane_id));
             }
             let cmd_seq = command.map_or(seen_cmd, |c| c.0);
             let threshold = self.config.features.command_notify_after_secs;
@@ -2259,7 +2261,7 @@ impl App {
                 if self.window_focused {
                     self.copy_toast = Some((msg, std::time::Instant::now()));
                 } else if self.config.features.desktop_notifications {
-                    self.show_notification("conductty", &msg);
+                    self.show_notification("conductty", &msg, Some(pane_id));
                 }
             }
             self.pane_signals_seen
@@ -2277,7 +2279,7 @@ impl App {
     }
 
     /// 1 秒に 1 回までデスクトップの通知を出す（アプリが連続で送っても通知であふれないように）
-    fn show_notification(&mut self, title: &str, body: &str) {
+    fn show_notification(&mut self, title: &str, body: &str, pane_id: Option<PaneId>) {
         let now = std::time::Instant::now();
         if self
             .last_notification_at
@@ -2286,7 +2288,11 @@ impl App {
             return;
         }
         self.last_notification_at = Some(now);
-        show_desktop_notification(if title.is_empty() { "conductty" } else { title }, body);
+        show_desktop_notification(
+            if title.is_empty() { "conductty" } else { title },
+            body,
+            pane_id,
+        );
     }
 
     /// 1 秒に 1 回まで通知音を鳴らす
@@ -2838,7 +2844,7 @@ impl App {
         let mut next_gens = HashMap::new();
         let mut should_ring = false;
         let mut request_attention = false;
-        let mut notify_msg: Option<(String, String)> = None;
+        let mut notify_msg: Option<(PaneId, String, String)> = None;
 
         for (ws_idx, ws) in self.manager.workspaces.iter().enumerate() {
             for (tab_idx, tab) in ws.tabs.iter().enumerate() {
@@ -2939,7 +2945,7 @@ impl App {
                             } else {
                                 format!("{}: {}", ws.name, detected.summary)
                             };
-                            notify_msg = Some((title, body));
+                            notify_msg = Some((pane_id, title, body));
                         }
                         next_states.insert(pane_id, detected);
                     }
@@ -2958,11 +2964,11 @@ impl App {
         {
             window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
         }
-        if let Some((title, body)) = notify_msg
+        if let Some((pane_id, title, body)) = notify_msg
             && self.config.features.desktop_notifications
             && self.config.features.agent_desktop_notifications
         {
-            self.show_notification(&title, &body);
+            self.show_notification(&title, &body, Some(pane_id));
         }
     }
 
@@ -3930,6 +3936,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.trigger_agent_usage_refresh();
             self.start_ipc_server();
             self.sync_quick_terminal_hotkey();
+            macos_notify::init(self.proxy.clone());
         }
 
         if self.config.features.multiplexer_mode {
@@ -4179,6 +4186,15 @@ impl ApplicationHandler<UserEvent> for App {
                     } else {
                         self.pending_open_quick_window = true;
                     }
+                }
+            }
+            UserEvent::NotificationClicked(pane_id) => {
+                if let Some((ws_idx, tab_idx)) = find_pane_location(&self.manager, pane_id) {
+                    self.jump_to_pane(ws_idx, tab_idx, pane_id);
+                }
+                if let Some(window) = &self.window {
+                    window.focus_window();
+                    window.request_redraw();
                 }
             }
         }
@@ -10343,21 +10359,40 @@ fn format_duration(d: std::time::Duration) -> String {
 
 /// デスクトップの通知を出す。アプリから来た文字は、命令として読まれないよう引数で渡す
 /// shortcut: Windows はトーストの通知の仕組みが要るので出さない。使う人が出てきたら足す
-fn show_desktop_notification(title: &str, body: &str) {
+fn find_pane_location(manager: &WorkspaceManager, pane_id: PaneId) -> Option<(usize, usize)> {
+    for (ws_idx, ws) in manager.workspaces.iter().enumerate() {
+        for (tab_idx, tab) in ws.tabs.iter().enumerate() {
+            if tab.contains_pane(pane_id) {
+                return Some((ws_idx, tab_idx));
+            }
+        }
+    }
+    None
+}
+
+fn show_desktop_notification(title: &str, body: &str, pane_id: Option<PaneId>) {
+    #[cfg(not(target_os = "macos"))]
+    let _ = pane_id;
     #[cfg(target_os = "macos")]
-    let _ = Command::new("osascript")
-        .args([
-            "-e",
-            "on run argv",
-            "-e",
-            "display notification (item 2 of argv) with title (item 1 of argv)",
-            "-e",
-            "end run",
-            "--",
-            title,
-            body,
-        ])
-        .spawn();
+    {
+        if macos_notify::send(title, body, pane_id) {
+            return;
+        }
+        // `.app` バンドル外 (target/debug 単体実行時) は UNUserNotificationCenter が使えないためフォールバック
+        let _ = Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e",
+                "end run",
+                "--",
+                title,
+                body,
+            ])
+            .spawn();
+    }
     #[cfg(target_os = "linux")]
     let _ = Command::new("notify-send")
         .args(["--", title, body])
@@ -12151,5 +12186,21 @@ mod tests {
         );
         assert_eq!(collapsed.x, LEFT_RAIL_WIDTH);
         assert_eq!(collapsed.width, 1280.0 - LEFT_RAIL_WIDTH);
+    }
+
+    #[test]
+    fn find_pane_location_resolves_workspace_and_tab_for_notification_click() {
+        let mut manager = WorkspaceManager::new(1);
+        manager
+            .active_tab_mut()
+            .split_focused(2, SplitDirection::Horizontal);
+        manager.add_tab(3);
+        manager.add_workspace("Dev 1".to_string(), 4);
+
+        assert_eq!(find_pane_location(&manager, 1), Some((0, 0)));
+        assert_eq!(find_pane_location(&manager, 2), Some((0, 0)));
+        assert_eq!(find_pane_location(&manager, 3), Some((0, 1)));
+        assert_eq!(find_pane_location(&manager, 4), Some((1, 0)));
+        assert_eq!(find_pane_location(&manager, 999), None);
     }
 }
