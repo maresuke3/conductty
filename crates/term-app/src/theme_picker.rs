@@ -221,11 +221,21 @@ fn render_preview_lines(name: &str, t: &ResolvedTheme, width: usize) -> Vec<Stri
     let prompt_vis = " ~/work/conductty main ❯ git status -s".chars().count();
     lines.push(wrap_line(&prompt, prompt_vis));
 
-    let st1 = format!("  {}M{}  crates/term-app/src/theme_picker.rs", fg_rgb(p[3]), fg);
-    lines.push(wrap_line(&st1, "  M  crates/term-app/src/theme_picker.rs".chars().count()));
+    let st1 = format!(
+        "  {}M{}  crates/term-app/src/theme_picker.rs",
+        fg_rgb(p[3]),
+        fg
+    );
+    lines.push(wrap_line(
+        &st1,
+        "  M  crates/term-app/src/theme_picker.rs".chars().count(),
+    ));
 
     let st2 = format!("  {}A{}  themes/cyberpunk.toml", fg_rgb(p[2]), fg);
-    lines.push(wrap_line(&st2, "  A  themes/cyberpunk.toml".chars().count()));
+    lines.push(wrap_line(
+        &st2,
+        "  A  themes/cyberpunk.toml".chars().count(),
+    ));
 
     let st3 = format!("  {}D{}  old/legacy.rs", fg_rgb(p[1]), fg);
     lines.push(wrap_line(&st3, "  D  old/legacy.rs".chars().count()));
@@ -259,7 +269,10 @@ fn render_preview_lines(name: &str, t: &ResolvedTheme, width: usize) -> Vec<Stri
         fg_rgb(cur_fg),
         bg,
     );
-    lines.push(wrap_line(&sel_line, "  selected text   cursor ".chars().count()));
+    lines.push(wrap_line(
+        &sel_line,
+        "  selected text   cursor ".chars().count(),
+    ));
 
     lines
 }

@@ -559,10 +559,7 @@ mod tests {
 
     #[test]
     fn shared_footer_without_explicit_kind_or_title_uses_unknown_instead_of_claude() {
-        let lines = vec![
-            "⠋ Thinking...".to_string(),
-            "? for shortcuts".to_string(),
-        ];
+        let lines = vec!["⠋ Thinking...".to_string(), "? for shortcuts".to_string()];
         let state = detect_pane_agent(&lines, None, 560, 1000, None).unwrap();
         assert_eq!(state.kind, AgentKind::Unknown);
         assert_eq!(state.kind.label(), "AI Agent");
@@ -641,10 +638,7 @@ mod tests {
         assert_eq!(claude.kind, AgentKind::ClaudeCode);
         assert_eq!(claude.status, AgentStatus::Waiting);
 
-        let codex_lines = vec![
-            "Done.".to_string(),
-            "› ".to_string(),
-        ];
+        let codex_lines = vec!["Done.".to_string(), "› ".to_string()];
         let codex = detect_pane_agent(&codex_lines, Some("codex"), 801, 1000, None).unwrap();
         assert_eq!(codex.kind, AgentKind::Codex);
         assert_eq!(codex.status, AgentStatus::Waiting);

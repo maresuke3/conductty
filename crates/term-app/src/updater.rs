@@ -294,7 +294,14 @@ fn create_local_signing_identity(name: &str) -> Result<String, String> {
 
         run_cmd(
             Command::new("security")
-                .args(["add-trusted-cert", "-r", "trustRoot", "-p", "codeSign", "-k"])
+                .args([
+                    "add-trusted-cert",
+                    "-r",
+                    "trustRoot",
+                    "-p",
+                    "codeSign",
+                    "-k",
+                ])
                 .arg(&keychain)
                 .arg(&cert_path),
         )?;

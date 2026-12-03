@@ -280,7 +280,10 @@ impl TermGlyphPipeline {
         instances: &[GlyphInstance],
     ) {
         let uniform = ScreenUniform {
-            screen_size: [screen_size_points[0].max(1.0), screen_size_points[1].max(1.0)],
+            screen_size: [
+                screen_size_points[0].max(1.0),
+                screen_size_points[1].max(1.0),
+            ],
             _pad: [0.0; 2],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniform));

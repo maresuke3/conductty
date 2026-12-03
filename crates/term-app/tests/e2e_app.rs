@@ -51,7 +51,10 @@ fn send_ipc_raw(
             .write_all(line.as_bytes())
             .await
             .map_err(|e| format!("write failed: {e}"))?;
-        writer.flush().await.map_err(|e| format!("flush failed: {e}"))?;
+        writer
+            .flush()
+            .await
+            .map_err(|e| format!("flush failed: {e}"))?;
 
         let mut buf_reader = BufReader::new(reader);
         let resp_line = read_bounded_line(&mut buf_reader, MAX_IPC_RESPONSE_BYTES)
@@ -120,7 +123,9 @@ impl E2eHarness {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 match send_ipc_raw(&rt, &m_addr, &token_path, &MuxRequest::Hello) {
-                    Ok(MuxResponse::Hello { protocol }) if protocol == MUX_PROTOCOL_VERSION => break,
+                    Ok(MuxResponse::Hello { protocol }) if protocol == MUX_PROTOCOL_VERSION => {
+                        break;
+                    }
                     Ok(other) => panic!("unexpected conductty-server Hello: {other:?}"),
                     Err(err) => {
                         if let Some(status) = srv.try_wait().expect("try_wait mux server") {
@@ -165,7 +170,9 @@ impl E2eHarness {
 
     fn send_gui(&mut self, req: &MuxRequest) -> Result<MuxResponse, String> {
         if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
-            return Err(format!("conductty exited prematurely with status: {status}"));
+            return Err(format!(
+                "conductty exited prematurely with status: {status}"
+            ));
         }
         send_ipc_raw(&self.rt, &self.ipc_addr, &self.token_path, req)
     }
@@ -173,9 +180,15 @@ impl E2eHarness {
     /// 機能操作リクエストを、local モード時は GUI IPC へ、mux モード時は conductty-server へ送信する
     fn send_action(&mut self, req: &MuxRequest) -> Result<MuxResponse, String> {
         if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
-            return Err(format!("conductty exited prematurely with status: {status}"));
+            return Err(format!(
+                "conductty exited prematurely with status: {status}"
+            ));
         }
-        let target = self.mux_addr.as_deref().unwrap_or(&self.ipc_addr).to_string();
+        let target = self
+            .mux_addr
+            .as_deref()
+            .unwrap_or(&self.ipc_addr)
+            .to_string();
         send_ipc_raw(&self.rt, &target, &self.token_path, req)
     }
 
@@ -187,10 +200,14 @@ impl E2eHarness {
                 Ok(other) => return Err(format!("unexpected Ping response: {other:?}")),
                 Err(err) => {
                     if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
-                        return Err(format!("conductty crashed during startup ({status}): {err}"));
+                        return Err(format!(
+                            "conductty crashed during startup ({status}): {err}"
+                        ));
                     }
                     if Instant::now() >= deadline {
-                        return Err(format!("timed out waiting for conductty IPC readiness: {err}"));
+                        return Err(format!(
+                            "timed out waiting for conductty IPC readiness: {err}"
+                        ));
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
@@ -222,11 +239,17 @@ fn expect_ok_or_state(resp: MuxResponse, ctx: &str) -> Result<(), String> {
     }
 }
 
-fn run_e2e_suite(app: &mut E2eHarness, mode_label: &str) -> Vec<(&'static str, Result<(), String>)> {
+fn run_e2e_suite(
+    app: &mut E2eHarness,
+    mode_label: &str,
+) -> Vec<(&'static str, Result<(), String>)> {
     let mut results: Vec<(&'static str, Result<(), String>)> = Vec::new();
 
     // Case 1: アプリ起動 & IPC 応答確認
-    println!("[e2e:{mode_label}] [1/9] waiting for conductty GUI & IPC readiness ({})...", app.ipc_addr);
+    println!(
+        "[e2e:{mode_label}] [1/9] waiting for conductty GUI & IPC readiness ({})...",
+        app.ipc_addr
+    );
     let case1 = app.try_wait_ready(Duration::from_secs(15));
     let ready = case1.is_ok();
     results.push(("アプリ起動 & IPC 応答確認", case1));
@@ -259,7 +282,9 @@ fn run_e2e_suite(app: &mut E2eHarness, mode_label: &str) -> Vec<(&'static str, R
     // Case 3: シェル実行 & 画面バッファ出力確認（ASCII + 日本語マルチバイト）
     let marker = "__CONDUCTTY_E2E_OK__";
     let jp_marker = "日本語表示確認";
-    println!("[e2e:{mode_label}] [3/9] sending `echo {marker} {jp_marker}` to pane {initial_pane} and capturing output...");
+    println!(
+        "[e2e:{mode_label}] [3/9] sending `echo {marker} {jp_marker}` to pane {initial_pane} and capturing output..."
+    );
     let case3 = (|| -> Result<(), String> {
         let resp = app.send_action(&MuxRequest::SendKeys {
             pane_id: Some(initial_pane),
@@ -303,7 +328,10 @@ fn run_e2e_suite(app: &mut E2eHarness, mode_label: &str) -> Vec<(&'static str, R
         match app.send_action(&MuxRequest::ListPanes)? {
             MuxResponse::Panes { panes } => {
                 if panes.len() != 2 {
-                    return Err(format!("expected 2 panes after SplitRight, got {}", panes.len()));
+                    return Err(format!(
+                        "expected 2 panes after SplitRight, got {}",
+                        panes.len()
+                    ));
                 }
                 split_right_pane = panes
                     .iter()
@@ -320,7 +348,10 @@ fn run_e2e_suite(app: &mut E2eHarness, mode_label: &str) -> Vec<(&'static str, R
         match app.send_action(&MuxRequest::ListPanes)? {
             MuxResponse::Panes { panes } => {
                 if panes.len() != 3 {
-                    return Err(format!("expected 3 panes after SplitDown, got {}", panes.len()));
+                    return Err(format!(
+                        "expected 3 panes after SplitDown, got {}",
+                        panes.len()
+                    ));
                 }
                 split_down_pane = panes
                     .iter()
@@ -383,7 +414,10 @@ fn run_e2e_suite(app: &mut E2eHarness, mode_label: &str) -> Vec<(&'static str, R
         match app.send_action(&MuxRequest::ListPanes)? {
             MuxResponse::Panes { panes } => {
                 if panes.len() != 4 {
-                    return Err(format!("expected 4 panes after NewTab, got {}", panes.len()));
+                    return Err(format!(
+                        "expected 4 panes after NewTab, got {}",
+                        panes.len()
+                    ));
                 }
                 tab_pane_opt = panes
                     .iter()
@@ -409,7 +443,9 @@ fn run_e2e_suite(app: &mut E2eHarness, mode_label: &str) -> Vec<(&'static str, R
     results.push(("新規タブ作成 & タブリネーム", case6));
 
     // Case 7: ワークスペース作成・保護・終了
-    println!("[e2e:{mode_label}] [7/9] testing NewWorkspace, RenameWorkspace, Master Space protection & CloseWorkspace...");
+    println!(
+        "[e2e:{mode_label}] [7/9] testing NewWorkspace, RenameWorkspace, Master Space protection & CloseWorkspace..."
+    );
     let case7 = (|| -> Result<(), String> {
         let r1 = app.send_action(&MuxRequest::SpawnPane {
             kind: SpawnKind::NewWorkspace,
@@ -423,7 +459,9 @@ fn run_e2e_suite(app: &mut E2eHarness, mode_label: &str) -> Vec<(&'static str, R
         match app.send_action(&MuxRequest::ListSpaces)? {
             MuxResponse::Spaces { spaces } => {
                 if spaces.len() != 2 || spaces[1].name != "E2E Space" {
-                    return Err(format!("unexpected workspaces after create/rename: {spaces:?}"));
+                    return Err(format!(
+                        "unexpected workspaces after create/rename: {spaces:?}"
+                    ));
                 }
             }
             other => return Err(format!("unexpected ListSpaces response: {other:?}")),
@@ -437,7 +475,10 @@ fn run_e2e_suite(app: &mut E2eHarness, mode_label: &str) -> Vec<(&'static str, R
         match app.send_action(&MuxRequest::ListSpaces)? {
             MuxResponse::Spaces { spaces } => {
                 if spaces.len() != 1 {
-                    return Err(format!("expected 1 workspace after CloseWorkspace, got {}", spaces.len()));
+                    return Err(format!(
+                        "expected 1 workspace after CloseWorkspace, got {}",
+                        spaces.len()
+                    ));
                 }
                 Ok(())
             }
@@ -447,7 +488,9 @@ fn run_e2e_suite(app: &mut E2eHarness, mode_label: &str) -> Vec<(&'static str, R
     results.push(("ワークスペース作成・保護・終了", case7));
 
     // Case 8: テーマ切替 & 不正テーマエラー処理
-    println!("[e2e:{mode_label}] [8/9] switching theme to Mesugaki and checking invalid theme error...");
+    println!(
+        "[e2e:{mode_label}] [8/9] switching theme to Mesugaki and checking invalid theme error..."
+    );
     let case8 = (|| -> Result<(), String> {
         let r1 = app.send_gui(&MuxRequest::SetTheme {
             theme: "Mesugaki".to_string(),
@@ -463,7 +506,9 @@ fn run_e2e_suite(app: &mut E2eHarness, mode_label: &str) -> Vec<(&'static str, R
     results.push(("テーマ切替 & 不正テーマエラー処理", case8));
 
     // Case 9: タブ / ペイン終了 & プロセス生存確認
-    println!("[e2e:{mode_label}] [9/9] closing extra panes via `exit` & ClosePane, then verifying process health...");
+    println!(
+        "[e2e:{mode_label}] [9/9] closing extra panes via `exit` & ClosePane, then verifying process health..."
+    );
     let case9 = (|| -> Result<(), String> {
         if let Some(pid) = tab_pane_opt {
             let r = app.send_action(&MuxRequest::SendKeys {
@@ -551,8 +596,14 @@ fn e2e_launch_shell_split_tab_theme_and_teardown() {
     let mux_results = run_e2e_suite(&mut app_mux, "mux");
     drop(app_mux);
 
-    let ng_local = print_e2e_report("E2E テスト結果レポート (multiplexer_mode = OFF)", &local_results);
-    let ng_mux = print_e2e_report("E2E テスト結果レポート (multiplexer_mode = ON)", &mux_results);
+    let ng_local = print_e2e_report(
+        "E2E テスト結果レポート (multiplexer_mode = OFF)",
+        &local_results,
+    );
+    let ng_mux = print_e2e_report(
+        "E2E テスト結果レポート (multiplexer_mode = ON)",
+        &mux_results,
+    );
     let total_ng = ng_local + ng_mux;
     assert_eq!(total_ng, 0, "{total_ng} E2E test case(s) failed");
 }
