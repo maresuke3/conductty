@@ -83,7 +83,7 @@ impl E2eHarness {
         std::fs::write(
             &config_path,
             format!(
-                "[appearance]\nbackground_opacity = 0.7\n\n[features]\nmultiplexer_mode = {mux_mode}\n"
+                "[appearance]\nbackground_opacity = 0.7\n\n[features]\nmultiplexer_mode = {mux_mode}\ncommand_notify_after_secs = 1\ndesktop_notifications = false\n"
             ),
         )
         .expect("write isolated config");
@@ -505,11 +505,77 @@ fn run_e2e_suite(
     })();
     results.push(("テーマ切替 & 不正テーマエラー処理", case8));
 
-    // Case 9: タブ / ペイン終了 & プロセス生存確認
+    // Case 9: 長時間コマンド完了通知経路 (OSC 133;C -> D)
     println!(
-        "[e2e:{mode_label}] [9/9] closing extra panes via `exit` & ClosePane, then verifying process health..."
+        "[e2e:{mode_label}] [9/11] verifying long command completion notification path (OSC 133;C/D)..."
     );
     let case9 = (|| -> Result<(), String> {
+        let done_marker = "__CMD_NOTIFY_E2E_DONE__";
+        let r = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: format!(
+                "printf '\\033]133;C\\007'; sleep 1.1; printf '\\033]133;D;1\\007\\n'; echo {done_marker}\r"
+            ),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r, "SendKeys OSC 133")?;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match app.send_action(&MuxRequest::CapturePane {
+                pane_id: initial_pane,
+            })? {
+                MuxResponse::Captured { text, .. } => {
+                    if text.contains(done_marker) {
+                        return Ok(());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!("timed out waiting for `{done_marker}` in:\n{text}"));
+                    }
+                }
+                other => return Err(format!("unexpected CapturePane response: {other:?}")),
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    })();
+    results.push(("長時間コマンド完了通知経路 (OSC 133;C/D)", case9));
+
+    // Case 10: エージェント状態照会 & タブ間フォーカス切替
+    println!("[e2e:{mode_label}] [10/11] testing ListAgents & cross-tab FocusPane...");
+    let case10 = (|| -> Result<(), String> {
+        match app.send_action(&MuxRequest::ListAgents)? {
+            MuxResponse::Agents { .. } => {}
+            other => return Err(format!("unexpected ListAgents response: {other:?}")),
+        }
+        if let Some(tab_pid) = tab_pane_opt {
+            let r1 = app.send_action(&MuxRequest::FocusPane { pane_id: tab_pid })?;
+            expect_ok_or_state(r1, "FocusPane(tab_pane)")?;
+        }
+        let r2 = app.send_action(&MuxRequest::FocusPane {
+            pane_id: initial_pane,
+        })?;
+        expect_ok_or_state(r2, "FocusPane(initial_pane)")?;
+        match app.send_action(&MuxRequest::ListPanes)? {
+            MuxResponse::Panes { panes } => {
+                let focused = panes
+                    .iter()
+                    .find(|p| p.pane_id == initial_pane)
+                    .ok_or_else(|| "initial pane missing".to_string())?;
+                if !focused.focused {
+                    return Err("initial pane was not refocused after tab switch".to_string());
+                }
+                Ok(())
+            }
+            other => Err(format!("unexpected ListPanes response: {other:?}")),
+        }
+    })();
+    results.push(("エージェント状態照会 & タブ間フォーカス切替", case10));
+
+    // Case 11: タブ / ペイン終了 & プロセス生存確認
+    println!(
+        "[e2e:{mode_label}] [11/11] closing extra panes via `exit` & ClosePane, then verifying process health..."
+    );
+    let case11 = (|| -> Result<(), String> {
         if let Some(pid) = tab_pane_opt {
             let r = app.send_action(&MuxRequest::SendKeys {
                 pane_id: Some(pid),
@@ -544,7 +610,7 @@ fn run_e2e_suite(
             Err(e) => Err(format!("try_wait failed: {e}")),
         }
     })();
-    results.push(("タブ / ペイン終了 & プロセス生存確認", case9));
+    results.push(("タブ / ペイン終了 & プロセス生存確認", case11));
 
     results
 }
