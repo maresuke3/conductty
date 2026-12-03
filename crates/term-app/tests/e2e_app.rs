@@ -83,7 +83,7 @@ impl E2eHarness {
         std::fs::write(
             &config_path,
             format!(
-                "[appearance]\nbackground_opacity = 0.7\n\n[features]\nmultiplexer_mode = {mux_mode}\ncommand_notify_after_secs = 1\ndesktop_notifications = false\n"
+                "[appearance]\nbackground_opacity = 0.7\n\n[features]\nmultiplexer_mode = {mux_mode}\ncommand_notify_after_secs = 1\ndesktop_notifications = false\nright_drawer = true\nright_drawer_default_open = true\nright_drawer_panes = [\"e2e-mock\"]\n\n[[plugins]]\nid = \"e2e-mock\"\nname = \"E2E Mock\"\ncategory = \"tasks\"\ncommand = \"sh\"\nargs = [\"-c\", \"printf '{{\\\"title\\\":\\\"E2E\\\",\\\"sections\\\":[{{\\\"title\\\":\\\"S\\\",\\\"items\\\":[{{\\\"label\\\":\\\"ok\\\"}}]}}]}}'\"]\nenabled = true\n"
             ),
         )
         .expect("write isolated config");
@@ -190,6 +190,27 @@ impl E2eHarness {
             .unwrap_or(&self.ipc_addr)
             .to_string();
         send_ipc_raw(&self.rt, &target, &self.token_path, req)
+    }
+
+    fn restart_gui_only(&mut self) -> Result<(), String> {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let new_ipc = reserve_ephemeral_addr();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_conductty"));
+        cmd.env("HOME", &self.temp_home)
+            .env("USERPROFILE", &self.temp_home)
+            .env("CONDUCTTY_IPC_ADDR", &new_ipc);
+        if let Some(ref m_addr) = self.mux_addr {
+            cmd.env("CONDUCTTY_MUX_ADDR", m_addr);
+        }
+        self.child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("respawn conductty failed: {e}"))?;
+        self.ipc_addr = new_ipc;
+        self.try_wait_ready(Duration::from_secs(15))
     }
 
     fn try_wait_ready(&mut self, timeout: Duration) -> Result<(), String> {
@@ -594,13 +615,39 @@ fn run_e2e_suite(
     })();
     results.push(("長時間コマンド完了通知経路 (OSC 133;C/D)", case9));
 
-    // Case 10: エージェント状態照会 & タブ間フォーカス切替
-    println!("[e2e:{mode_label}] [10/11] testing ListAgents & cross-tab FocusPane...");
-    let case10 = (|| -> Result<(), String> {
-        match app.send_action(&MuxRequest::ListAgents)? {
-            MuxResponse::Agents { .. } => {}
-            other => return Err(format!("unexpected ListAgents response: {other:?}")),
+    // Case 11: AI Agent 状態検出 & タブ間フォーカス切替
+    println!(
+        "[e2e:{mode_label}] [11/15] verifying real AI Agent detection (ListAgents) & cross-tab FocusPane..."
+    );
+    let case11 = (|| -> Result<(), String> {
+        let r = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: "printf 'Claude Code v1.0\\nAllow once? [y/n]\\n'; sleep 0.6\r".to_string(),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r, "SendKeys agent prompt")?;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match app.send_action(&MuxRequest::ListAgents)? {
+                MuxResponse::Agents { agents } => {
+                    if agents
+                        .iter()
+                        .any(|a| a.pane_id == initial_pane && a.status.eq_ignore_ascii_case("ask"))
+                    {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out waiting for Ask agent on pane {initial_pane}: {agents:?}"
+                        ));
+                    }
+                }
+                other => return Err(format!("unexpected ListAgents response: {other:?}")),
+            }
+            std::thread::sleep(Duration::from_millis(150));
         }
+
         if let Some(tab_pid) = tab_pane_opt {
             let r1 = app.send_action(&MuxRequest::FocusPane { pane_id: tab_pid })?;
             expect_ok_or_state(r1, "FocusPane(tab_pane)")?;
@@ -623,11 +670,204 @@ fn run_e2e_suite(
             other => Err(format!("unexpected ListPanes response: {other:?}")),
         }
     })();
-    results.push(("エージェント状態照会 & タブ間フォーカス切替", case10));
+    results.push(("AI Agent 状態検出 & タブ間フォーカス切替", case11));
 
-    // Case 11: タブ / ペイン終了 & プロセス生存確認
+    // Case 12: Kitty インライン画像プロトコル送信 & 生存確認
+    println!("[e2e:{mode_label}] [12/15] verifying Kitty inline image sequence handling...");
+    let case12 = (|| -> Result<(), String> {
+        let img_marker = "__KITTY_IMG_OK__";
+        let r = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: format!(
+                "printf '\\033_Ga=T,f=32,s=1,v=1;AAAAAQ==\\033\\\\\\n'; echo {img_marker}\r"
+            ),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r, "SendKeys Kitty image")?;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match app.send_action(&MuxRequest::CapturePane {
+                pane_id: initial_pane,
+            })? {
+                MuxResponse::Captured { text, .. } => {
+                    if text.contains(img_marker) {
+                        return Ok(());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!("timed out waiting for `{img_marker}`"));
+                    }
+                }
+                other => return Err(format!("unexpected CapturePane response: {other:?}")),
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    })();
+    results.push(("Kitty インライン画像プロトコル描画", case12));
+
+    // Case 13: CLI サブコマンド連携 (panes / spaces / theme list / --version / update --help)
+    println!("[e2e:{mode_label}] [13/14] verifying CLI subcommands against live IPC...");
+    let case13 = (|| -> Result<(), String> {
+        for subargs in [
+            &["panes"][..],
+            &["spaces"][..],
+            &["theme", "list"][..],
+            &["--version"][..],
+            &["--help"][..],
+        ] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_conductty"));
+            cmd.args(subargs)
+                .env("HOME", &app.temp_home)
+                .env("USERPROFILE", &app.temp_home)
+                .env("CONDUCTTY_IPC_ADDR", &app.ipc_addr);
+            if let Some(ref m_addr) = app.mux_addr {
+                cmd.env("CONDUCTTY_MUX_ADDR", m_addr);
+            }
+            let out = cmd
+                .output()
+                .map_err(|e| format!("cli {:?} failed: {e}", subargs))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "cli {:?} exited {}: {}",
+                    subargs,
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            if out.stdout.is_empty() {
+                return Err(format!("cli {:?} produced empty stdout", subargs));
+            }
+        }
+        Ok(())
+    })();
+    results.push(("CLI サブコマンド連携 (panes/spaces/theme)", case13));
+
+    if app.mux_addr.is_some() {
+        // Mux 専用 Case A: ペイン間・他タブ間ブロードキャスト通信
+        println!(
+            "[e2e:{mode_label}] [mux-only 1/2] testing cross-tab/pane broadcast (SendKeys broadcast=true)..."
+        );
+        let case_bcast = (|| -> Result<(), String> {
+            let bcast_marker = "__MUX_BCAST_OK__";
+            let r = app.send_action(&MuxRequest::SendKeys {
+                pane_id: None,
+                text: format!("echo {bcast_marker}\r"),
+                broadcast: true,
+            })?;
+            expect_ok_or_state(r, "SendKeys broadcast")?;
+
+            let mut targets = vec![initial_pane];
+            if let Some(tp) = tab_pane_opt {
+                targets.push(tp);
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            for pid in targets {
+                loop {
+                    match app.send_action(&MuxRequest::CapturePane { pane_id: pid })? {
+                        MuxResponse::Captured { text, .. } => {
+                            if text.contains(bcast_marker) {
+                                break;
+                            }
+                            if Instant::now() >= deadline {
+                                return Err(format!(
+                                    "pane {pid} did not receive broadcast `{bcast_marker}`"
+                                ));
+                            }
+                        }
+                        other => return Err(format!("unexpected CapturePane response: {other:?}")),
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            Ok(())
+        })();
+        results.push(("ペイン・他タブ間ブロードキャスト通信 (mux)", case_bcast));
+
+        // Mux 専用 Case B: GUI 切断 -> 再アタッチ時のセッション永続化
+        println!(
+            "[e2e:{mode_label}] [mux-only 2/2] testing GUI disconnect & re-attach session persistence..."
+        );
+        let case_persist = (|| -> Result<(), String> {
+            let persist_marker = "__MUX_PERSIST_ALIVE__";
+            let r = app.send_action(&MuxRequest::SendKeys {
+                pane_id: Some(initial_pane),
+                text: format!("export E2E_MUX_ENV={persist_marker}\r"),
+                broadcast: false,
+            })?;
+            expect_ok_or_state(r, "SendKeys export")?;
+            std::thread::sleep(Duration::from_millis(200));
+
+            app.restart_gui_only()?;
+
+            let r2 = app.send_action(&MuxRequest::SendKeys {
+                pane_id: Some(initial_pane),
+                text: "echo $E2E_MUX_ENV\r".to_string(),
+                broadcast: false,
+            })?;
+            expect_ok_or_state(r2, "SendKeys echo after reattach")?;
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match app.send_action(&MuxRequest::CapturePane {
+                    pane_id: initial_pane,
+                })? {
+                    MuxResponse::Captured { text, .. } => {
+                        if text.lines().any(|l| l.trim() == persist_marker) {
+                            return Ok(());
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(format!(
+                                "persisted env `{persist_marker}` missing after GUI re-attach:\n{text}"
+                            ));
+                        }
+                    }
+                    other => return Err(format!("unexpected CapturePane response: {other:?}")),
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })();
+        results.push((
+            "GUI 切断・再アタッチ後のセッション永続化 (mux)",
+            case_persist,
+        ));
+
+        // Mux 専用 Case C: サーバー側リサイズ / スクロール / プロンプトジャンプ同期
+        println!(
+            "[e2e:{mode_label}] [mux-only 3/3] testing server-side ResizePane / ScrollPane / JumpToPrompt / ResetScroll..."
+        );
+        let case_srv_ops = (|| -> Result<(), String> {
+            for req in [
+                MuxRequest::ResizePane {
+                    pane_id: initial_pane,
+                    cols: 80,
+                    rows: 24,
+                },
+                MuxRequest::ScrollPane {
+                    pane_id: initial_pane,
+                    delta: 2,
+                },
+                MuxRequest::JumpToPrompt {
+                    pane_id: initial_pane,
+                    delta: -1,
+                },
+                MuxRequest::ResetScroll {
+                    pane_id: initial_pane,
+                },
+            ] {
+                let r = app.send_action(&req)?;
+                expect_ok_or_state(r, "mux server op")?;
+            }
+            Ok(())
+        })();
+        results.push((
+            "サーバー側リサイズ・スクロール・プロンプト移動 (mux)",
+            case_srv_ops,
+        ));
+    }
+
+    // Case 14: タブ / ペイン終了 & 右ドロワープラグイン稼働後のプロセス生存確認
     println!(
-        "[e2e:{mode_label}] [11/11] closing extra panes via `exit` & ClosePane, then verifying process health..."
+        "[e2e:{mode_label}] [14/14] closing extra panes via `exit` & ClosePane, then verifying process health..."
     );
     let case11 = (|| -> Result<(), String> {
         if let Some(pid) = tab_pane_opt {
@@ -664,7 +904,7 @@ fn run_e2e_suite(
             Err(e) => Err(format!("try_wait failed: {e}")),
         }
     })();
-    results.push(("タブ / ペイン終了 & プロセス生存確認", case11));
+    results.push(("タブ / ペイン終了 & 右ドロワー稼働確認", case11));
 
     results
 }

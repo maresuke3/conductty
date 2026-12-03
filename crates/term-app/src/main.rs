@@ -2076,18 +2076,13 @@ impl App {
 
     fn save_session(&self) {
         if let Some(path) = session_file_path() {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
             let names: Vec<String> = self
                 .manager
                 .workspaces
                 .iter()
                 .map(|w| w.name.clone())
                 .collect();
-            if let Ok(json) = serde_json::to_string_pretty(&names) {
-                let _ = std::fs::write(path, json);
-            }
+            save_session_names(&path, &names);
         }
     }
 
@@ -10277,6 +10272,15 @@ fn draw_box_drawing(painter: &egui::Painter, ch: char, rect: Rect, color: Color3
     true
 }
 
+fn save_session_names(path: &std::path::Path, names: &[String]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(names) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
 fn session_file_path() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     if let Ok(appdata) = std::env::var("APPDATA") {
@@ -12121,5 +12125,31 @@ mod tests {
         assert_eq!(visible_after.len(), 1);
         assert_eq!(visible_after[0].0, p1);
         assert_eq!(visible_after[0].1.width, area.width);
+    }
+
+    #[test]
+    fn session_names_roundtrip_and_left_drawer_collapsed_area() {
+        let dir = std::env::temp_dir().join(format!("conductty-sess-test-{}", std::process::id()));
+        let path = dir.join("session.json");
+        let names = vec!["Master Space".to_string(), "Dev 1".to_string()];
+        save_session_names(&path, &names);
+        let raw = std::fs::read_to_string(&path).expect("read saved session");
+        let parsed: Vec<String> = serde_json::from_str(&raw).expect("parse saved session");
+        assert_eq!(parsed, names);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let collapsed = compute_terminal_area(
+            1280.0,
+            720.0,
+            LeftDrawerMode::Collapsed,
+            false,
+            false,
+            false,
+            1,
+            true,
+            true,
+        );
+        assert_eq!(collapsed.x, LEFT_RAIL_WIDTH);
+        assert_eq!(collapsed.width, 1280.0 - LEFT_RAIL_WIDTH);
     }
 }
