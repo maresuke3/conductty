@@ -11,12 +11,11 @@ mod linux;
 #[cfg(target_os = "windows")]
 mod windows;
 
-#[allow(unused_variables)]
+#[cfg(target_os = "macos")]
 pub fn init<F>(on_click: F)
 where
     F: Fn(PaneId) + Send + Sync + 'static,
 {
-    #[cfg(target_os = "macos")]
     macos::init(on_click);
 }
 

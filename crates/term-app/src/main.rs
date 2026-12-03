@@ -3933,10 +3933,13 @@ impl ApplicationHandler<UserEvent> for App {
             self.trigger_agent_usage_refresh();
             self.start_ipc_server();
             self.sync_quick_terminal_hotkey();
-            let notify_proxy = self.proxy.clone();
-            notify::init(move |pane_id| {
-                let _ = notify_proxy.send_event(UserEvent::NotificationClicked(pane_id));
-            });
+            #[cfg(target_os = "macos")]
+            {
+                let notify_proxy = self.proxy.clone();
+                notify::init(move |pane_id| {
+                    let _ = notify_proxy.send_event(UserEvent::NotificationClicked(pane_id));
+                });
+            }
         }
 
         if self.config.features.multiplexer_mode {
