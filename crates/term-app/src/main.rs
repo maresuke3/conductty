@@ -1561,6 +1561,10 @@ impl App {
                 self.manager.rename_pane(pane_id, name);
                 MuxResponse::Ok { delivered_to: 1 }
             }
+            MuxRequest::ToggleZoom => {
+                self.manager.active_tab_mut().toggle_zoom();
+                MuxResponse::Ok { delivered_to: 1 }
+            }
             MuxRequest::SendKeys {
                 pane_id,
                 text,
@@ -2609,15 +2613,16 @@ impl App {
 
     fn jump_to_pane(&mut self, ws_idx: usize, tab_idx: usize, pane_id: PaneId) {
         if self.config.features.multiplexer_mode {
-            self.send_mux_action(MuxRequest::SwitchWorkspace { idx: ws_idx });
-            self.send_mux_action(MuxRequest::SwitchTab { idx: tab_idx });
+            // FocusPane が server 側で workspace/tab/focused_pane を一括更新するため、
+            // SwitchWorkspace/SwitchTab を先に送って古い focused_pane の MuxDelta を誘発しない
             self.send_mux_action(MuxRequest::FocusPane { pane_id });
         } else {
             self.manager.switch_workspace(ws_idx);
             self.manager.switch_tab(tab_idx);
             self.manager.active_tab_mut().focused_pane = pane_id;
+            self.sync_visible_pane_sizes();
         }
-        self.left_drawer_selected_idx = ws_idx;
+        self.left_drawer_selected_idx = self.manager.active_workspace;
     }
 
     fn run_palette_command(&mut self, command: PaletteCommand) {
@@ -12075,5 +12080,46 @@ mod tests {
         );
         assert!(tiny.width >= 100.0);
         assert!(tiny.height >= 80.0);
+    }
+
+    #[test]
+    fn go_to_lists_and_jumps_to_hidden_pane_while_zoomed() {
+        let mut manager = WorkspaceManager::new(1);
+        let p1 = 1;
+        let p2 = 2;
+        manager
+            .active_tab_mut()
+            .split_focused(p2, SplitDirection::Horizontal);
+        manager.active_tab_mut().toggle_zoom();
+        assert!(manager.active_tab().zoomed);
+        assert_eq!(manager.active_tab().focused_pane, p2);
+
+        let area = CoreRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1200.0,
+            height: 800.0,
+        };
+        let visible_before = manager.active_tab().visible_rects(area);
+        assert_eq!(visible_before.len(), 1);
+        assert_eq!(visible_before[0].0, p2);
+        assert_eq!(visible_before[0].1.width, area.width);
+
+        // ズーム中でも go_to は全ペインを列挙し、隠れている p1 へ移動できる
+        let items = filtered_go_to_items(&manager, "");
+        let target = items
+            .iter()
+            .find(|item| item.pane_id == p1)
+            .expect("hidden pane p1 should be listed in go_to while zoomed");
+        manager.switch_workspace(target.ws_idx);
+        manager.switch_tab(target.tab_idx);
+        manager.active_tab_mut().focused_pane = target.pane_id;
+
+        assert!(manager.active_tab().zoomed);
+        assert_eq!(manager.active_tab().focused_pane, p1);
+        let visible_after = manager.active_tab().visible_rects(area);
+        assert_eq!(visible_after.len(), 1);
+        assert_eq!(visible_after[0].0, p1);
+        assert_eq!(visible_after[0].1.width, area.width);
     }
 }

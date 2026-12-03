@@ -368,7 +368,7 @@ fn run_e2e_suite(
     results.push(("ペイン左右・上下分割", case4));
 
     // Case 5: ペインフォーカス切替 & リネーム
-    println!("[e2e:{mode_label}] [5/9] testing FocusPane & RenamePane...");
+    println!("[e2e:{mode_label}] [5/12] testing FocusPane & RenamePane...");
     let case5 = (|| -> Result<(), String> {
         let target = split_right_pane.unwrap_or(initial_pane);
         let r1 = app.send_action(&MuxRequest::FocusPane { pane_id: target })?;
@@ -396,6 +396,60 @@ fn run_e2e_suite(
         }
     })();
     results.push(("ペインフォーカス切替 & リネーム", case5));
+
+    // Case 5.5 (6): ズーム中のペイン移動 (ToggleZoom + FocusPane + 入力確認)
+    println!("[e2e:{mode_label}] [6/12] testing pane jump while zoomed...");
+    let case_zoom = (|| -> Result<(), String> {
+        let target = split_down_pane.unwrap_or(initial_pane);
+        let z1 = app.send_action(&MuxRequest::ToggleZoom)?;
+        expect_ok_or_state(z1, "ToggleZoom(on)")?;
+        let f = app.send_action(&MuxRequest::FocusPane { pane_id: target })?;
+        expect_ok_or_state(f, "FocusPane(while zoomed)")?;
+
+        match app.send_action(&MuxRequest::ListPanes)? {
+            MuxResponse::Panes { panes } => {
+                let found = panes
+                    .iter()
+                    .find(|p| p.pane_id == target)
+                    .ok_or_else(|| format!("pane {target} missing"))?;
+                if !found.focused {
+                    return Err(format!("pane {target} was not focused while zoomed"));
+                }
+            }
+            other => return Err(format!("unexpected ListPanes response: {other:?}")),
+        }
+
+        let zoom_marker = "__ZOOM_JUMP_OK__";
+        let s = app.send_action(&MuxRequest::SendKeys {
+            pane_id: None,
+            text: format!("echo {zoom_marker}\r"),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(s, "SendKeys while zoomed")?;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match app.send_action(&MuxRequest::CapturePane { pane_id: target })? {
+                MuxResponse::Captured { text, .. } => {
+                    if text.contains(zoom_marker) {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out waiting for `{zoom_marker}` on pane {target} while zoomed"
+                        ));
+                    }
+                }
+                other => return Err(format!("unexpected CapturePane response: {other:?}")),
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let z2 = app.send_action(&MuxRequest::ToggleZoom)?;
+        expect_ok_or_state(z2, "ToggleZoom(off)")?;
+        Ok(())
+    })();
+    results.push(("ズーム中のペイン移動 (ToggleZoom + FocusPane)", case_zoom));
 
     // Case 6: 新規タブ作成 & タブリネーム
     println!("[e2e:{mode_label}] [6/9] creating new tab and renaming it...");
