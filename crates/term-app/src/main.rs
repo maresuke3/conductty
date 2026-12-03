@@ -62,6 +62,7 @@ const LEFT_DRAWER_WIDTH: f32 = 240.0;
 const LEFT_RAIL_WIDTH: f32 = 32.0;
 const RIGHT_RAIL_WIDTH: f32 = 32.0;
 const TAB_BAR_HEIGHT: f32 = 32.0;
+const MACOS_TITLEBAR_HEIGHT: f32 = 28.0;
 const RIGHT_DRAWER_WIDTH: f32 = 340.0;
 const RIGHT_BROWSER_WIDTH: f32 = 560.0;
 const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
@@ -584,6 +585,57 @@ struct App {
     last_agent_grid_gen: HashMap<PaneId, u64>,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn compute_terminal_area(
+    w: f32,
+    h: f32,
+    left_drawer_mode: LeftDrawerMode,
+    right_drawer_open: bool,
+    right_panel_wide: bool,
+    right_toggle_enabled: bool,
+    tab_count: usize,
+    is_macos_non_fullscreen: bool,
+) -> CoreRect {
+    let left_w = match left_drawer_mode {
+        LeftDrawerMode::Always => LEFT_DRAWER_WIDTH.min(w * 0.30),
+        LeftDrawerMode::Collapsed => LEFT_RAIL_WIDTH,
+        LeftDrawerMode::Hidden => 0.0,
+    };
+
+    let right_w = if right_drawer_open {
+        if right_panel_wide {
+            RIGHT_BROWSER_WIDTH.min(w * 0.55)
+        } else {
+            RIGHT_DRAWER_WIDTH.min(w * 0.45)
+        }
+    } else if right_toggle_enabled {
+        RIGHT_RAIL_WIDTH
+    } else {
+        0.0
+    };
+
+    let macos_titlebar_h = if is_macos_non_fullscreen {
+        MACOS_TITLEBAR_HEIGHT
+    } else {
+        0.0
+    };
+    let top_y = macos_titlebar_h
+        + if tab_count > 1 {
+            TAB_BAR_HEIGHT
+        } else if right_toggle_enabled {
+            RIGHT_RAIL_WIDTH
+        } else {
+            0.0
+        };
+
+    CoreRect {
+        x: left_w,
+        y: top_y,
+        width: (w - left_w - right_w).max(100.0),
+        height: (h - top_y).max(80.0),
+    }
+}
+
 impl App {
     fn terminal_area(&self) -> CoreRect {
         if let Some(area) = self.last_terminal_area {
@@ -600,42 +652,25 @@ impl App {
             (1200.0, 800.0)
         };
 
-        let left_w = match self.left_drawer_mode {
-            LeftDrawerMode::Always => LEFT_DRAWER_WIDTH.min(w * 0.30),
-            LeftDrawerMode::Collapsed => LEFT_RAIL_WIDTH,
-            LeftDrawerMode::Hidden => 0.0,
-        };
+        let right_panel_wide = self.browser.is_some() || self.drawer_preview_item.is_some();
+        let right_toggle_enabled =
+            self.config.features.right_drawer && self.config.features.right_drawer_toggle_button;
+        let is_macos_non_fullscreen = cfg!(target_os = "macos")
+            && self
+                .window
+                .as_ref()
+                .is_none_or(|win| win.fullscreen().is_none());
 
-        let right_w = if self.right_drawer_open {
-            if self.browser.is_some() || self.drawer_preview_item.is_some() {
-                RIGHT_BROWSER_WIDTH.min(w * 0.55)
-            } else {
-                RIGHT_DRAWER_WIDTH.min(w * 0.45)
-            }
-        } else if self.config.features.right_drawer
-            && self.config.features.right_drawer_toggle_button
-        {
-            RIGHT_RAIL_WIDTH
-        } else {
-            0.0
-        };
-
-        let top_y = if self.manager.active_workspace().tabs.len() > 1 {
-            TAB_BAR_HEIGHT
-        } else if self.config.features.right_drawer
-            && self.config.features.right_drawer_toggle_button
-        {
-            RIGHT_RAIL_WIDTH
-        } else {
-            0.0
-        };
-
-        CoreRect {
-            x: left_w,
-            y: top_y,
-            width: (w - left_w - right_w).max(100.0),
-            height: (h - top_y).max(80.0),
-        }
+        compute_terminal_area(
+            w,
+            h,
+            self.left_drawer_mode,
+            self.right_drawer_open,
+            right_panel_wide,
+            right_toggle_enabled,
+            self.manager.active_workspace().tabs.len(),
+            is_macos_non_fullscreen,
+        )
     }
 
     fn grid_size_for_rect(&self, rect: CoreRect) -> (usize, usize) {
@@ -3768,6 +3803,14 @@ impl ApplicationHandler<UserEvent> for App {
                 use winit::platform::windows::WindowAttributesExtWindows;
                 attrs = attrs.with_no_redirection_bitmap(true);
             }
+            #[cfg(target_os = "macos")]
+            {
+                use winit::platform::macos::WindowAttributesExtMacOS;
+                attrs = attrs
+                    .with_titlebar_transparent(true)
+                    .with_fullsize_content_view(true)
+                    .with_title_hidden(true);
+            }
             let window = Arc::new(
                 event_loop
                     .create_window(attrs)
@@ -5132,8 +5175,47 @@ impl ApplicationHandler<UserEvent> for App {
                 let mut ime_cursor_rect: Option<Rect> = None;
                 let theme = self.theme;
                 let pal = UiPalette::new(&theme);
+                let show_macos_titlebar =
+                    cfg!(target_os = "macos") && window.fullscreen().is_none();
+                let window_title = window.title();
+                let mut titlebar_drag_started = false;
+                let mut titlebar_toggle_maximize = false;
 
                 let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
+                    if show_macos_titlebar {
+                        egui::Panel::top("conductty_macos_titlebar")
+                            .exact_size(MACOS_TITLEBAR_HEIGHT)
+                            .frame(
+                                egui::Frame::new()
+                                    .fill(panel_color(theme.drawer_bg, ui_opacity)),
+                            )
+                            .show(ui, |ui| {
+                                let rect = ui.max_rect();
+                                let resp = ui.interact(
+                                    rect,
+                                    ui.scope_id().with("macos_titlebar_drag"),
+                                    egui::Sense::click_and_drag(),
+                                );
+                                if resp.drag_started() {
+                                    titlebar_drag_started = true;
+                                }
+                                if resp.double_clicked() {
+                                    titlebar_toggle_maximize = true;
+                                }
+                                let title_text = if window_title.is_empty() {
+                                    "conductty"
+                                } else {
+                                    window_title.as_str()
+                                };
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    title_text,
+                                    egui::FontId::proportional(12.5),
+                                    pal.muted,
+                                );
+                            });
+                    }
                     match left_drawer_mode {
                         LeftDrawerMode::Always => {
                         egui::Panel::left("conductty_left_drawer")
@@ -7412,6 +7494,12 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 });
 
+                if titlebar_drag_started {
+                    let _ = window.drag_window();
+                }
+                if titlebar_toggle_maximize {
+                    window.set_maximized(!window.is_maximized());
+                }
                 self.cell_size = computed_cell_size;
                 if let Some(actual_area) = computed_terminal_area {
                     self.last_terminal_area = Some(actual_area);
@@ -11178,5 +11266,51 @@ mod tests {
         );
         assert_eq!(parse_calendar_time_range("All day · Holiday"), None);
         assert_eq!(parse_calendar_time_range(""), None);
+    }
+
+    #[test]
+    fn terminal_area_respects_titlebar_tabs_and_drawers() {
+        let r = compute_terminal_area(
+            1280.0,
+            720.0,
+            LeftDrawerMode::Always,
+            true,
+            false,
+            true,
+            2,
+            true,
+        );
+        assert_eq!(r.x, LEFT_DRAWER_WIDTH);
+        assert_eq!(r.y, MACOS_TITLEBAR_HEIGHT + TAB_BAR_HEIGHT);
+        assert_eq!(r.width, 1280.0 - LEFT_DRAWER_WIDTH - RIGHT_DRAWER_WIDTH);
+        assert_eq!(r.height, 720.0 - (MACOS_TITLEBAR_HEIGHT + TAB_BAR_HEIGHT));
+
+        let full = compute_terminal_area(
+            1280.0,
+            720.0,
+            LeftDrawerMode::Hidden,
+            false,
+            false,
+            false,
+            1,
+            false,
+        );
+        assert_eq!(full.x, 0.0);
+        assert_eq!(full.y, 0.0);
+        assert_eq!(full.width, 1280.0);
+        assert_eq!(full.height, 720.0);
+
+        let tiny = compute_terminal_area(
+            120.0,
+            90.0,
+            LeftDrawerMode::Always,
+            true,
+            true,
+            true,
+            3,
+            true,
+        );
+        assert!(tiny.width >= 100.0);
+        assert!(tiny.height >= 80.0);
     }
 }
