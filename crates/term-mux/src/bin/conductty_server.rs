@@ -10,8 +10,8 @@ use term_core::grid::{GridSnapshot, TerminalGrid};
 use term_core::layout::{PaneId, WorkspaceManager};
 use term_core::pty::PtySession;
 use term_mux::{
-    AgentInfo, DEFAULT_MUX_SERVER_ADDR, MAX_IPC_REQUEST_BYTES, MUX_PROTOCOL_VERSION, MuxRequest,
-    MuxResponse, PaneInfo, SpaceInfo, SpawnKind, parse_authenticated_request, read_bounded_line,
+    AgentInfo, MAX_IPC_REQUEST_BYTES, MUX_PROTOCOL_VERSION, MuxRequest, MuxResponse, PaneInfo,
+    SpaceInfo, SpawnKind, mux_server_addr, parse_authenticated_request, read_bounded_line,
     read_or_create_ipc_token, split_dir_for_spawn,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -632,11 +632,12 @@ async fn main() {
     let config = AppConfig::load();
     let ipc_token = Arc::new(read_or_create_ipc_token().expect("failed to init IPC token"));
     let state = Arc::new(Mutex::new(ServerState::new(config)));
-    let listener = TcpListener::bind(DEFAULT_MUX_SERVER_ADDR)
+    let mux_addr = mux_server_addr();
+    let listener = TcpListener::bind(&mux_addr)
         .await
         .expect("failed to bind conductty-server");
 
-    eprintln!("[conductty-server] listening on {DEFAULT_MUX_SERVER_ADDR}");
+    eprintln!("[conductty-server] listening on {mux_addr}");
 
     loop {
         let Ok((stream, _)) = listener.accept().await else {

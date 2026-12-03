@@ -8,6 +8,24 @@ use tokio::net::TcpStream;
 
 pub const DEFAULT_IPC_ADDR: &str = "127.0.0.1:47321";
 pub const DEFAULT_MUX_SERVER_ADDR: &str = "127.0.0.1:47322";
+
+/// GUI IPC サーバーの待ち受け・接続先アドレス（`CONDUCTTY_IPC_ADDR` でテスト用に上書き可能）
+pub fn ipc_addr() -> String {
+    std::env::var("CONDUCTTY_IPC_ADDR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_IPC_ADDR.to_string())
+}
+
+/// マルチプレクササーバーの待ち受け・接続先アドレス（`CONDUCTTY_MUX_ADDR` でテスト用に上書き可能）
+pub fn mux_server_addr() -> String {
+    std::env::var("CONDUCTTY_MUX_ADDR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_MUX_SERVER_ADDR.to_string())
+}
 /// conductty-server とアプリでやり取りするデータの版。GridSnapshot などの形を変えたら上げる
 /// 3: セルの色を番号・既定色のまま送るようにした
 /// 4: PollUpdates / Delta による差分ロングポーリングを追加

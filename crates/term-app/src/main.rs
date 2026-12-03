@@ -43,10 +43,9 @@ use term_drawer::{
     format_item_for_pane, invoke_plugin_action, validate_http_url,
 };
 use term_mux::{
-    AgentInfo, DEFAULT_IPC_ADDR, DEFAULT_MUX_SERVER_ADDR, MAX_IPC_REQUEST_BYTES,
-    MUX_PROTOCOL_VERSION, MuxRequest, MuxResponse, PaneInfo, SpaceInfo, SpawnKind,
-    parse_authenticated_request, read_bounded_line, read_or_create_ipc_token, send_request,
-    split_dir_for_spawn,
+    AgentInfo, MAX_IPC_REQUEST_BYTES, MUX_PROTOCOL_VERSION, MuxRequest, MuxResponse, PaneInfo,
+    SpaceInfo, SpawnKind, ipc_addr, mux_server_addr, parse_authenticated_request,
+    read_bounded_line, read_or_create_ipc_token, send_request, split_dir_for_spawn,
 };
 use term_render::{DrawGlyphCell, GlyphStr, TermTextRenderer, bg_from_rgb};
 use winit::application::ApplicationHandler;
@@ -1304,7 +1303,8 @@ impl App {
                 return;
             };
             let ipc_token = Arc::new(ipc_token);
-            let Ok(listener) = TcpListener::bind(DEFAULT_IPC_ADDR).await else {
+            let bind_addr = ipc_addr();
+            let Ok(listener) = TcpListener::bind(&bind_addr).await else {
                 return;
             };
             loop {
@@ -1992,7 +1992,7 @@ impl App {
                     normalized.into_bytes()
                 };
                 let _ = self.rt.block_on(send_request(
-                    DEFAULT_MUX_SERVER_ADDR,
+                    &mux_server_addr(),
                     &MuxRequest::ResetScroll { pane_id: focused },
                 ));
                 self.write_pane_bytes(focused, payload);
@@ -2289,7 +2289,7 @@ impl App {
         }
         if self.config.features.multiplexer_mode {
             let _ = self.rt.block_on(send_request(
-                DEFAULT_MUX_SERVER_ADDR,
+                &mux_server_addr(),
                 &MuxRequest::WriteBytes { pane_id, bytes },
             ));
         } else if let Some(pane) = self.panes.get_mut(&pane_id) {
@@ -2382,7 +2382,7 @@ impl App {
             };
             let _ = self
                 .rt
-                .block_on(send_request(DEFAULT_MUX_SERVER_ADDR, &req));
+                .block_on(send_request(&mux_server_addr(), &req));
             return;
         }
         for pane in self.panes.values() {
@@ -2393,10 +2393,11 @@ impl App {
     }
 
     fn ensure_mux_server_and_attach(&mut self) {
+        let mux_addr = mux_server_addr();
         // 起動したまま残った古い server とは画面のデータの形が違うため、つながずに案内を出す
         match self
             .rt
-            .block_on(send_request(DEFAULT_MUX_SERVER_ADDR, &MuxRequest::Hello))
+            .block_on(send_request(&mux_addr, &MuxRequest::Hello))
         {
             Ok(MuxResponse::Hello { protocol }) if protocol == MUX_PROTOCOL_VERSION => {}
             Ok(resp) => {
@@ -2417,7 +2418,7 @@ impl App {
         }
         if let Ok(MuxResponse::State { manager, snapshots }) = self
             .rt
-            .block_on(send_request(DEFAULT_MUX_SERVER_ADDR, &MuxRequest::Attach))
+            .block_on(send_request(&mux_addr, &MuxRequest::Attach))
         {
             self.manager = manager;
             self.mux_snapshots = snapshots.into_iter().collect();
@@ -2449,7 +2450,7 @@ impl App {
                         std::thread::sleep(std::time::Duration::from_millis(100));
                         if let Ok(MuxResponse::State { manager, snapshots }) = self
                             .rt
-                            .block_on(send_request(DEFAULT_MUX_SERVER_ADDR, &MuxRequest::Attach))
+                            .block_on(send_request(&mux_addr, &MuxRequest::Attach))
                         {
                             self.manager = manager;
                             self.mux_snapshots = snapshots.into_iter().collect();
@@ -2466,6 +2467,7 @@ impl App {
 
         // バックグラウンドでサーバーの変更差分をロングポーリング同期（変化がない間は再描画しない）
         let proxy = self.proxy.clone();
+        let mux_addr = mux_server_addr();
         self.rt.spawn(async move {
             let mut logged_err = false;
             let mut layout_seq: u64 = 0;
@@ -2475,7 +2477,7 @@ impl App {
                 if use_legacy_poll {
                     tokio::time::sleep(std::time::Duration::from_millis(33)).await;
                     if let Ok(MuxResponse::State { manager, snapshots }) =
-                        send_request(DEFAULT_MUX_SERVER_ADDR, &MuxRequest::PollSnapshots).await
+                        send_request(&mux_addr, &MuxRequest::PollSnapshots).await
                     {
                         let changed = snapshots.iter().any(|(id, s)| {
                             pane_gens.get(id).copied() != Some(s.generation)
@@ -2498,7 +2500,7 @@ impl App {
                     layout_seq,
                     pane_gens: pane_gens.iter().map(|(&k, &v)| (k, v)).collect(),
                 };
-                match send_request(DEFAULT_MUX_SERVER_ADDR, &req).await {
+                match send_request(&mux_addr, &req).await {
                     Ok(MuxResponse::Delta {
                         layout_seq: new_seq,
                         manager,
@@ -2553,7 +2555,7 @@ impl App {
     fn send_mux_action(&mut self, req: MuxRequest) {
         if let Ok(MuxResponse::State { manager, snapshots }) = self
             .rt
-            .block_on(send_request(DEFAULT_MUX_SERVER_ADDR, &req))
+            .block_on(send_request(&mux_server_addr(), &req))
         {
             self.manager = manager;
             self.mux_snapshots = snapshots.into_iter().collect();
@@ -4855,12 +4857,13 @@ impl ApplicationHandler<UserEvent> for App {
                                 }
                                 let _ = pane.pty.write_bytes(&bytes);
                             } else if self.config.features.multiplexer_mode {
+                                let mux_addr = mux_server_addr();
                                 let _ = self.rt.block_on(send_request(
-                                    DEFAULT_MUX_SERVER_ADDR,
+                                    &mux_addr,
                                     &MuxRequest::ResetScroll { pane_id: focused },
                                 ));
                                 let _ = self.rt.block_on(send_request(
-                                    DEFAULT_MUX_SERVER_ADDR,
+                                    &mux_addr,
                                     &MuxRequest::WriteBytes {
                                         pane_id: focused,
                                         bytes,
@@ -10271,10 +10274,16 @@ fn send_ipc_with_wsl_fallback(
     req: &MuxRequest,
     rt: &tokio::runtime::Runtime,
 ) -> Result<MuxResponse, String> {
-    if let Ok(resp) = rt.block_on(send_request(DEFAULT_MUX_SERVER_ADDR, req)) {
+    if std::env::var_os("CONDUCTTY_MUX_ADDR").is_some() {
+        return rt.block_on(send_request(&mux_server_addr(), req));
+    }
+    if std::env::var_os("CONDUCTTY_IPC_ADDR").is_some() {
+        return rt.block_on(send_request(&ipc_addr(), req));
+    }
+    if let Ok(resp) = rt.block_on(send_request(&mux_server_addr(), req)) {
         return Ok(resp);
     }
-    match rt.block_on(send_request(DEFAULT_IPC_ADDR, req)) {
+    match rt.block_on(send_request(&ipc_addr(), req)) {
         Ok(resp) => Ok(resp),
         Err(err) if cfg!(target_os = "linux") && std::env::var_os("WSL_DISTRO_NAME").is_some() => {
             // WSL2 上で Windows 版 conductty.exe が動いている場合、PATH 上の Windows 側バイナリへフォワードする
@@ -10352,7 +10361,7 @@ fn run_theme_cli(args: &[String], rt: &tokio::runtime::Runtime) -> i32 {
             let req = MuxRequest::SetTheme {
                 theme: theme.to_string(),
             };
-            let _ = rt.block_on(send_request(DEFAULT_IPC_ADDR, &req));
+            let _ = rt.block_on(send_request(&ipc_addr(), &req));
         };
         match theme_picker::run(&current, &preview) {
             Ok(Some(selected)) => selected.to_string(),
@@ -10383,7 +10392,7 @@ fn run_theme_cli(args: &[String], rt: &tokio::runtime::Runtime) -> i32 {
     }
     // テーマは GUI 側で描画するため、mux サーバーを経由せず GUI の IPC に直接送る
     let req = MuxRequest::SetTheme { theme: canonical };
-    match rt.block_on(send_request(DEFAULT_IPC_ADDR, &req)) {
+    match rt.block_on(send_request(&ipc_addr(), &req)) {
         Ok(MuxResponse::Ok { .. }) => println!("applied to running conductty"),
         Ok(MuxResponse::Error { message }) => {
             eprintln!("warning: running conductty did not apply the theme: {message}")
