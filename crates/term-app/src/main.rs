@@ -2,8 +2,8 @@
 
 mod agent_usage;
 mod browser;
-mod macos_notify;
 mod markdown_html;
+mod notify;
 mod review;
 mod theme_picker;
 mod updater;
@@ -85,6 +85,7 @@ enum UserEvent {
     MuxDelta(Option<WorkspaceManager>, Vec<(PaneId, GridSnapshot)>),
     IpcRequest(MuxRequest, tokio::sync::oneshot::Sender<MuxResponse>),
     GlobalHotKey(u32),
+    #[cfg(target_os = "macos")]
     NotificationClicked(PaneId),
 }
 
@@ -2284,7 +2285,7 @@ impl App {
             return;
         }
         self.last_notification_at = Some(now);
-        show_desktop_notification(
+        notify::send(
             if title.is_empty() { "conductty" } else { title },
             body,
             pane_id,
@@ -3932,7 +3933,10 @@ impl ApplicationHandler<UserEvent> for App {
             self.trigger_agent_usage_refresh();
             self.start_ipc_server();
             self.sync_quick_terminal_hotkey();
-            macos_notify::init(self.proxy.clone());
+            let notify_proxy = self.proxy.clone();
+            notify::init(move |pane_id| {
+                let _ = notify_proxy.send_event(UserEvent::NotificationClicked(pane_id));
+            });
         }
 
         if self.config.features.multiplexer_mode {
@@ -4184,6 +4188,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
+            #[cfg(target_os = "macos")]
             UserEvent::NotificationClicked(pane_id) => {
                 if let Some((ws_idx, tab_idx)) = find_pane_location(&self.manager, pane_id) {
                     self.jump_to_pane(ws_idx, tab_idx, pane_id);
@@ -10353,8 +10358,7 @@ fn format_duration(d: std::time::Duration) -> String {
     }
 }
 
-/// デスクトップの通知を出す。アプリから来た文字は、命令として読まれないよう引数で渡す
-/// shortcut: Windows はトーストの通知の仕組みが要るので出さない。使う人が出てきたら足す
+#[cfg(any(target_os = "macos", test))]
 fn find_pane_location(manager: &WorkspaceManager, pane_id: PaneId) -> Option<(usize, usize)> {
     for (ws_idx, ws) in manager.workspaces.iter().enumerate() {
         for (tab_idx, tab) in ws.tabs.iter().enumerate() {
@@ -10364,65 +10368,6 @@ fn find_pane_location(manager: &WorkspaceManager, pane_id: PaneId) -> Option<(us
         }
     }
     None
-}
-
-fn show_desktop_notification(title: &str, body: &str, pane_id: Option<PaneId>) {
-    #[cfg(not(target_os = "macos"))]
-    let _ = pane_id;
-    #[cfg(target_os = "macos")]
-    {
-        if macos_notify::send(title, body, pane_id) {
-            return;
-        }
-        // `.app` バンドル外 (target/debug 単体実行時) は UNUserNotificationCenter が使えないためフォールバック
-        let _ = Command::new("osascript")
-            .args([
-                "-e",
-                "on run argv",
-                "-e",
-                "display notification (item 2 of argv) with title (item 1 of argv)",
-                "-e",
-                "end run",
-                "--",
-                title,
-                body,
-            ])
-            .spawn();
-    }
-    #[cfg(target_os = "linux")]
-    let _ = Command::new("notify-send")
-        .args(["--", title, body])
-        .spawn();
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let script = r#"
-[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
-[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null
-$t = [System.Security.SecurityElement]::Escape($env:CONDUCTTY_NOTIFY_TITLE)
-$b = [System.Security.SecurityElement]::Escape($env:CONDUCTTY_NOTIFY_BODY)
-$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-$xml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$t</text><text>$b</text></binding></visual></toast>")
-$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show($toast)
-"#;
-        let _ = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                script,
-            ])
-            .env("CONDUCTTY_NOTIFY_TITLE", title)
-            .env("CONDUCTTY_NOTIFY_BODY", body)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    let _ = (title, body);
 }
 
 fn play_notification_sound() {
