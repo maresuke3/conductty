@@ -14,6 +14,10 @@ Ghostty 互換の操作感に加え、**左Drawer（`Master Space` / Workspace �
 - **Kitty Graphics Protocol**: ターミナル上でのインライン画像表示に対応
 - **ホットリロード可能な設定**: `config.conductty`（TOML 形式、`include` 分割対応）を `Ctrl + Shift + R` で即時反映
 - **マルチプレクサ構成**: `term-mux` による `conductty-server` バイナリを同梱
+- **AI Agent 連携**: Claude Code / Codex / Gemini / Antigravity の状態を検出し、タブドット・タイトルバーバッジ・Ask/完了時の OS 通知に対応（macOS `.app` 版では通知クリックで対象ペインへ直接ジャンプ）
+- **コマンドパレット & コマンド完了通知**: `Cmd + Shift + P` / `Ctrl + Shift + P` でワークスペース・タブ・ペイン・テーマ・分割をあいまい検索＆実行、長時間コマンド（`OSC 133;C/D`）終了時のトースト／OS 通知に対応
+- **macOS カスタムタイトルバー統合**: `fullsize_content_view` によるタブバー統合と右端ステータスバッジ（`titlebar_tabs` / `titlebar_status_badges`）
+- **自己アップデート**: `conductty update` で GitHub Releases から更新（macOS はローカル自己署名証明書で自動再署名し、プライバシー権限を引き継ぎ）
 
 ---
 
@@ -46,6 +50,8 @@ Ghostty 互換の操作感に加え、**左Drawer（`Master Space` / Workspace �
 > ```bash
 > xattr -cr /Applications/Conductty.app
 > ```
+>
+> また、`conductty update` で更新する際はローカル自己署名証明書（`Conductty Local Signing`）で自動再署名されるため、Downloads / Desktop などの macOS プライバシー権限が維持されます（旧版からの初回移行時のみ `conductty update --re-sign` を 1 回実行してください）。
 
 ### ソースからビルド・起動
 
@@ -66,8 +72,11 @@ make build
 ### 開発用コマンド
 
 ```bash
-# テスト実行
+# ユニットテスト実行
 make test
+
+# 実アプリ起動 E2E テスト（multiplexer_mode OFF / ON 両方を検証）
+make e2e
 
 # 型・ビルドチェック
 make check
@@ -102,8 +111,9 @@ right_drawer_default_open = false
 embedded_browser = true
 kitty_graphics = true
 copy_on_select = true
-desktop_notifications = true  # アプリからの通知 (OSC 9 / 777) を出す
-bell = true                   # ベルで Dock のアイコンとタブの 🔔 で知らせる
+desktop_notifications = true        # アプリからの通知 (OSC 9 / 777) を出す
+agent_desktop_notifications = false # AI Agent の Ask / 完了時に OS 通知を出す
+bell = true                         # ベルで Dock のアイコンとタブの 🔔 で知らせる
 command_notify_after_secs = 5 # この秒数以上かかったコマンドの終了と終了コードを知らせる（OSC 133 が必要、0 で無効）
 titlebar_tabs = true          # macOS タイトルバーにタブを統合する
 titlebar_status_badges = true # macOS タイトルバー右端にステータスバッジを表示する
