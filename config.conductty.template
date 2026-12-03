@@ -120,6 +120,7 @@ go_to_prev = "k, up, ctrl+k, ctrl+p"
 go_to_select = "enter"
 go_to_close = "esc, q"
 go_to_filter = "/"
+# command_palette = "cmd+shift+p"  # 既定: macOS は cmd+shift+p、それ以外は ctrl+shift+p
 copy = "ctrl+shift+c"
 paste = "ctrl+v"
 reload_config = "ctrl+shift+r"

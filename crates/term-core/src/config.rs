@@ -224,6 +224,8 @@ pub struct KeybindsConfig {
     pub go_to_select: String,
     pub go_to_close: String,
     pub go_to_filter: String,
+    /// コマンドパレット（ワークスペース・タブ・ペイン・テーマ・各操作をあいまい検索して実行）
+    pub command_palette: String,
     pub copy: String,
     pub paste: String,
     pub reload_config: String,
@@ -416,6 +418,12 @@ impl Default for KeybindsConfig {
             go_to_select: "enter".to_string(),
             go_to_close: "esc, q".to_string(),
             go_to_filter: "/".to_string(),
+            command_palette: if cfg!(target_os = "macos") {
+                "cmd+shift+p"
+            } else {
+                "ctrl+shift+p"
+            }
+            .to_string(),
             copy: "ctrl+shift+c".to_string(),
             paste: "ctrl+v".to_string(),
             reload_config: "ctrl+shift+r".to_string(),

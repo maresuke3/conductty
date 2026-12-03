@@ -164,6 +164,7 @@ macos_option_as_alt = "left"
 | `Ctrl + Shift + H` | **ペイン操作モード (`PANE MODE`)** に入る | 下記の専用キーで連続操作 |
 | `Ctrl + Shift + Z` | 現在のペインをズーム / 解除 | `split_preserve_zoom` 対応 |
 | `Ctrl + Shift + Space` | **`go_to`** オーバーレイ表示 | 番号キー（`1`〜`9`）でペインへ即ジャンプ / `Esc` で解除 |
+| `Cmd + Shift + P`（macOS） / `Ctrl + Shift + P` | **コマンドパレット** | ワークスペース・タブ・ペイン・テーマ・分割などをあいまい検索して実行（`↑/↓` 選択 / `Enter` 実行 / `Esc` 閉じる） |
 | `Ctrl + t` | 新しいタブを作成 | 現在の Workspace に追加 |
 | `Ctrl + Shift + E` | **左Drawer操作モード** に入る | 折りたたまれている場合は展開 |
 | `Ctrl + Shift + G` | **右Drawer（GitHub）** を開いて操作モードに入る | — |

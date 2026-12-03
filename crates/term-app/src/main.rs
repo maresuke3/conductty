@@ -24,7 +24,7 @@ use global_hotkey::{
 use markdown_html::{markdown_contains_mermaid, render_markdown_to_html};
 use term_core::agent::{AgentStatus, PaneAgentState, detect_pane_agent, snapshot_visible_lines};
 use term_core::config::{
-    AppConfig, FloatingTerminalPosition, LeftDrawerMode, ResolvedTheme, find_theme,
+    AppConfig, FloatingTerminalPosition, LeftDrawerMode, ResolvedTheme, THEME_PRESETS, find_theme,
 };
 use term_core::grid::{
     Cell, CursorStyle, GridSnapshot, MouseTracking, TerminalGrid, TerminalModes, Underline,
@@ -492,6 +492,9 @@ struct App {
     go_to_filtering: bool,
     go_to_query: String,
     go_to_selected_idx: usize,
+    palette_open: bool,
+    palette_query: String,
+    palette_selected_idx: usize,
     floating_plugin_idx: Option<usize>,
     floating_plugin_snapshot: DrawerSnapshot,
     floating_plugin_filtering: bool,
@@ -568,6 +571,8 @@ struct App {
     last_notification_at: Option<std::time::Instant>,
     /// 最後に通知音を鳴らした時刻（連続鳴動を防ぐ）
     last_sound_at: Option<std::time::Instant>,
+    /// ペインごとに最後に出したエージェント通知の種類と時刻（状態が揺れても同じ通知を連発しない）
+    agent_notified_at: HashMap<PaneId, (AgentNotice, std::time::Instant)>,
     /// ペインごとにユーザーが最後にキー入力を送った時刻（入力直後の誤鳴動を防ぐ）
     last_user_input_at: HashMap<PaneId, std::time::Instant>,
     /// タスク完了後にまだ人間がフォーカスを当てていないペイン（フォーカスするまで DONE を維持）
@@ -2608,6 +2613,29 @@ impl App {
         self.left_drawer_selected_idx = ws_idx;
     }
 
+    fn run_palette_command(&mut self, command: PaletteCommand) {
+        self.palette_open = false;
+        self.palette_query.clear();
+        self.palette_selected_idx = 0;
+        match command {
+            PaletteCommand::Run(action) => self.handle_action(action),
+            PaletteCommand::Jump(ws_idx, tab_idx, pane_id) => {
+                self.jump_to_pane(ws_idx, tab_idx, pane_id)
+            }
+            PaletteCommand::Theme(name) => {
+                self.handle_ipc_request(MuxRequest::SetTheme {
+                    theme: name.to_string(),
+                });
+                // `conductty theme <name>` と同じく設定にも書き、Reload Config や再起動で戻らないようにする
+                let msg = match AppConfig::save_theme_to_config(name) {
+                    Ok(_) => format!("Theme: {name}"),
+                    Err(err) => format!("Theme applied but not saved: {err}"),
+                };
+                self.copy_toast = Some((msg, std::time::Instant::now()));
+            }
+        }
+    }
+
     fn jump_to_go_to_item(&mut self, item: &GoToItem) {
         self.jump_to_pane(item.ws_idx, item.tab_idx, item.pane_id);
         self.go_to_open = false;
@@ -2779,6 +2807,7 @@ impl App {
         self.last_agent_grid_gen.remove(&pane_id);
         self.last_user_input_at.remove(&pane_id);
         self.agent_unseen_done.remove(&pane_id);
+        self.agent_notified_at.remove(&pane_id);
         self.mux_last_sizes.remove(&pane_id);
         self.kitty_textures.retain(|(pid, _), _| *pid != pane_id);
     }
@@ -2797,13 +2826,15 @@ impl App {
         let now_ms = self.agent_scan_start.elapsed().as_millis() as u64;
         let grace_ms = term_core::agent::AGENT_RUNNING_GRACE.as_millis() as u64;
         let focused = self.manager.active_tab().focused_pane;
+        let active_ws = self.manager.active_workspace;
         let mut next_states = HashMap::new();
         let mut next_gens = HashMap::new();
         let mut should_ring = false;
+        let mut request_attention = false;
         let mut notify_msg: Option<(String, String)> = None;
 
-        for ws in &self.manager.workspaces {
-            for tab in &ws.tabs {
+        for (ws_idx, ws) in self.manager.workspaces.iter().enumerate() {
+            for (tab_idx, tab) in ws.tabs.iter().enumerate() {
                 for pane_id in tab.all_panes() {
                     let prev = self.agent_states.get(&pane_id);
                     let prev_gen = self.last_agent_grid_gen.get(&pane_id).copied();
@@ -2854,11 +2885,9 @@ impl App {
                         detect_pane_agent(&lines, snap.title.as_deref(), hash, now_ms, prev)
                     {
                         let watching = self.window_focused && pane_id == focused;
-                        let became_ask = detected.status == AgentStatus::Ask
-                            && prev.is_none_or(|p| p.status != AgentStatus::Ask);
-                        let became_finished = prev
-                            .is_some_and(|p| p.status == AgentStatus::Running)
-                            && matches!(detected.status, AgentStatus::Done | AgentStatus::Waiting);
+                        let notice = agent_notice(prev.map(|p| p.status), detected.status);
+                        let became_ask = notice == Some(AgentNotice::Ask);
+                        let became_finished = notice == Some(AgentNotice::Done);
 
                         if watching
                             || matches!(detected.status, AgentStatus::Running | AgentStatus::Ask)
@@ -2882,11 +2911,22 @@ impl App {
                             if self.config.features.bell {
                                 self.bell_pending.insert(pane_id);
                             }
-                            let title = if became_ask {
-                                format!("{} - Ask", detected.kind.label())
-                            } else {
-                                format!("{} - Done", detected.kind.label())
-                            };
+                            request_attention = true;
+                        }
+                        // OS 通知は見えていないペイン（裏のタブ・ワークスペース）か、ウィンドウを見ていないときだけ
+                        let in_view =
+                            self.window_focused && ws_idx == active_ws && tab_idx == ws.active_tab;
+                        if watching {
+                            // 見に来たら抑止を解き、次の Ask はすぐ知らせる
+                            self.agent_notified_at.remove(&pane_id);
+                        }
+                        let now = std::time::Instant::now();
+                        if let Some(kind) = notice
+                            && !in_view
+                            && agent_notice_due(self.agent_notified_at.get(&pane_id), kind, now)
+                        {
+                            self.agent_notified_at.insert(pane_id, (kind, now));
+                            let title = format!("{} - {kind:?}", detected.kind.label());
                             let body = if detected.summary.is_empty() {
                                 ws.name.clone()
                             } else {
@@ -2904,17 +2944,18 @@ impl App {
         if should_ring && self.config.features.bell_sound {
             self.play_bell_sound();
         }
-        if let Some((title, body)) = notify_msg {
-            if !self.window_focused
-                && self.config.features.bell
-                && let Some(window) = &self.window
-            {
-                window
-                    .request_user_attention(Some(winit::window::UserAttentionType::Informational));
-            }
-            if self.config.features.agent_desktop_notifications {
-                self.show_notification(&title, &body);
-            }
+        if request_attention
+            && !self.window_focused
+            && self.config.features.bell
+            && let Some(window) = &self.window
+        {
+            window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
+        if let Some((title, body)) = notify_msg
+            && self.config.features.desktop_notifications
+            && self.config.features.agent_desktop_notifications
+        {
+            self.show_notification(&title, &body);
         }
     }
 
@@ -3039,9 +3080,20 @@ impl App {
                     self.keybind_hints_scroll_offset = 0.0;
                 }
             }
+            Action::OpenCommandPalette => {
+                self.palette_open = !self.palette_open;
+                if self.palette_open {
+                    self.go_to_open = false;
+                    self.floating_plugin_idx = None;
+                    self.keybind_hints_open = false;
+                    self.palette_query.clear();
+                    self.palette_selected_idx = 0;
+                }
+            }
             Action::OpenGoTo => {
                 self.go_to_open = !self.go_to_open;
                 if self.go_to_open {
+                    self.palette_open = false;
                     self.floating_plugin_idx = None;
                     self.keybind_hints_open = false;
                     self.go_to_filtering = false;
@@ -4393,7 +4445,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.go_to_open || self.keybind_hints_open || self.floating_plugin_idx.is_some()
+                if self.go_to_open
+                    || self.palette_open
+                    || self.keybind_hints_open
+                    || self.floating_plugin_idx.is_some()
                 {
                     return;
                 }
@@ -4496,6 +4551,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.router.mode == InputMode::Normal
                     && !self.pane_mode_active
                     && !self.go_to_open
+                    && !self.palette_open
                 {
                     if text.is_empty() {
                         self.ime_preedit = None;
@@ -4554,6 +4610,12 @@ impl ApplicationHandler<UserEvent> for App {
                         if let Some(window) = &self.window {
                             window.request_redraw();
                         }
+                    }
+                } else if self.palette_open {
+                    self.palette_query.push_str(&text);
+                    self.palette_selected_idx = 0;
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
                     }
                 } else if self.go_to_open {
                     if self.go_to_filtering {
@@ -4627,6 +4689,67 @@ impl ApplicationHandler<UserEvent> for App {
                         .iter()
                         .any(|p| p.input_action.is_some())
                 {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                    return;
+                }
+
+                if self.palette_open {
+                    let items = filter_palette(palette_items(&self.manager), &self.palette_query);
+                    let core_ev = to_core_key_event(&event, self.modifiers);
+                    let toggle = core_ev.as_ref().is_some_and(|ev| {
+                        self.router
+                            .normal_bindings
+                            .iter()
+                            .any(|b| b.action == Action::OpenCommandPalette && b.matches(ev))
+                    });
+                    let len = items.len().max(1);
+                    // 矢印・Enter・Esc は go_to の設定によらず効かせ、Ctrl+N/P などの追加分は go_to の設定に従う
+                    let command = match &event.logical_key {
+                        Key::Named(NamedKey::ArrowDown) => Some(GoToCommand::Next),
+                        Key::Named(NamedKey::ArrowUp) => Some(GoToCommand::Prev),
+                        Key::Named(NamedKey::Enter) => Some(GoToCommand::Select),
+                        Key::Named(NamedKey::Escape) => Some(GoToCommand::Close),
+                        _ => core_ev
+                            .as_ref()
+                            .and_then(|ev| self.router.route_go_to(ev, true)),
+                    };
+                    match command {
+                        _ if toggle => self.palette_open = false,
+                        Some(GoToCommand::Next) => {
+                            self.palette_selected_idx = (self.palette_selected_idx + 1) % len;
+                        }
+                        Some(GoToCommand::Prev) => {
+                            self.palette_selected_idx = (self.palette_selected_idx + len - 1) % len;
+                        }
+                        Some(GoToCommand::Select) => match items.get(self.palette_selected_idx) {
+                            Some(item) => self.run_palette_command(item.command.clone()),
+                            None => self.palette_open = false,
+                        },
+                        Some(GoToCommand::Close) => self.palette_open = false,
+                        Some(GoToCommand::StartFilter) => {}
+                        None => {
+                            let typing = !self.modifiers.control_key()
+                                && !self.modifiers.alt_key()
+                                && !self.modifiers.super_key();
+                            match &event.logical_key {
+                                Key::Named(NamedKey::Backspace) => {
+                                    self.palette_query.pop();
+                                    self.palette_selected_idx = 0;
+                                }
+                                Key::Named(NamedKey::Space) if typing => {
+                                    self.palette_query.push(' ');
+                                    self.palette_selected_idx = 0;
+                                }
+                                Key::Character(s) if typing => {
+                                    self.palette_query.push_str(s.as_str());
+                                    self.palette_selected_idx = 0;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }
@@ -5005,6 +5128,17 @@ impl ApplicationHandler<UserEvent> for App {
                     self.go_to_selected_idx.min(go_to_items.len() - 1)
                 };
                 let mut go_to_click_target: Option<GoToItem> = None;
+                let palette_open = self.palette_open;
+                let palette_query = self.palette_query.clone();
+                let palette_view = if palette_open {
+                    filter_palette(palette_items(&self.manager), &palette_query)
+                } else {
+                    Vec::new()
+                };
+                let palette_selected_idx = self
+                    .palette_selected_idx
+                    .min(palette_view.len().saturating_sub(1));
+                let mut palette_click: Option<PaletteCommand> = None;
                 let prev_go_to_hover = self.hovered_go_to_preview;
                 let mut hovered_go_to_preview: Option<(usize, Option<usize>)> = None;
                 let go_to_selected_target = go_to_items
@@ -5050,26 +5184,34 @@ impl ApplicationHandler<UserEvent> for App {
                 let left_selected = self.left_drawer_selected_idx;
                 let active_ws_idx = self.manager.active_workspace;
                 let active_tab_idx = self.manager.active_workspace().active_tab;
-                let active_tabs: Vec<(u64, String)> = self
+                let active_tabs: Vec<(u64, String, Option<AgentStatus>)> = self
                     .manager
                     .active_workspace()
                     .tabs
                     .iter()
                     .enumerate()
                     .map(|(i, t)| {
-                        (t.id, {
-                            let label = t
-                                .name
-                                .clone()
-                                .or_else(|| self.pane_title_and_cwd(t.focused_pane).0)
-                                .unwrap_or_else(|| format!("Tab {}", i + 1));
-                            // ベルが鳴って、まだ見ていないペインがあるタブ
-                            if t.all_panes().iter().any(|p| self.bell_pending.contains(p)) {
-                                format!("🔔 {label}")
-                            } else {
-                                label
-                            }
-                        })
+                        (
+                            t.id,
+                            {
+                                let label = t
+                                    .name
+                                    .clone()
+                                    .or_else(|| self.pane_title_and_cwd(t.focused_pane).0)
+                                    .unwrap_or_else(|| format!("Tab {}", i + 1));
+                                // ベルが鳴って、まだ見ていないペインがあるタブ
+                                if t.all_panes().iter().any(|p| self.bell_pending.contains(p)) {
+                                    format!("🔔 {label}")
+                                } else {
+                                    label
+                                }
+                            },
+                            tab_agent_badge(
+                                t.all_panes()
+                                    .iter()
+                                    .filter_map(|p| self.agent_states.get(p).map(|st| st.status)),
+                            ),
+                        )
                     })
                     .collect();
                 #[allow(clippy::type_complexity)]
@@ -5239,7 +5381,7 @@ impl ApplicationHandler<UserEvent> for App {
                     // タブ列（macOS はタイトルバー内、それ以外は専用タブバーに描画）
                     let mut tab_strip = |ui: &mut egui::Ui| -> egui::Response {
                         ui.horizontal(|ui| {
-                            for (t_idx, (_tab_id, title)) in active_tabs.iter().enumerate() {
+                            for (t_idx, (_tab_id, title, badge)) in active_tabs.iter().enumerate() {
                                 let is_active = t_idx == active_tab_idx;
                                 let fill = if is_active {
                                     pal.card_active
@@ -5264,6 +5406,18 @@ impl ApplicationHandler<UserEvent> for App {
                                             } else {
                                                 pal.muted
                                             };
+                                            if let Some(status) = badge {
+                                                let (rect, resp) = ui.allocate_exact_size(
+                                                    Vec2::splat(7.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter().circle_filled(
+                                                    rect.center(),
+                                                    3.0,
+                                                    agent_status_color(*status),
+                                                );
+                                                resp.on_hover_text(status.badge());
+                                            }
                                             let tab_btn = ui.add(
                                                 egui::Button::new(
                                                     egui::RichText::new(title)
@@ -5735,20 +5889,7 @@ impl ApplicationHandler<UserEvent> for App {
                                         for (ws_idx, ws_name, tab_idx, pane_id, is_focused, st) in
                                             &agent_entries
                                         {
-                                            let badge_color = match st.status {
-                                                AgentStatus::Ask => {
-                                                    Color32::from_rgb(0xff, 0x9e, 0x64)
-                                                }
-                                                AgentStatus::Running => {
-                                                    Color32::from_rgb(0x7d, 0xcf, 0xff)
-                                                }
-                                                AgentStatus::Waiting => {
-                                                    Color32::from_rgb(0xff, 0xc7, 0x77)
-                                                }
-                                                AgentStatus::Done => {
-                                                    Color32::from_rgb(0xc3, 0xe8, 0x8d)
-                                                }
-                                            };
+                                            let badge_color = agent_status_color(st.status);
                                             let card_fill = if *is_focused {
                                                 pal.card_active
                                             } else {
@@ -7098,6 +7239,93 @@ impl ApplicationHandler<UserEvent> for App {
                             });
                     }
 
+                    if palette_open {
+                        egui::Window::new("command_palette_modal")
+                            .title_bar(false)
+                            .collapsible(false)
+                            .resizable(false)
+                            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 80.0))
+                            .fixed_size(Vec2::new(560.0, 380.0))
+                            .frame(
+                                egui::Frame::window(ui.style())
+                                    .fill(panel_color(theme.drawer_bg, ui_opacity))
+                                    .stroke(Stroke::new(1.5_f32, pal.accent))
+                                    .corner_radius(8.0)
+                                    .inner_margin(egui::Margin::same(14)),
+                            )
+                            .show(ui.ctx(), |ui| {
+                                egui::Frame::NONE
+                                    .stroke(Stroke::new(1.0_f32, pal.card_active))
+                                    .corner_radius(4.0)
+                                    .inner_margin(egui::Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        let (text, color) = if palette_query.is_empty() {
+                                            ("Type a command, workspace, tab, pane or theme...".to_string(), pal.dim)
+                                        } else {
+                                            (format!("> {palette_query}_"), pal.fg)
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(text)
+                                                .monospace()
+                                                .size(13.0)
+                                                .color(color),
+                                        );
+                                    });
+                                ui.add_space(8.0);
+                                egui::ScrollArea::vertical()
+                                    .max_height(290.0)
+                                    .show(ui, |ui| {
+                                        if palette_view.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new("No matches")
+                                                    .color(pal.muted),
+                                            );
+                                        }
+                                        for (idx, item) in palette_view.iter().enumerate() {
+                                            let is_selected = idx == palette_selected_idx;
+                                            let resp = egui::Frame::NONE
+                                                .fill(if is_selected {
+                                                    pal.card
+                                                } else {
+                                                    Color32::TRANSPARENT
+                                                })
+                                                .corner_radius(4.0)
+                                                .inner_margin(egui::Margin::symmetric(10, 4))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    ui.label(
+                                                        egui::RichText::new(&item.label)
+                                                            .size(13.0)
+                                                            .color(if is_selected {
+                                                                pal.accent
+                                                            } else {
+                                                                pal.fg
+                                                            }),
+                                                    );
+                                                })
+                                                .response;
+                                            if is_selected {
+                                                resp.scroll_to_me(None);
+                                            }
+                                            if resp
+                                                .interact(egui::Sense::click())
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                palette_click = Some(item.command.clone());
+                                            }
+                                        }
+                                    });
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new("↑/↓: move   Enter: run   Esc: close")
+                                        .small()
+                                        .color(pal.muted),
+                                );
+                            });
+                    }
+
                     if floating_plugin_idx.is_some() {
                         egui::Window::new("floating_plugin_modal")
                             .title_bar(false)
@@ -7357,6 +7585,7 @@ impl ApplicationHandler<UserEvent> for App {
                                 "Navigation & Drawers",
                                 vec![
                                     ("Go To (Space/Pane)", kb_snapshot.go_to.clone()),
+                                    ("Command Palette", kb_snapshot.command_palette.clone()),
                                     ("Left Drawer (Spaces/AI)", kb_snapshot.toggle_left_drawer.clone()),
                                     ("Right Drawer (Plugins)", kb_snapshot.toggle_right_drawer.clone()),
                                     (
@@ -7709,6 +7938,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if let Some(item) = go_to_click_target {
                     self.jump_to_go_to_item(&item);
+                    need_redraw = true;
+                }
+                if let Some(command) = palette_click {
+                    self.run_palette_command(command);
                     need_redraw = true;
                 }
                 if floating_plugin_close_requested {
@@ -9327,6 +9560,157 @@ fn filtered_floating_plugin_items(
         }
     }
     out
+}
+
+fn agent_status_color(status: AgentStatus) -> Color32 {
+    match status {
+        AgentStatus::Ask => Color32::from_rgb(0xff, 0x9e, 0x64),
+        AgentStatus::Running => Color32::from_rgb(0x7d, 0xcf, 0xff),
+        AgentStatus::Waiting => Color32::from_rgb(0xff, 0xc7, 0x77),
+        AgentStatus::Done => Color32::from_rgb(0xc3, 0xe8, 0x8d),
+    }
+}
+
+/// タブに付ける印: タブ内のエージェントで一番急ぐ状態（Ask > Done > Running）。待機中だけなら付けない
+fn tab_agent_badge(statuses: impl Iterator<Item = AgentStatus>) -> Option<AgentStatus> {
+    statuses
+        .filter(|s| *s != AgentStatus::Waiting)
+        .min_by_key(|s| match s {
+            AgentStatus::Ask => 0,
+            AgentStatus::Done => 1,
+            _ => 2,
+        })
+}
+
+/// OS 通知の対象になるエージェントの状態遷移
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentNotice {
+    Ask,
+    Done,
+}
+
+/// 前回 → 今回の状態から、知らせるべき遷移を返す（Ask に入った / Running・Ask から終わった）
+fn agent_notice(prev: Option<AgentStatus>, next: AgentStatus) -> Option<AgentNotice> {
+    match (prev, next) {
+        (Some(AgentStatus::Ask), AgentStatus::Ask) => None,
+        (_, AgentStatus::Ask) => Some(AgentNotice::Ask),
+        (
+            Some(AgentStatus::Running | AgentStatus::Ask),
+            AgentStatus::Done | AgentStatus::Waiting,
+        ) => Some(AgentNotice::Done),
+        _ => None,
+    }
+}
+
+/// 同じペインの同じ種類の通知は、検出が揺れても AGENT_NOTICE_COOLDOWN の間は出さない
+const AGENT_NOTICE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn agent_notice_due(
+    last: Option<&(AgentNotice, std::time::Instant)>,
+    kind: AgentNotice,
+    now: std::time::Instant,
+) -> bool {
+    last.is_none_or(|(k, t)| *k != kind || now.duration_since(*t) >= AGENT_NOTICE_COOLDOWN)
+}
+
+/// コマンドパレットで選んだときにすること
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PaletteCommand {
+    Run(Action),
+    Jump(usize, usize, PaneId),
+    Theme(&'static str),
+}
+
+#[derive(Debug, Clone)]
+struct PaletteItem {
+    label: String,
+    command: PaletteCommand,
+}
+
+/// パレットの候補: 操作・ワークスペース・タブ・ペイン（タブ内に複数あるときだけ）・テーマ
+fn palette_items(manager: &WorkspaceManager) -> Vec<PaletteItem> {
+    let item = |label: String, command| PaletteItem { label, command };
+    let mut items: Vec<PaletteItem> = [
+        ("Split Right", Action::SplitRight),
+        ("Split Down", Action::SplitDown),
+        ("New Tab", Action::NewTab),
+        ("New Workspace", Action::NewWorkspace),
+        ("Reload Config", Action::ReloadConfig),
+        ("Toggle Right Drawer", Action::ToggleRightDrawer),
+    ]
+    .into_iter()
+    .map(|(label, action)| item(label.to_string(), PaletteCommand::Run(action)))
+    .collect();
+    for (ws_idx, ws) in manager.workspaces.iter().enumerate() {
+        if let Some(tab) = ws.tabs.get(ws.active_tab) {
+            items.push(item(
+                format!("Workspace: {}", ws.name),
+                PaletteCommand::Jump(ws_idx, ws.active_tab, tab.focused_pane),
+            ));
+        }
+        for (tab_idx, tab) in ws.tabs.iter().enumerate() {
+            let tab_label = tab
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("Tab {}", tab_idx + 1));
+            items.push(item(
+                format!("Tab: {} / {tab_label}", ws.name),
+                PaletteCommand::Jump(ws_idx, tab_idx, tab.focused_pane),
+            ));
+            let panes = tab.all_panes();
+            if panes.len() < 2 {
+                continue;
+            }
+            for pane_id in panes {
+                let pane_label = match manager.pane_name(pane_id) {
+                    Some(name) => format!("{name} (Pane {pane_id})"),
+                    None => format!("Pane {pane_id}"),
+                };
+                items.push(item(
+                    format!("Pane: {} / {tab_label} / {pane_label}", ws.name),
+                    PaletteCommand::Jump(ws_idx, tab_idx, pane_id),
+                ));
+            }
+        }
+    }
+    items.extend(
+        THEME_PRESETS
+            .iter()
+            .map(|name| item(format!("Theme: {name}"), PaletteCommand::Theme(name))),
+    );
+    items
+}
+
+/// あいまい一致: query の文字（空白は無視）が順番どおりに現れれば点数を返す。語頭・連続の一致ほど高い
+fn fuzzy_score(hay: &str, query: &str) -> Option<i32> {
+    let hay: Vec<char> = hay.to_lowercase().chars().collect();
+    let mut score = 0;
+    let mut pos = 0;
+    let mut prev: Option<usize> = None;
+    for qc in query.to_lowercase().chars().filter(|c| !c.is_whitespace()) {
+        let i = pos + hay.get(pos..)?.iter().position(|&c| c == qc)?;
+        score += 1;
+        if i == 0 || !hay[i - 1].is_alphanumeric() {
+            score += 8;
+        }
+        if prev.is_some_and(|p| p + 1 == i) {
+            score += 5;
+        }
+        score -= (i - pos).min(5) as i32;
+        prev = Some(i);
+        pos = i + 1;
+    }
+    Some(score)
+}
+
+/// query に一致する候補を点数の高い順に返す（同点は元の並び順。空の query なら全部）
+fn filter_palette(items: Vec<PaletteItem>, query: &str) -> Vec<PaletteItem> {
+    let mut scored: Vec<(i32, PaletteItem)> = items
+        .into_iter()
+        .filter_map(|it| Some((fuzzy_score(&it.label, query)?, it)))
+        .collect();
+    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    scored.into_iter().map(|(_, it)| it).collect()
 }
 
 #[derive(Debug, Clone)]
@@ -10986,6 +11370,9 @@ fn main() {
         go_to_filtering: false,
         go_to_query: String::new(),
         go_to_selected_idx: 0,
+        palette_open: false,
+        palette_query: String::new(),
+        palette_selected_idx: 0,
         floating_plugin_idx: None,
         floating_plugin_snapshot: DrawerSnapshot::default(),
         floating_plugin_filtering: false,
@@ -11049,6 +11436,7 @@ fn main() {
         pane_signals_seen: HashMap::new(),
         bell_pending: std::collections::HashSet::new(),
         last_notification_at: None,
+        agent_notified_at: HashMap::new(),
         last_sound_at: None,
         last_user_input_at: HashMap::new(),
         agent_unseen_done: std::collections::HashSet::new(),
@@ -11093,6 +11481,99 @@ fn should_throttle_agent_scan(elapsed: std::time::Duration) -> bool {
 mod tests {
     use super::*;
     use term_core::config::{THEME_PRESETS, resolve_theme_preset};
+
+    #[test]
+    fn agent_notice_detects_ask_and_finish_transitions() {
+        use AgentStatus::*;
+        assert_eq!(agent_notice(None, Ask), Some(AgentNotice::Ask));
+        assert_eq!(agent_notice(Some(Running), Ask), Some(AgentNotice::Ask));
+        assert_eq!(agent_notice(Some(Waiting), Ask), Some(AgentNotice::Ask));
+        assert_eq!(agent_notice(Some(Ask), Ask), None);
+        assert_eq!(agent_notice(Some(Running), Done), Some(AgentNotice::Done));
+        assert_eq!(
+            agent_notice(Some(Running), Waiting),
+            Some(AgentNotice::Done)
+        );
+        assert_eq!(agent_notice(Some(Ask), Waiting), Some(AgentNotice::Done));
+        assert_eq!(agent_notice(Some(Ask), Running), None);
+        assert_eq!(agent_notice(Some(Done), Waiting), None);
+        assert_eq!(agent_notice(Some(Waiting), Done), None);
+        assert_eq!(agent_notice(None, Running), None);
+        assert_eq!(agent_notice(None, Done), None);
+    }
+
+    #[test]
+    fn agent_notice_cooldown_suppresses_repeats_of_same_kind() {
+        let t0 = std::time::Instant::now();
+        let soon = t0 + std::time::Duration::from_secs(1);
+        let last = (AgentNotice::Ask, t0);
+        assert!(agent_notice_due(None, AgentNotice::Ask, t0));
+        assert!(!agent_notice_due(Some(&last), AgentNotice::Ask, soon));
+        assert!(agent_notice_due(Some(&last), AgentNotice::Done, soon));
+        assert!(agent_notice_due(
+            Some(&last),
+            AgentNotice::Ask,
+            t0 + AGENT_NOTICE_COOLDOWN
+        ));
+    }
+
+    #[test]
+    fn tab_agent_badge_picks_most_urgent_status() {
+        use AgentStatus::*;
+        assert_eq!(tab_agent_badge([Running, Ask, Done].into_iter()), Some(Ask));
+        assert_eq!(tab_agent_badge([Running, Done].into_iter()), Some(Done));
+        assert_eq!(
+            tab_agent_badge([Waiting, Running].into_iter()),
+            Some(Running)
+        );
+        assert_eq!(tab_agent_badge([Waiting].into_iter()), None);
+        assert_eq!(tab_agent_badge(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn fuzzy_score_matches_in_order_and_prefers_word_starts() {
+        assert_eq!(fuzzy_score("anything", ""), Some(0));
+        assert!(fuzzy_score("Split Right", "spr").is_some());
+        assert!(fuzzy_score("Split Right", "SPLIT r").is_some());
+        assert!(fuzzy_score("Split Right", "rs").is_none());
+        assert!(fuzzy_score("Split Right", "xyz").is_none());
+        assert!(fuzzy_score("Split Down", "sd") > fuzzy_score("Workspace: dev", "sd"));
+    }
+
+    #[test]
+    fn palette_lists_targets_and_filters_by_score() {
+        let mut mgr = WorkspaceManager::new(1);
+        mgr.add_tab(2);
+        mgr.active_tab_mut()
+            .split_focused(3, SplitDirection::Vertical);
+        let items = palette_items(&mgr);
+        assert_eq!(filter_palette(items.clone(), "").len(), items.len());
+        // ペインはペインが 2 つ以上あるタブの分だけ並べる
+        let panes: Vec<_> = items
+            .iter()
+            .filter(|it| it.label.starts_with("Pane:"))
+            .map(|it| it.command.clone())
+            .collect();
+        assert_eq!(
+            panes,
+            vec![PaletteCommand::Jump(0, 1, 2), PaletteCommand::Jump(0, 1, 3)]
+        );
+        assert!(
+            items
+                .iter()
+                .any(|it| it.label.starts_with("Tab: ")
+                    && it.command == PaletteCommand::Jump(0, 0, 1))
+        );
+        assert_eq!(
+            filter_palette(items.clone(), "split d")[0].command,
+            PaletteCommand::Run(Action::SplitDown)
+        );
+        assert_eq!(
+            filter_palette(items.clone(), "theme dracula")[0].command,
+            PaletteCommand::Theme("Dracula")
+        );
+        assert!(filter_palette(items, "zzzz").is_empty());
+    }
 
     #[test]
     fn command_finished_message_shows_status_and_duration() {

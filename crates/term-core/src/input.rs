@@ -120,6 +120,7 @@ pub enum Action {
     ToggleKeybindHints,
     OpenPaneMode,
     OpenGoTo,
+    OpenCommandPalette,
     /// 前 (-1)・次 (1) のプロンプトへスクロールする
     JumpToPrompt(i8),
     ToggleFloatingTerminal,
@@ -213,7 +214,7 @@ impl KeyBinding {
         })
     }
 
-    fn matches(&self, event: &KeyEvent) -> bool {
+    pub fn matches(&self, event: &KeyEvent) -> bool {
         let code_matches = match (&self.code, &event.code) {
             (KeyCode::Char(a), KeyCode::Char(b)) => a.eq_ignore_ascii_case(b),
             _ => self.code == event.code,
@@ -306,6 +307,7 @@ impl InputRouter {
             (&kb.toggle_left_drawer, Action::ToggleLeftDrawer),
             (&kb.toggle_right_drawer, Action::ToggleRightDrawer),
             (&kb.go_to, Action::OpenGoTo),
+            (&kb.command_palette, Action::OpenCommandPalette),
             (&kb.new_tab, Action::NewTab),
             (&kb.next_tab, Action::NextTab),
             (&kb.prev_tab, Action::PrevTab),
