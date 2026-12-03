@@ -143,6 +143,12 @@ pub struct FeaturesConfig {
     /// この秒数以上かかったコマンド (OSC 133 ; C → D) が終わったら、終了コードと時間を知らせる（0 で無効）。
     /// ウィンドウを見ていればトースト、見ていなければ desktop_notifications に従ってデスクトップの通知
     pub command_notify_after_secs: u64,
+    /// macOS のカスタムタイトルバー内にタブバーを統合する（既定: true）
+    pub titlebar_tabs: bool,
+    /// macOS のタイトルバー右端にワークスペース名・エージェント数・ドロワートグルを表示する（既定: true）
+    pub titlebar_status_badges: bool,
+    /// タブ上に AI Agent の状態ドット（Ask / Done / Running）を表示する（既定: true）
+    pub tab_agent_badges: bool,
     /// Floating Terminal の表示位置: "center" / "top" / "bottom" / "left" / "right"
     pub floating_terminal_position: FloatingTerminalPosition,
     /// Quick Terminal の表示位置: "center" / "top" / "bottom" / "left" / "right"
@@ -351,6 +357,9 @@ impl Default for FeaturesConfig {
             bell_sound: false,
             agent_desktop_notifications: false,
             command_notify_after_secs: 5,
+            titlebar_tabs: true,
+            titlebar_status_badges: true,
+            tab_agent_badges: true,
             floating_terminal_position: FloatingTerminalPosition::Left,
             quick_terminal_position: FloatingTerminalPosition::Top,
         }
@@ -2016,5 +2025,24 @@ enabled = false
             assert_eq!(cfg.features.floating_terminal_position, expected);
             assert_eq!(cfg.features.quick_terminal_position, expected);
         }
+    }
+
+    #[test]
+    fn features_ui_toggles_default_true_and_can_be_disabled() {
+        let def = AppConfig::default();
+        assert!(def.features.titlebar_tabs);
+        assert!(def.features.titlebar_status_badges);
+        assert!(def.features.tab_agent_badges);
+
+        let raw = r#"
+[features]
+titlebar_tabs = false
+titlebar_status_badges = false
+tab_agent_badges = false
+"#;
+        let cfg: AppConfig = toml::from_str(raw).unwrap();
+        assert!(!cfg.features.titlebar_tabs);
+        assert!(!cfg.features.titlebar_status_badges);
+        assert!(!cfg.features.tab_agent_badges);
     }
 }

@@ -43,6 +43,14 @@ bell = true
 bell_sound = false
 # AI Agent の Ask・完了時に OS の通知センターへ通知を出す（既定: false）
 agent_desktop_notifications = false
+# この秒数以上かかったコマンド完了時に通知を出す（0 で無効、既定: 5）
+command_notify_after_secs = 5
+# macOS のタイトルバーにタブを統合する（既定: true）
+titlebar_tabs = true
+# macOS のタイトルバー右端にワークスペース名・エージェント数・ドロワートグルを表示する（既定: true）
+titlebar_status_badges = true
+# タブ上に AI Agent の状態ドットを表示する（既定: true）
+tab_agent_badges = true
 # Floating Terminal の表示位置: "center" | "top" | "bottom" | "left" | "right"
 floating_terminal_position = "left"
 # Quick Terminal の表示位置: "center" | "top" | "bottom" | "left" | "right"

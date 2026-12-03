@@ -105,6 +105,9 @@ copy_on_select = true
 desktop_notifications = true  # アプリからの通知 (OSC 9 / 777) を出す
 bell = true                   # ベルで Dock のアイコンとタブの 🔔 で知らせる
 command_notify_after_secs = 5 # この秒数以上かかったコマンドの終了と終了コードを知らせる（OSC 133 が必要、0 で無効）
+titlebar_tabs = true          # macOS タイトルバーにタブを統合する
+titlebar_status_badges = true # macOS タイトルバー右端にステータスバッジを表示する
+tab_agent_badges = true       # タブに AI Agent の状態ドットを表示する
 
 [appearance]
 font_families = ["Cica", "FiraCode Nerd Font", "Fira Code"]
