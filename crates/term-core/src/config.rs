@@ -280,6 +280,13 @@ pub struct ResolvedTheme {
     pub bold_is_bright: bool,
 }
 
+impl ResolvedTheme {
+    /// 背景色の輝度合計からライトテーマかどうかを判定する純粋関数
+    pub fn is_light(&self) -> bool {
+        self.bg.iter().map(|&c| c as u32).sum::<u32>() > 384
+    }
+}
+
 /// プリセットが見つからないときの TokyoNight Moon
 impl Default for ResolvedTheme {
     fn default() -> Self {

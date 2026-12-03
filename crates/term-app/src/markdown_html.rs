@@ -247,11 +247,7 @@ pub fn render_markdown_to_html(title: &str, markdown: &str, theme: &ResolvedThem
     }
     flush(&mut body, &mut para, &mut list);
 
-    let mermaid_theme = if crate::is_light_theme(theme) {
-        "default"
-    } else {
-        "dark"
-    };
+    let mermaid_theme = if theme.is_light() { "default" } else { "dark" };
     let border = format!(
         "rgba({}, {}, {}, 0.22)",
         theme.fg[0], theme.fg[1], theme.fg[2]

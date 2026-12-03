@@ -135,10 +135,6 @@ fn mix_rgb(a: [u8; 3], b: [u8; 3], k: f32) -> Color32 {
     }))
 }
 
-fn is_light_theme(theme: &ResolvedTheme) -> bool {
-    theme.bg.iter().map(|&c| c as u32).sum::<u32>() > 384
-}
-
 /// テーマから導出したドロワー等の UI 配色（状態色: 橙/緑/赤などはテーマ非依存のまま）
 #[derive(Clone, Copy)]
 struct UiPalette {
@@ -167,7 +163,7 @@ impl UiPalette {
 
 /// egui 標準ウィジェット（ボタン・入力欄・区切り線など）をテーマの明暗に合わせる
 fn apply_theme_visuals(ctx: &egui::Context, theme: &ResolvedTheme) {
-    let (egui_theme, mut v) = if is_light_theme(theme) {
+    let (egui_theme, mut v) = if theme.is_light() {
         (egui::Theme::Light, egui::Visuals::light())
     } else {
         (egui::Theme::Dark, egui::Visuals::dark())
@@ -11785,7 +11781,7 @@ mod tests {
                 *name,
                 "Solarized Light" | "GitHub Light" | "Gruvbox Light" | "Tokyo Night Day"
             );
-            assert_eq!(is_light_theme(&theme), expect_light, "{name}");
+            assert_eq!(theme.is_light(), expect_light, "{name}");
         }
     }
 
