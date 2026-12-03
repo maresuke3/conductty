@@ -21,6 +21,7 @@ Ghostty 互換の操作感に加え、**左Drawer（Workspace 管理）**・**�
 - [設定リファレンス (`docs/configuration.md`)](docs/configuration.md) — 設定ファイル探索順、`include` / `[os.*]` 上書き、`[features]`・`[appearance]`・`[theme]`
 - [キーバインド一覧 (`docs/keybinds.md`)](docs/keybinds.md) — 通常・ペイン操作・左Drawer・右Drawer・コピー＆スクロール
 - [リリース・配布ガイド (`docs/release-and-distribution.md`)](docs/release-and-distribution.md) — リリース手順・Homebrew Tap・macOS ローカル署名
+- [開発ルール (`docs/development-rules.md`)](docs/development-rules.md) — 依存原則・TDD・検証フロー・Git/CI 運用
 - [アーキテクチャ (`ARCHITECTURE.md`)](ARCHITECTURE.md) — クレート構成と設計原則
 
 ---
