@@ -456,7 +456,11 @@ fn build_right_drawer_panes(config: &AppConfig) -> (Vec<RightDrawerPane>, Vec<f3
         .collect();
     let panes = (0..split)
         .map(|slot| RightDrawerPane {
-            plugin_idx: resolve_pane_plugin_idx(slot, &config.features.right_drawer_panes, &enabled),
+            plugin_idx: resolve_pane_plugin_idx(
+                slot,
+                &config.features.right_drawer_panes,
+                &enabled,
+            ),
             ..Default::default()
         })
         .collect();
@@ -535,6 +539,7 @@ struct App {
     selecting: bool,
     wheel_pixel_acc: f64,
     wheel_line_acc: f64,
+    /// 画面の下に少しだけ出す知らせ（コピー・長いコマンドの終わり）と、出した時刻
     copy_toast: Option<(String, std::time::Instant)>,
     /// アプリへマウスを報告しているときに押しているボタン（ドラッグの報告に使う）
     mouse_button_down: Option<CoreMouseButton>,
@@ -552,8 +557,8 @@ struct App {
     clipboard_applied: HashMap<PaneId, u64>,
     /// 押したことを PTY に送ったキー。離したことはこのキーだけ送る
     keys_sent_to_pty: std::collections::HashSet<PhysicalKey>,
-    /// ペインごとに、受け取り済みのベルの回数と通知の通し番号
-    pane_signals_seen: HashMap<PaneId, (u64, u64)>,
+    /// ペインごとに、受け取り済みのベルの回数と通知・終わったコマンドの通し番号
+    pane_signals_seen: HashMap<PaneId, (u64, u64, u64)>,
     /// ベルが鳴ったが、まだ見ていないペイン（タブに 🔔 を付ける）
     bell_pending: std::collections::HashSet<PaneId>,
     /// 最後にデスクトップの通知を出した時刻（出しすぎないため）
@@ -987,14 +992,16 @@ impl App {
         let is_typing =
             self.review.draft_target.is_some() || rw.egui_ctx.egui_wants_keyboard_input();
         if !is_typing
-            && let WindowEvent::KeyboardInput { event: ref key_ev, .. } = event
+            && let WindowEvent::KeyboardInput {
+                event: ref key_ev, ..
+            } = event
             && key_ev.state == ElementState::Pressed
         {
             let handled = match &key_ev.logical_key {
                 Key::Named(NamedKey::ArrowDown) => {
                     if self.review.total_nav_rows > 0 {
-                        self.review.cursor_idx = (self.review.cursor_idx + 1)
-                            .min(self.review.total_nav_rows - 1);
+                        self.review.cursor_idx =
+                            (self.review.cursor_idx + 1).min(self.review.total_nav_rows - 1);
                         self.review.scroll_to_cursor = true;
                     }
                     true
@@ -1007,8 +1014,8 @@ impl App {
                 Key::Character(s) => match s.as_str() {
                     "j" => {
                         if self.review.total_nav_rows > 0 {
-                            self.review.cursor_idx = (self.review.cursor_idx + 1)
-                                .min(self.review.total_nav_rows - 1);
+                            self.review.cursor_idx =
+                                (self.review.cursor_idx + 1).min(self.review.total_nav_rows - 1);
                             self.review.scroll_to_cursor = true;
                         }
                         true
@@ -1105,10 +1112,14 @@ impl App {
 
                 self.review = review_modal;
                 let platform_output = std::mem::take(&mut full_output.platform_output);
-                rw.egui_state.handle_platform_output(&rw.window, platform_output);
+                rw.egui_state
+                    .handle_platform_output(&rw.window, platform_output);
 
                 let bg = bg_from_rgb(theme.bg, 1.0);
-                match rw.gpu.render_egui(&rw.window, &rw.egui_ctx, full_output, bg) {
+                match rw
+                    .gpu
+                    .render_egui(&rw.window, &rw.egui_ctx, full_output, bg)
+                {
                     RenderStatus::Ok => {}
                     RenderStatus::Reconfigure => {
                         let size = rw.window.inner_size();
@@ -1203,7 +1214,8 @@ impl App {
             .floor()
             .max(6.0) as usize;
         let (_, cwd) = self.pane_title_and_cwd(self.manager.active_tab().focused_pane);
-        let Some(runtime) = self.spawn_pty_runtime(QUICK_PANE_ID, cols, rows, cwd.as_deref()) else {
+        let Some(runtime) = self.spawn_pty_runtime(QUICK_PANE_ID, cols, rows, cwd.as_deref())
+        else {
             return;
         };
 
@@ -1604,7 +1616,8 @@ impl App {
         plugin: &term_core::config::DrawerPluginConfig,
     ) -> serde_json::Value {
         self.refresh_agent_states_inner(true);
-        let mut cfg = serde_json::to_value(&plugin.config).unwrap_or_else(|_| serde_json::json!({}));
+        let mut cfg =
+            serde_json::to_value(&plugin.config).unwrap_or_else(|_| serde_json::json!({}));
         if !cfg.is_object() {
             cfg = serde_json::json!({});
         }
@@ -1634,7 +1647,10 @@ impl App {
             }
         }
         if let Some(obj) = cfg.as_object_mut() {
-            obj.insert("_conductty_sessions".to_string(), serde_json::Value::Array(sessions));
+            obj.insert(
+                "_conductty_sessions".to_string(),
+                serde_json::Value::Array(sessions),
+            );
         }
         cfg
     }
@@ -1736,11 +1752,7 @@ impl App {
 
     fn activate_floating_plugin_item(&mut self, plugin_idx: usize, item: DrawerItem) {
         if let Some(first_act) = item.actions.first() {
-            self.trigger_floating_plugin_action(
-                plugin_idx,
-                first_act.id.clone(),
-                Some(item.id),
-            );
+            self.trigger_floating_plugin_action(plugin_idx, first_act.id.clone(), Some(item.id));
         } else if !item.url.is_empty() {
             open_url(&item.url);
             self.floating_plugin_idx = None;
@@ -1877,7 +1889,9 @@ impl App {
 
     fn selected_drawer_item(&self) -> Option<DrawerItem> {
         let ordered = self.ordered_drawer_items();
-        ordered.get(self.focused_drawer_pane().selected_idx).cloned()
+        ordered
+            .get(self.focused_drawer_pane().selected_idx)
+            .cloned()
     }
 
     fn hit_test_cell(&self, pos: Pos2) -> Option<(PaneId, usize, usize)> {
@@ -1945,7 +1959,10 @@ impl App {
             && let Some(cb) = &mut self.clipboard
             && cb.set_text(text).is_ok()
         {
-            self.copy_toast = Some(("Copied to clipboard".to_string(), std::time::Instant::now()));
+            self.copy_toast = Some((
+                "✓ Copied to clipboard".to_string(),
+                std::time::Instant::now(),
+            ));
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
@@ -1962,21 +1979,21 @@ impl App {
             let normalized = text.replace("\r\n", "\n");
             let focused = self.active_target_pane();
             if let Some(pane) = self.overlay_runtime_mut(focused) {
-                    let bracketed = if let Ok(mut g) = pane.grid.lock() {
-                        g.reset_scroll();
-                        g.bracketed_paste
-                    } else {
-                        false
-                    };
-                    if bracketed {
-                        let mut payload = Vec::with_capacity(normalized.len() + 12);
-                        payload.extend_from_slice(b"\x1b[200~");
-                        payload.extend_from_slice(normalized.as_bytes());
-                        payload.extend_from_slice(b"\x1b[201~");
-                        let _ = pane.pty.write_bytes(&payload);
-                    } else {
-                        let _ = pane.pty.write_bytes(normalized.as_bytes());
-                    }
+                let bracketed = if let Ok(mut g) = pane.grid.lock() {
+                    g.reset_scroll();
+                    g.bracketed_paste
+                } else {
+                    false
+                };
+                if bracketed {
+                    let mut payload = Vec::with_capacity(normalized.len() + 12);
+                    payload.extend_from_slice(b"\x1b[200~");
+                    payload.extend_from_slice(normalized.as_bytes());
+                    payload.extend_from_slice(b"\x1b[201~");
+                    let _ = pane.pty.write_bytes(&payload);
+                } else {
+                    let _ = pane.pty.write_bytes(normalized.as_bytes());
+                }
             } else if self.config.features.multiplexer_mode {
                 let bracketed = self
                     .mux_snapshots
@@ -2165,8 +2182,9 @@ impl App {
             let seq = snap.clipboard_write.as_ref().map_or(0, |(seq, _)| *seq);
             self.clipboard_applied.insert(*id, seq);
             let note_seq = snap.notification.as_ref().map_or(0, |n| n.0);
+            let cmd_seq = snap.command_finished.map_or(0, |c| c.0);
             self.pane_signals_seen
-                .insert(*id, (snap.bell_seq, note_seq));
+                .insert(*id, (snap.bell_seq, note_seq, cmd_seq));
         }
     }
 
@@ -2176,14 +2194,14 @@ impl App {
             return self
                 .mux_snapshots
                 .iter()
-                .map(|(id, s)| (*id, s.bell_seq, s.notification.clone()))
+                .map(|(id, s)| (*id, s.bell_seq, s.notification.clone(), s.command_finished))
                 .collect();
         }
         self.panes
             .iter()
             .filter_map(|(id, p)| {
                 let g = p.grid.lock().ok()?;
-                Some((*id, g.bell_seq, g.notification.clone()))
+                Some((*id, g.bell_seq, g.notification.clone(), g.command_finished))
             })
             .collect()
     }
@@ -2191,12 +2209,12 @@ impl App {
     /// 新しく鳴ったベルと、新しく届いた通知を扱う。見ているペインのものは知らせない
     fn handle_pane_signals(&mut self) {
         let focused = self.manager.active_tab().focused_pane;
-        for (pane_id, bell_seq, notification) in self.pane_signals() {
-            let (seen_bell, seen_note) = self
+        for (pane_id, bell_seq, notification, command) in self.pane_signals() {
+            let (seen_bell, seen_note, seen_cmd) = self
                 .pane_signals_seen
                 .get(&pane_id)
                 .copied()
-                .unwrap_or((0, 0));
+                .unwrap_or((0, 0, 0));
             let watching = self.window_focused && pane_id == focused;
             if bell_seq > seen_bell && self.config.features.bell {
                 if !self.window_focused
@@ -2221,7 +2239,22 @@ impl App {
             {
                 self.show_notification(&title, &body);
             }
-            self.pane_signals_seen.insert(pane_id, (bell_seq, note_seq));
+            let cmd_seq = command.map_or(seen_cmd, |c| c.0);
+            let threshold = self.config.features.command_notify_after_secs;
+            if let Some((seq, code, took)) = command
+                && seq > seen_cmd
+                && threshold > 0
+                && took >= std::time::Duration::from_secs(threshold)
+            {
+                let msg = command_finished_message(code, took);
+                if self.window_focused {
+                    self.copy_toast = Some((msg, std::time::Instant::now()));
+                } else if self.config.features.desktop_notifications {
+                    self.show_notification("conductty", &msg);
+                }
+            }
+            self.pane_signals_seen
+                .insert(pane_id, (bell_seq, note_seq, cmd_seq));
         }
         if self.window_focused {
             self.bell_pending.remove(&focused);
@@ -2262,12 +2295,7 @@ impl App {
 
     fn pane_modes(&self, pane_id: PaneId) -> TerminalModes {
         if let Some(pane) = self.overlay_runtime(pane_id) {
-            return pane
-                .grid
-                .lock()
-                .ok()
-                .map(|g| g.modes)
-                .unwrap_or_default();
+            return pane.grid.lock().ok().map(|g| g.modes).unwrap_or_default();
         }
         if self.config.features.multiplexer_mode {
             return self
@@ -2345,9 +2373,7 @@ impl App {
 
     /// ウィンドウやペインのフォーカスが変わったら、求めているペインに CSI I / CSI O で知らせる (?1004)
     fn sync_focus_events(&mut self) {
-        let target = self
-            .window_focused
-            .then(|| self.active_target_pane());
+        let target = self.window_focused.then(|| self.active_target_pane());
         if target == self.focus_reported {
             return;
         }
@@ -2380,9 +2406,7 @@ impl App {
             let req = MuxRequest::SetTheme {
                 theme: self.config.appearance.theme.clone(),
             };
-            let _ = self
-                .rt
-                .block_on(send_request(&mux_server_addr(), &req));
+            let _ = self.rt.block_on(send_request(&mux_server_addr(), &req));
             return;
         }
         for pane in self.panes.values() {
@@ -2479,9 +2503,10 @@ impl App {
                     if let Ok(MuxResponse::State { manager, snapshots }) =
                         send_request(&mux_addr, &MuxRequest::PollSnapshots).await
                     {
-                        let changed = snapshots.iter().any(|(id, s)| {
-                            pane_gens.get(id).copied() != Some(s.generation)
-                        }) || pane_gens.len() != snapshots.len();
+                        let changed = snapshots
+                            .iter()
+                            .any(|(id, s)| pane_gens.get(id).copied() != Some(s.generation))
+                            || pane_gens.len() != snapshots.len();
                         pane_gens.clear();
                         for (id, s) in &snapshots {
                             pane_gens.insert(*id, s.generation);
@@ -2553,9 +2578,8 @@ impl App {
     }
 
     fn send_mux_action(&mut self, req: MuxRequest) {
-        if let Ok(MuxResponse::State { manager, snapshots }) = self
-            .rt
-            .block_on(send_request(&mux_server_addr(), &req))
+        if let Ok(MuxResponse::State { manager, snapshots }) =
+            self.rt.block_on(send_request(&mux_server_addr(), &req))
         {
             self.manager = manager;
             self.mux_snapshots = snapshots.into_iter().collect();
@@ -2717,9 +2741,10 @@ impl App {
     }
 
     fn submit_review_to_ai(&mut self) {
-        let (Some(repo_root), Some(review_file)) =
-            (self.review.repo_root.clone(), self.review.review_file.clone())
-        else {
+        let (Some(repo_root), Some(review_file)) = (
+            self.review.repo_root.clone(),
+            self.review.review_file.clone(),
+        ) else {
             return;
         };
         for t in &mut self.review.state.threads {
@@ -3670,18 +3695,18 @@ impl App {
                                     .max(f.glyph_width(&font_id, 'W'))
                                     .max(f.glyph_width(&font_id, '0'))
                                     .max(font_size * 0.5);
-                                let h = (f.row_height(&font_id).max(font_size) + cell_extra_h)
-                                    .ceil();
+                                let h =
+                                    (f.row_height(&font_id).max(font_size) + cell_extra_h).ceil();
                                 (w, h)
                             });
                             computed_cell_size = (char_w, row_h);
 
-                            let target_cols =
-                                ((core_rect.width - pad_x * 2.0) / char_w).floor().max(10.0)
-                                    as usize;
-                            let target_rows =
-                                ((core_rect.height - pad_y * 2.0) / row_h).floor().max(4.0)
-                                    as usize;
+                            let target_cols = ((core_rect.width - pad_x * 2.0) / char_w)
+                                .floor()
+                                .max(10.0) as usize;
+                            let target_rows = ((core_rect.height - pad_y * 2.0) / row_h)
+                                .floor()
+                                .max(4.0) as usize;
                             if (target_cols, target_rows) != q.runtime.last_size {
                                 pending_resize = Some((target_cols, target_rows));
                             }
@@ -3747,7 +3772,8 @@ impl App {
                         should_interrupt_composition: false,
                     });
                 }
-                q.egui_state.handle_platform_output(&q.window, platform_output);
+                q.egui_state
+                    .handle_platform_output(&q.window, platform_output);
 
                 let bg_alpha = self.config.appearance.background_opacity;
                 let mut bg = if q.gpu.config.alpha_mode == wgpu::CompositeAlphaMode::PostMultiplied
@@ -3781,7 +3807,6 @@ impl App {
             self.quick_window = Some(q);
         }
     }
-
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -4091,10 +4116,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::GlobalHotKey(id) => {
-                if self
-                    .registered_quick_hotkey
-                    .is_some_and(|hk| hk.id() == id)
-                {
+                if self.registered_quick_hotkey.is_some_and(|hk| hk.id() == id) {
                     if self.quick_window.is_some() {
                         self.close_quick_terminal();
                     } else {
@@ -4174,11 +4196,19 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        if self.quick_window.as_ref().is_some_and(|q| q.window.id() == id) {
+        if self
+            .quick_window
+            .as_ref()
+            .is_some_and(|q| q.window.id() == id)
+        {
             self.handle_quick_window_event(event);
             return;
         }
-        if self.review_window.as_ref().is_some_and(|rw| rw.window.id() == id) {
+        if self
+            .review_window
+            .as_ref()
+            .is_some_and(|rw| rw.window.id() == id)
+        {
             self.handle_review_window_event(event);
             return;
         }
@@ -4365,9 +4395,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.go_to_open
-                    || self.keybind_hints_open
-                    || self.floating_plugin_idx.is_some()
+                if self.go_to_open || self.keybind_hints_open || self.floating_plugin_idx.is_some()
                 {
                     return;
                 }
@@ -4458,7 +4486,10 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
                 if self.renaming_workspace_idx.is_some()
                     || self.rename_modal.is_some()
-                    || self.right_drawer_panes.iter().any(|p| p.input_action.is_some())
+                    || self
+                        .right_drawer_panes
+                        .iter()
+                        .any(|p| p.input_action.is_some())
                 {
                     self.ui_ime_composing = !text.is_empty();
                     self.ime_preedit = None;
@@ -4490,7 +4521,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.ime_preedit = None;
                 if self.renaming_workspace_idx.is_some()
                     || self.rename_modal.is_some()
-                    || self.right_drawer_panes.iter().any(|p| p.input_action.is_some())
+                    || self
+                        .right_drawer_panes
+                        .iter()
+                        .any(|p| p.input_action.is_some())
                 {
                     self.ui_ime_composing = false;
                     self.last_ui_ime_commit = Some(std::time::Instant::now());
@@ -4508,7 +4542,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if self.renaming_workspace_idx.is_some()
                     || self.rename_modal.is_some()
-                    || self.right_drawer_panes.iter().any(|p| p.input_action.is_some())
+                    || self
+                        .right_drawer_panes
+                        .iter()
+                        .any(|p| p.input_action.is_some())
                 {
                     return;
                 }
@@ -4587,7 +4624,10 @@ impl ApplicationHandler<UserEvent> for App {
                 // Workspace 名のリネームや右 Drawer のテキスト入力中は egui TextEdit にキー入力を委ねる
                 if self.renaming_workspace_idx.is_some()
                     || self.rename_modal.is_some()
-                    || self.right_drawer_panes.iter().any(|p| p.input_action.is_some())
+                    || self
+                        .right_drawer_panes
+                        .iter()
+                        .any(|p| p.input_action.is_some())
                 {
                     if let Some(window) = &self.window {
                         window.request_redraw();
@@ -5034,7 +5074,14 @@ impl ApplicationHandler<UserEvent> for App {
                         })
                     })
                     .collect();
-                let ws_summaries: Vec<(String, usize, usize, usize, Vec<Option<String>>)> = self
+                #[allow(clippy::type_complexity)]
+                let ws_summaries: Vec<(
+                    String,
+                    usize,
+                    usize,
+                    usize,
+                    Vec<Option<String>>,
+                )> = self
                     .manager
                     .workspaces
                     .iter()
@@ -5141,9 +5188,9 @@ impl ApplicationHandler<UserEvent> for App {
                 let mut cancel_rename = false;
                 let mut close_ws_idx: Option<usize> = None;
                 let ime_blocking_enter = self.ui_ime_composing
-                    || self.last_ui_ime_commit.is_some_and(|t| {
-                        t.elapsed() <= std::time::Duration::from_millis(120)
-                    });
+                    || self
+                        .last_ui_ime_commit
+                        .is_some_and(|t| t.elapsed() <= std::time::Duration::from_millis(120));
                 let mut renaming_idx = self.renaming_workspace_idx;
                 let mut rename_buf = self.rename_buf.clone();
                 let mut rename_modal = self.rename_modal.clone();
@@ -7486,7 +7533,7 @@ impl ApplicationHandler<UserEvent> for App {
                                         .inner_margin(egui::Margin::symmetric(14, 7))
                                         .show(ui, |ui| {
                                             ui.label(
-                                                egui::RichText::new(format!("✓ {msg}"))
+                                                egui::RichText::new(msg)
                                                     .size(13.0)
                                                     .strong()
                                                     .color(text_color),
@@ -7762,8 +7809,8 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     need_redraw = true;
                 }
-                self.focused_drawer_pane = focused_drawer_pane
-                    .min(self.right_drawer_panes.len().saturating_sub(1));
+                self.focused_drawer_pane =
+                    focused_drawer_pane.min(self.right_drawer_panes.len().saturating_sub(1));
                 self.drawer_zoomed = drawer_zoomed && self.right_drawer_panes.len() > 1;
                 if drawer_ratios.len() == self.right_drawer_ratios.len() {
                     self.right_drawer_ratios = drawer_ratios;
@@ -8716,8 +8763,8 @@ fn render_calendar_timeline_pane(
             }
             let x0 = x_for_min(slot.start_min);
             let x1 = x_for_min(slot.end_min).max(x0 + 7.0);
-            let is_hi = pane.hovered_item_idx == Some(slot.item_idx)
-                || pane.selected_idx == slot.item_idx;
+            let is_hi =
+                pane.hovered_item_idx == Some(slot.item_idx) || pane.selected_idx == slot.item_idx;
             let bar_h = if is_hi { 11.0 } else { 7.5 };
             let bar_rect = Rect::from_min_max(
                 Pos2::new(x0, line_y - bar_h * 0.5),
@@ -8760,7 +8807,10 @@ fn render_calendar_timeline_pane(
             let now_x = x_for_min(now_min);
             let now_color = Color32::from_rgb(0xff, 0x75, 0x7f);
             painter.line_segment(
-                [Pos2::new(now_x, line_y - 9.0), Pos2::new(now_x, line_y + 7.0)],
+                [
+                    Pos2::new(now_x, line_y - 9.0),
+                    Pos2::new(now_x, line_y + 7.0),
+                ],
                 Stroke::new(1.5, now_color),
             );
             painter.circle_filled(Pos2::new(now_x, line_y), 3.0, now_color);
@@ -9274,10 +9324,7 @@ fn select_effective_preview_hover(
 }
 
 fn parse_global_hotkey(spec: &str) -> Option<HotKey> {
-    let first = spec
-        .split(',')
-        .map(str::trim)
-        .find(|s| !s.is_empty())?;
+    let first = spec.split(',').map(str::trim).find(|s| !s.is_empty())?;
     let trimmed = first
         .strip_prefix("global:")
         .or_else(|| first.strip_prefix("GLOBAL:"))
@@ -9396,12 +9443,7 @@ fn quick_terminal_window_bounds(
         FloatingTerminalPosition::Center => {
             let w = (mon_w * 0.56).clamp(640.0, (mon_w - 48.0).max(640.0));
             let h = (mon_h * 0.48).clamp(320.0, (mon_h - 96.0).max(320.0));
-            (
-                mon_x + (mon_w - w) * 0.5,
-                mon_y + (mon_h - h) * 0.5,
-                w,
-                h,
-            )
+            (mon_x + (mon_w - w) * 0.5, mon_y + (mon_h - h) * 0.5, w, h)
         }
         FloatingTerminalPosition::Left => {
             let w = (mon_w * 0.42).clamp(480.0, (mon_w - 96.0).max(480.0));
@@ -9416,10 +9458,7 @@ fn quick_terminal_window_bounds(
     }
 }
 
-fn floating_terminal_rect(
-    screen_rect: Rect,
-    position: FloatingTerminalPosition,
-) -> Rect {
+fn floating_terminal_rect(screen_rect: Rect, position: FloatingTerminalPosition) -> Rect {
     let sw = screen_rect.width();
     let sh = screen_rect.height();
     let margin_x = 12.0_f32;
@@ -9774,8 +9813,33 @@ fn load_window_icon(size: u32) -> Option<winit::window::Icon> {
     winit::window::Icon::from_rgba(rgba.into_raw(), w, h).ok()
 }
 
-/// ペインのベルの回数と、最後の通知（通し番号、タイトル、本文）
-type PaneSignal = (PaneId, u64, Option<(u64, String, String)>);
+/// ペインのベルの回数と、最後の通知（通し番号、タイトル、本文）と、最後に終わったコマンド（通し番号、終了コード、時間）
+type PaneSignal = (
+    PaneId,
+    u64,
+    Option<(u64, String, String)>,
+    Option<(u64, Option<i32>, std::time::Duration)>,
+);
+
+/// 長いコマンドが終わったときの知らせ。終了コードが分からなければ成功として扱う
+fn command_finished_message(code: Option<i32>, took: std::time::Duration) -> String {
+    let took = format_duration(took);
+    match code {
+        Some(code) if code != 0 => format!("✕ Command failed (exit {code}) in {took}"),
+        _ => format!("✓ Command finished in {took}"),
+    }
+}
+
+/// 1 分未満は 12.4s、1 時間未満は 2m 05s、それ以上は 1h 02m
+fn format_duration(d: std::time::Duration) -> String {
+    let secs = d.as_secs();
+    match secs {
+        // 四捨五入すると 59.96 秒が 60.0s になるので切り捨てる
+        0..60 => format!("{secs}.{}s", d.subsec_millis() / 100),
+        60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),
+        _ => format!("{}h {:02}m", secs / 3600, secs % 3600 / 60),
+    }
+}
 
 /// デスクトップの通知を出す。アプリから来た文字は、命令として読まれないよう引数で渡す
 /// shortcut: Windows はトーストの通知の仕組みが要るので出さない。使う人が出てきたら足す
@@ -10937,6 +11001,26 @@ mod tests {
     use term_core::config::{THEME_PRESETS, resolve_theme_preset};
 
     #[test]
+    fn command_finished_message_shows_status_and_duration() {
+        use std::time::Duration;
+        assert_eq!(
+            command_finished_message(Some(0), Duration::from_millis(12_460)),
+            "✓ Command finished in 12.4s"
+        );
+        assert_eq!(
+            command_finished_message(None, Duration::from_millis(5_000)),
+            "✓ Command finished in 5.0s"
+        );
+        assert_eq!(
+            command_finished_message(Some(1), Duration::from_millis(8_200)),
+            "✕ Command failed (exit 1) in 8.2s"
+        );
+        assert_eq!(format_duration(Duration::from_millis(59_960)), "59.9s");
+        assert_eq!(format_duration(Duration::from_secs(125)), "2m 05s");
+        assert_eq!(format_duration(Duration::from_secs(3_720)), "1h 02m");
+    }
+
+    #[test]
     fn egui_receives_key_and_ime_events_only_while_text_editing() {
         // winit の KeyEvent は外部から構築できないため、同じ分岐の Ime で検証する
         let ime = WindowEvent::Ime(winit::event::Ime::Commit("a".into()));
@@ -11127,7 +11211,10 @@ mod tests {
         assert_eq!(resolve_preview_target(&mgr, Some((0, Some(0)))), None);
 
         // 同じワークスペースでも別タブをホバーしたときはプレビュー対象になる
-        assert_eq!(resolve_preview_target(&mgr, Some((0, Some(1)))), Some((0, 1)));
+        assert_eq!(
+            resolve_preview_target(&mgr, Some((0, Some(1)))),
+            Some((0, 1))
+        );
 
         // 別ワークスペースにホバーしたときはそのワークスペースのアクティブタブになる
         assert_eq!(
@@ -11141,7 +11228,10 @@ mod tests {
 
         // 範囲外は無視する
         assert_eq!(resolve_preview_target(&mgr, Some((99, None))), None);
-        assert_eq!(resolve_preview_target(&mgr, Some((dev_idx, Some(99)))), None);
+        assert_eq!(
+            resolve_preview_target(&mgr, Some((dev_idx, Some(99)))),
+            None
+        );
     }
 
     #[test]
@@ -11161,7 +11251,14 @@ mod tests {
 
         // GoTo モーダルが開いていればホバー -> 選択中の順に優先
         assert_eq!(
-            select_effective_preview_hover(None, true, Some((1, Some(0))), Some((3, Some(0))), true, 4),
+            select_effective_preview_hover(
+                None,
+                true,
+                Some((1, Some(0))),
+                Some((3, Some(0))),
+                true,
+                4
+            ),
             Some((1, Some(0)))
         );
         assert_eq!(
@@ -11171,7 +11268,14 @@ mod tests {
 
         // GoTo が閉じていて左ドロワー選択モード中なら left_selected を使う
         assert_eq!(
-            select_effective_preview_hover(None, false, Some((1, Some(0))), Some((3, Some(0))), true, 4),
+            select_effective_preview_hover(
+                None,
+                false,
+                Some((1, Some(0))),
+                Some((3, Some(0))),
+                true,
+                4
+            ),
             Some((4, None))
         );
 
@@ -11268,7 +11372,10 @@ mod tests {
             parse_calendar_time_range("10:00 - 11:30 · Work · Zoom"),
             Some((600, 690))
         );
-        assert_eq!(parse_calendar_time_range("09:00 · Standup"), Some((540, 570)));
+        assert_eq!(
+            parse_calendar_time_range("09:00 · Standup"),
+            Some((540, 570))
+        );
         assert_eq!(
             parse_calendar_time_range("23:30 - 00:30 · Late"),
             Some((1410, 1440))

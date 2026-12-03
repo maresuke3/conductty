@@ -112,6 +112,7 @@ impl TermTextRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_frame(
         &mut self,
         device: &wgpu::Device,
@@ -142,7 +143,15 @@ impl TermTextRenderer {
                     self.color_atlas.clear();
                     self.cache.clear();
                 }
-                let parts = self.rasterize_cell(queue, &cell.text, font_size, scale, row_h, cell.bold, cell.italic);
+                let parts = self.rasterize_cell(
+                    queue,
+                    &cell.text,
+                    font_size,
+                    scale,
+                    row_h,
+                    cell.bold,
+                    cell.italic,
+                );
                 self.cache.insert(key.clone(), parts);
             }
 
@@ -230,11 +239,17 @@ impl TermTextRenderer {
 
                 let (is_color, uv_opt) = match image.content {
                     SwashContent::Color => {
-                        let uv = self.color_atlas.allocate_and_write(queue, w, h, &image.data);
+                        let uv = self
+                            .color_atlas
+                            .allocate_and_write(queue, w, h, &image.data);
                         if uv.is_none() {
                             self.color_atlas.clear();
                             self.cache.clear();
-                            (true, self.color_atlas.allocate_and_write(queue, w, h, &image.data))
+                            (
+                                true,
+                                self.color_atlas
+                                    .allocate_and_write(queue, w, h, &image.data),
+                            )
                         } else {
                             (true, uv)
                         }
@@ -244,7 +259,10 @@ impl TermTextRenderer {
                         if uv.is_none() {
                             self.mono_atlas.clear();
                             self.cache.clear();
-                            (false, self.mono_atlas.allocate_and_write(queue, w, h, &image.data))
+                            (
+                                false,
+                                self.mono_atlas.allocate_and_write(queue, w, h, &image.data),
+                            )
                         } else {
                             (false, uv)
                         }
@@ -253,14 +271,19 @@ impl TermTextRenderer {
                         // RGB3 バイトから輝度平均で R8 へ変換
                         let mask: Vec<u8> = image
                             .data
-                            .chunks_exact(3)
+                            .as_chunks::<3>()
+                            .0
+                            .iter()
                             .map(|c| ((c[0] as u16 + c[1] as u16 + c[2] as u16) / 3) as u8)
                             .collect();
                         let uv = self.mono_atlas.allocate_and_write(queue, w, h, &mask);
                         if uv.is_none() {
                             self.mono_atlas.clear();
                             self.cache.clear();
-                            (false, self.mono_atlas.allocate_and_write(queue, w, h, &mask))
+                            (
+                                false,
+                                self.mono_atlas.allocate_and_write(queue, w, h, &mask),
+                            )
                         } else {
                             (false, uv)
                         }

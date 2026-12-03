@@ -237,12 +237,7 @@ pub fn parse_unified_diff(diff_text: &str, statuses: &HashMap<String, String>) -
             if let Some(f) = cur.take() {
                 files.push(f);
             }
-            let path = rest
-                .split(" b/")
-                .nth(1)
-                .unwrap_or(rest)
-                .trim()
-                .to_string();
+            let path = rest.split(" b/").nth(1).unwrap_or(rest).trim().to_string();
             let status = statuses
                 .get(&path)
                 .cloned()
@@ -520,7 +515,11 @@ pub fn build_ai_review_prompt(review_file: &Path, state: &ReviewState) -> String
         };
         out.push_str(&format!("- Thread [{}] ({})\n", t.id, loc));
         for m in &t.messages {
-            out.push_str(&format!("  - {}: {}\n", m.author, m.body.replace('\n', " ")));
+            out.push_str(&format!(
+                "  - {}: {}\n",
+                m.author,
+                m.body.replace('\n', " ")
+            ));
         }
     }
     out
@@ -564,10 +563,7 @@ pub fn run_headless_ai_review(
             let ts = now_timestamp();
             for t in &mut state.threads {
                 if t.submitted && !t.resolved {
-                    let already_replied = t
-                        .messages
-                        .last()
-                        .is_some_and(|m| m.author == "ai");
+                    let already_replied = t.messages.last().is_some_and(|m| m.author == "ai");
                     if !already_replied {
                         t.messages.push(ReviewMessage {
                             author: "ai".to_string(),
@@ -584,6 +580,7 @@ pub fn run_headless_ai_review(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_review_panel(
     ui: &mut egui::Ui,
     bg_panel: Color32,
@@ -1039,7 +1036,11 @@ fn render_unified_file_diff(
     let avail_w = ui.available_width();
     for line in lines {
         let line_no = line.new_line.or(line.old_line);
-        let side = if line.new_line.is_some() { "new" } else { "old" };
+        let side = if line.new_line.is_some() {
+            "new"
+        } else {
+            "old"
+        };
         let is_nav = line.kind != DiffLineKind::HunkHeader && line_no.is_some();
         let row_idx = if is_nav {
             let idx = *next_nav_idx;
@@ -1076,8 +1077,7 @@ fn render_unified_file_diff(
             && !has_draft
             && (cur_y + est_h < clip.min.y - 80.0 || cur_y > clip.max.y + 80.0)
         {
-            let (rect, _) =
-                ui.allocate_exact_size(Vec2::new(avail_w, est_h), egui::Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, est_h), egui::Sense::hover());
             if is_cursor && scroll_to_cursor {
                 ui.scroll_to_rect(rect, None);
             }
@@ -1231,9 +1231,7 @@ fn render_split_file_diff(
                 let chars_per_half = ((half_w - 16.0) / 7.2).max(16.0);
                 let l_len = left.map(|l| l.text.chars().count() + 7).unwrap_or(1);
                 let r_len = right.map(|r| r.text.chars().count() + 7).unwrap_or(1);
-                let est_rows = ((l_len.max(r_len) as f32) / chars_per_half)
-                    .ceil()
-                    .max(1.0);
+                let est_rows = ((l_len.max(r_len) as f32) / chars_per_half).ceil().max(1.0);
                 let est_h = est_rows * 17.0;
                 let cur_y = ui.cursor().min.y;
                 if !has_thread
@@ -1487,7 +1485,12 @@ fn render_threads_for(
                         ("You", accent)
                     };
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(format!("{who}:")).small().strong().color(who_col));
+                        ui.label(
+                            RichText::new(format!("{who}:"))
+                                .small()
+                                .strong()
+                                .color(who_col),
+                        );
                         ui.label(RichText::new(&msg.body).small().color(fg));
                     });
                 }

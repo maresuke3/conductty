@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -159,6 +160,9 @@ pub struct GridSnapshot {
     /// OSC 9 / 777 で頼まれた最後の通知（通し番号、タイトル、本文）
     #[serde(default)]
     pub notification: Option<(u64, String, String)>,
+    /// OSC 133 で最後に終わったコマンド（通し番号、終了コード、C から D までの時間）
+    #[serde(default)]
+    pub command_finished: Option<(u64, Option<i32>, Duration)>,
 }
 
 impl GridSnapshot {
@@ -540,6 +544,10 @@ pub struct TerminalGrid {
     pub bell_seq: u64,
     /// OSC 9 / 777 で頼まれた最後の通知（通し番号、タイトル、本文）
     pub notification: Option<(u64, String, String)>,
+    /// OSC 133 で最後に終わったコマンド（通し番号、終了コード、C から D までの時間）
+    pub command_finished: Option<(u64, Option<i32>, Duration)>,
+    /// OSC 133 ; C でコマンドが動き出した時刻
+    command_started: Option<Instant>,
     /// これから書く文字の色と属性（SGR で変わる）。ch は使わない
     pen: Cell,
     pending_wrap: bool,
@@ -598,6 +606,8 @@ impl TerminalGrid {
             clipboard_seq: 0,
             bell_seq: 0,
             notification: None,
+            command_finished: None,
+            command_started: None,
             pen: Cell::default(),
             pending_wrap: false,
             autowrap: true,
@@ -682,10 +692,12 @@ impl TerminalGrid {
                         .graphemes
                         .get(cell.grapheme_id as usize - 1)
                         .map(|g| {
-                            *renumber_graphemes.entry(cell.grapheme_id).or_insert_with(|| {
-                                graphemes.push(g.clone());
-                                graphemes.len() as u32
-                            })
+                            *renumber_graphemes
+                                .entry(cell.grapheme_id)
+                                .or_insert_with(|| {
+                                    graphemes.push(g.clone());
+                                    graphemes.len() as u32
+                                })
                         })
                         .unwrap_or(0);
                 }
@@ -711,6 +723,7 @@ impl TerminalGrid {
             clipboard_write: self.clipboard_write.clone(),
             bell_seq: self.bell_seq,
             notification: self.notification.clone(),
+            command_finished: self.command_finished,
         }
     }
 
@@ -1699,9 +1712,25 @@ impl Perform for TerminalGrid {
             }
             // シェル連携: A プロンプトの始まり、B 入力の始まり、C 出力の始まり、D コマンドの終わり
             Some(133) => match params.get(1).and_then(|p| p.first()) {
-                Some(b'A') => self.pen.semantic = Semantic::Prompt,
+                Some(b'A') => {
+                    self.pen.semantic = Semantic::Prompt;
+                    // D の来なかったコマンドの時刻を、次の C の無い D に使わない
+                    self.command_started = None;
+                }
                 Some(b'B') => self.pen.semantic = Semantic::Input,
-                Some(b'C' | b'D') => self.pen.semantic = Semantic::Output,
+                Some(b'C') => {
+                    self.pen.semantic = Semantic::Output;
+                    self.command_started = Some(Instant::now());
+                }
+                // D ; 終了コード。C の無い D（空のコマンド）は数えない
+                Some(b'D') => {
+                    self.pen.semantic = Semantic::Output;
+                    if let Some(started) = self.command_started.take() {
+                        let seq = self.command_finished.map_or(0, |c| c.0) + 1;
+                        let code = params.get(2).and_then(|p| parse_number(p));
+                        self.command_finished = Some((seq, code, started.elapsed()));
+                    }
+                }
                 _ => {}
             },
             _ => self.handle_color_osc(params, bell_terminated),
@@ -2513,6 +2542,29 @@ mod tests {
         // 最後のプロンプトは画面の中にあるので、スクロールしていない状態に戻る
         grid.jump_to_prompt(5);
         assert_eq!(grid.scroll_offset, 0);
+    }
+
+    #[test]
+    fn osc_133_c_to_d_records_finished_command() {
+        let mut grid = TerminalGrid::new(10, 3);
+        // C の無い D（空のコマンド）は記録しない
+        grid.feed_bytes(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]133;D;0\x07");
+        assert_eq!(grid.command_finished, None);
+
+        grid.feed_bytes(b"\x1b]133;C\x07");
+        grid.command_started = grid.command_started.map(|t| t - Duration::from_secs(12));
+        grid.feed_bytes(b"\x1b]133;D;1\x07");
+        let (seq, code, took) = grid.snapshot().command_finished.unwrap();
+        assert_eq!((seq, code), (1, Some(1)));
+        assert!(took >= Duration::from_secs(12));
+
+        // 終了コードが無くても記録する。D は一度だけ数える
+        grid.feed_bytes(b"\x1b]133;C\x07\x1b]133;D\x07\x1b]133;D;0\x07");
+        assert_eq!(grid.command_finished.map(|c| (c.0, c.1)), Some((2, None)));
+
+        // D の来なかったコマンドは、次のプロンプトで捨てる
+        grid.feed_bytes(b"\x1b]133;C\x07\x1b]133;A\x07\x1b]133;D;0\x07");
+        assert_eq!(grid.command_finished.map(|c| c.0), Some(2));
     }
 
     #[test]
