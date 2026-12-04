@@ -311,27 +311,103 @@ jobs:
       - name: Generate Release Notes
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
-          TAG="${{ needs.plan.outputs.tag }}"
-          PREV_TAG="$(git tag --sort=-v:refname | grep -v "^${TAG}$" | head -n 1 || true)"
-          NOTES="$(gh api "repos/${{ github.repository }}/releases/generate-notes" -f tag_name="${TAG}" ${PREV_TAG:+-f previous_tag_name="${PREV_TAG}"} --jq '.body' || true)"
-          if echo "$NOTES" | grep -q "## What's Changed"; then
-            printf '%s\n' "$NOTES" > release-notes.md
-          else
-            {
-              echo "## What's Changed"
-              if [ -n "$PREV_TAG" ]; then
-                RANGE="${PREV_TAG}..${TAG}"
-              else
-                RANGE="${TAG}"
-              fi
-              git log --no-merges --pretty=format:'* %s (%h)' "$RANGE" | grep -v '^\* chore(release):' || true
-              if [ -n "$PREV_TAG" ]; then
-                echo ""
-                echo "**Full Changelog**: https://github.com/${{ github.repository }}/compare/${PREV_TAG}...${TAG}"
-              fi
-            } > release-notes.md
-          fi
+          python3 - <<'PY'
+          import json, os, re, subprocess
+
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+
+          def run(cmd):
+              return subprocess.run(cmd, text=True, capture_output=True)
+
+          tags = run(["git", "tag", "--sort=-v:refname"]).stdout.splitlines()
+          prev_tag = next((t for t in tags if t and t != tag), "")
+
+          api_cmd = ["gh", "api", f"repos/{repo}/releases/generate-notes", "-f", f"tag_name={tag}"]
+          if prev_tag:
+              api_cmd.extend(["-f", f"previous_tag_name={prev_tag}"])
+          gen_res = run(api_cmd)
+          gen_body = ""
+          if gen_res.returncode == 0:
+              try:
+                  gen_body = json.loads(gen_res.stdout).get("body", "") or ""
+              except json.JSONDecodeError:
+                  gen_body = ""
+
+          pr_nums = []
+          for m in re.finditer(r"(?:/pull/|#)(\d+)\b", gen_body):
+              n = int(m.group(1))
+              if n not in pr_nums:
+                  pr_nums.append(n)
+
+          def extract_section(body, header_pat):
+              if not body:
+                  return []
+              lines = body.splitlines()
+              capturing = False
+              items = []
+              for line in lines:
+                  if re.match(r"^\s*#{1,3}\s+", line):
+                      if capturing:
+                          break
+                      if re.search(header_pat, line, re.IGNORECASE):
+                          capturing = True
+                      continue
+                  if capturing:
+                      s = line.strip()
+                      if not s:
+                          continue
+                      s = re.sub(r"^[-*]\s*", "", s).strip()
+                      if s:
+                          items.append(s)
+              return items
+
+          jp_lines = []
+          en_lines = []
+          for n in pr_nums:
+              pr_res = run(["gh", "api", f"repos/{repo}/pulls/{n}"])
+              if pr_res.returncode != 0:
+                  continue
+              pr = json.loads(pr_res.stdout)
+              title = (pr.get("title") or "").strip()
+              if title.startswith("chore(release):"):
+                  continue
+              user = (pr.get("user") or {}).get("login", "")
+              suffix = f" (#{n}) by @{user}" if user else f" (#{n})"
+              body = pr.get("body") or ""
+              jp = extract_section(body, r"(変更概要|日本語)")
+              en = extract_section(body, r"Summary\s*\(English\)|English")
+              jp_lines.append(f"* {'; '.join(jp) if jp else title}{suffix}")
+              en_lines.append(f"* {'; '.join(en) if en else title}{suffix}")
+
+          if not jp_lines:
+              rev_range = f"{prev_tag}..{tag}" if prev_tag else tag
+              log_res = run(["git", "log", "--no-merges", "--pretty=format:* %s (%h)", rev_range])
+              commits = [
+                  l for l in log_res.stdout.splitlines()
+                  if l and not l.startswith("* chore(release):")
+              ]
+              jp_lines = commits or ["* (変更なし)"]
+              en_lines = commits or ["* (No changes)"]
+
+          out = [
+              "## 日本語 (Changes)",
+              *jp_lines,
+              "",
+              "---",
+              "",
+              "## English (What's Changed)",
+              *( [gen_body.strip()] if "## What's Changed" in gen_body or "🚀" in gen_body else en_lines ),
+          ]
+          if prev_tag and "Full Changelog" not in "\n".join(out):
+              out.extend(["", f"**Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{tag}"])
+
+          with open("release-notes.md", "w", encoding="utf-8") as f:
+              f.write("\n".join(out) + "\n")
+          PY
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

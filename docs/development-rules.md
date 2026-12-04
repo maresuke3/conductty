@@ -39,6 +39,9 @@
 
 ## 4. Git・CI・リリース運用
 
+- **ブランチ運用（GitHub Flow）**:
+  - `main` から開発用ブランチ（`feat/xxx` / `fix/xxx` / `refactor/xxx` 等）を切って開発・テストを行い、PR を作成して `main` へマージする（`develop` / 常設 `release` ブランチは作らない）。
+  - PR 作成時は [`.github/PULL_REQUEST_TEMPLATE.md`](../.github/PULL_REQUEST_TEMPLATE.md) に従い、`Summary (English)` と `変更概要 (日本語)` の両方を記載する（タグ作成時の日英リリースノート生成に使用される）。
 - **ユーザーの明示的な許可なく `commit` / `push` / リリース（タグ打ち）を行わない**。
 - **コミット粒度**: 論理的な単位で適切に分割し、必要なら `rebase` / `squash` で履歴を整理する。
 - **Push 後の CI 確認**: `origin/main` へ Push した後は GitHub Actions（`.github/workflows/ci.yml`: `Format` / `ubuntu-latest` / `macos-latest` / `windows-latest`）の通過まで確認する。

@@ -1,0 +1,25 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+      - release
+  categories:
+    - title: "🚀 Features / 新機能"
+      labels:
+        - feat
+        - enhancement
+    - title: "🐛 Bug Fixes / バグ修正"
+      labels:
+        - fix
+        - bug
+    - title: "♻️ Refactor & Performance / リファクタ・性能改善"
+      labels:
+        - refactor
+        - perf
+    - title: "📝 Documentation / ドキュメント"
+      labels:
+        - docs
+        - documentation
+    - title: "🔧 Maintenance / その他"
+      labels:
+        - "*"
