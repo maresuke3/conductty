@@ -3,6 +3,17 @@
 macOS / Windows (WSL2) / Linux 両対応の軽量 GPU ターミナルエミュレータ。  
 Ghostty 互換の操作感に加え、**左Drawer（Workspace 管理）**・**右Drawer（GitHub PR/Issue 連携 + プラグイン + `wry` 内蔵ブラウザ）**・**AI Agent 連携** を統合しています。
 
+![conductty demo](assets/showcase-demo.gif)
+
+<details>
+<summary>スクリーンショット（Dark / Light テーマ・AI Agent 状態表示）</summary>
+
+| Dark (`Tokyo Night Moon` / Agent `RUN`) | Light (`Tokyo Night Day` / Agent `ASK`) |
+| :---: | :---: |
+| ![conductty dark](assets/showcase-main.png) | ![conductty light](assets/showcase-light.png) |
+
+</details>
+
 ---
 
 ## 主な特徴
