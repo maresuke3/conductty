@@ -1324,6 +1324,70 @@ pub fn resolve_theme_preset(name: &str) -> Option<(&'static str, ResolvedTheme)>
     }
 }
 
+fn try_with_toml_path(
+    accepted: &toml::Value,
+    path: &[String],
+    val: toml::Value,
+) -> Result<toml::Value, toml::de::Error> {
+    let mut candidate = accepted.clone();
+    let mut cur = &mut candidate;
+    for key in &path[..path.len().saturating_sub(1)] {
+        cur = match cur {
+            toml::Value::Table(table) => table
+                .entry(key.clone())
+                .or_insert_with(|| toml::Value::Table(toml::map::Map::new())),
+            _ => break,
+        };
+    }
+    if let (Some(last), Some(table)) = (path.last(), cur.as_table_mut()) {
+        table.insert(last.clone(), val);
+    }
+    candidate.clone().try_into::<AppConfig>()?;
+    Ok(candidate)
+}
+
+fn apply_resilient_array(
+    accepted: &mut toml::Value,
+    path: &[String],
+    arr: Vec<toml::Value>,
+    warnings: &mut Vec<String>,
+) {
+    let mut valid = Vec::new();
+    for (idx, item) in arr.into_iter().enumerate() {
+        let mut next = valid.clone();
+        next.push(item.clone());
+        match try_with_toml_path(accepted, path, toml::Value::Array(next)) {
+            Ok(_) => valid.push(item),
+            Err(err) => warnings.push(format!("{}[{idx}]: {err}", path.join("."))),
+        }
+    }
+    if !valid.is_empty()
+        && let Ok(updated) = try_with_toml_path(accepted, path, toml::Value::Array(valid))
+    {
+        *accepted = updated;
+    }
+}
+
+fn apply_resilient_table(
+    accepted: &mut toml::Value,
+    path: &mut Vec<String>,
+    table: toml::map::Map<String, toml::Value>,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in table {
+        path.push(k);
+        match try_with_toml_path(accepted, path, v.clone()) {
+            Ok(updated) => *accepted = updated,
+            Err(err) => match v {
+                toml::Value::Table(sub) => apply_resilient_table(accepted, path, sub, warnings),
+                toml::Value::Array(arr) => apply_resilient_array(accepted, path, arr, warnings),
+                _ => warnings.push(format!("{}: {err}", path.join("."))),
+            },
+        }
+        path.pop();
+    }
+}
+
 impl AppConfig {
     pub fn load() -> Self {
         Self::load_for_os(TargetOs::current())
@@ -1334,10 +1398,12 @@ impl AppConfig {
             let paths = config_search_paths_for_os(&home, target_os);
             for path in &paths {
                 if path.is_file() {
-                    match load_toml_with_include_for_os(path, 0, target_os)
-                        .and_then(|v| v.try_into::<AppConfig>().map_err(|e| e.to_string()))
-                    {
-                        Ok(cfg) => {
+                    match load_toml_with_include_for_os(path, 0, target_os) {
+                        Ok(val) => {
+                            let (cfg, warnings) = Self::from_toml_value_resilient(val);
+                            for w in warnings {
+                                eprintln!("[conductty] config warning ({w})");
+                            }
                             eprintln!("[conductty] loaded config: {}", path.display());
                             return cfg;
                         }
@@ -1354,6 +1420,23 @@ impl AppConfig {
             );
         }
         Self::default()
+    }
+
+    /// 設定値の一部が不正でも、不正な項目だけをデフォルト値にフォールバックし、残りの有効な設定を読み込む。
+    pub fn from_toml_value_resilient(val: toml::Value) -> (Self, Vec<String>) {
+        if let Ok(cfg) = val.clone().try_into::<Self>() {
+            return (cfg, Vec::new());
+        }
+        let mut accepted = toml::Value::Table(toml::map::Map::new());
+        let mut warnings = Vec::new();
+        if let toml::Value::Table(table) = val {
+            let mut path = Vec::new();
+            apply_resilient_table(&mut accepted, &mut path, table, &mut warnings);
+        } else {
+            warnings.push("root: expected TOML table".to_string());
+        }
+        let cfg = accepted.try_into::<Self>().unwrap_or_default();
+        (cfg, warnings)
     }
 
     pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
@@ -2051,5 +2134,58 @@ tab_agent_badges = false
         assert!(!cfg.features.titlebar_tabs);
         assert!(!cfg.features.titlebar_status_badges);
         assert!(!cfg.features.tab_agent_badges);
+    }
+
+    #[test]
+    fn resilient_load_keeps_valid_fields_when_single_field_is_invalid() {
+        let raw = r#"
+[features]
+multiplexer_mode = true
+floating_terminal_position = "wright"
+
+[appearance]
+font_size = 20.0
+theme = "Tokyo Night"
+"#;
+        let val: toml::Value = toml::from_str(raw).unwrap();
+        let (cfg, warnings) = AppConfig::from_toml_value_resilient(val);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("features.floating_terminal_position"));
+        assert!(cfg.features.multiplexer_mode);
+        assert_eq!(
+            cfg.features.floating_terminal_position,
+            FloatingTerminalPosition::default()
+        );
+        assert_eq!(cfg.appearance.font_size, 20.0);
+        assert_eq!(cfg.appearance.theme, "Tokyo Night");
+    }
+
+    #[test]
+    fn resilient_load_skips_invalid_plugin_entry_while_keeping_valid_plugins() {
+        let raw = r#"
+[appearance]
+font_size = 19.0
+
+[[plugins]]
+id = "github"
+name = "GitHub"
+category = "tasks"
+command = "conductty-plugin-github"
+enabled = true
+
+[[plugins]]
+id = "broken"
+name = "Broken"
+category = "tasks"
+command = "conductty-plugin-broken"
+surface = "bogus_surface"
+"#;
+        let val: toml::Value = toml::from_str(raw).unwrap();
+        let (cfg, warnings) = AppConfig::from_toml_value_resilient(val);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("plugins[1]"));
+        assert_eq!(cfg.appearance.font_size, 19.0);
+        assert_eq!(cfg.plugins.len(), 1);
+        assert_eq!(cfg.plugins[0].id, "github");
     }
 }
