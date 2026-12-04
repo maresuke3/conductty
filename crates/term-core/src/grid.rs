@@ -163,6 +163,9 @@ pub struct GridSnapshot {
     /// OSC 133 で最後に終わったコマンド（通し番号、終了コード、C から D までの時間）
     #[serde(default)]
     pub command_finished: Option<(u64, Option<i32>, Duration)>,
+    /// OSC 7501 (Program Status Protocol) で通知されたエージェント状態
+    #[serde(default)]
+    pub agent_status: Option<crate::agent::OscAgentState>,
 }
 
 impl GridSnapshot {
@@ -546,6 +549,8 @@ pub struct TerminalGrid {
     pub notification: Option<(u64, String, String)>,
     /// OSC 133 で最後に終わったコマンド（通し番号、終了コード、C から D までの時間）
     pub command_finished: Option<(u64, Option<i32>, Duration)>,
+    /// OSC 7501 (Program Status Protocol) で通知されたエージェント状態
+    pub agent_status: Option<crate::agent::OscAgentState>,
     /// OSC 133 ; C でコマンドが動き出した時刻
     command_started: Option<Instant>,
     /// これから書く文字の色と属性（SGR で変わる）。ch は使わない
@@ -607,6 +612,7 @@ impl TerminalGrid {
             bell_seq: 0,
             notification: None,
             command_finished: None,
+            agent_status: None,
             command_started: None,
             pen: Cell::default(),
             pending_wrap: false,
@@ -724,6 +730,7 @@ impl TerminalGrid {
             bell_seq: self.bell_seq,
             notification: self.notification.clone(),
             command_finished: self.command_finished,
+            agent_status: self.agent_status.clone(),
         }
     }
 
@@ -1716,6 +1723,8 @@ impl Perform for TerminalGrid {
                     self.pen.semantic = Semantic::Prompt;
                     // D の来なかったコマンドの時刻を、次の C の無い D に使わない
                     self.command_started = None;
+                    // シェルプロンプトに戻ったら残った OSC 7501 状態をクリアする
+                    self.agent_status = None;
                 }
                 Some(b'B') => self.pen.semantic = Semantic::Input,
                 Some(b'C') => {
@@ -1733,6 +1742,12 @@ impl Perform for TerminalGrid {
                 }
                 _ => {}
             },
+            // OSC 7501 (Program Status Protocol): AI Agent 等の状態通知
+            Some(7501) => {
+                if let Some(parsed) = crate::agent::parse_osc_7501(params) {
+                    self.agent_status = parsed;
+                }
+            }
             _ => self.handle_color_osc(params, bell_terminated),
         }
     }
@@ -2565,6 +2580,28 @@ mod tests {
         // D の来なかったコマンドは、次のプロンプトで捨てる
         grid.feed_bytes(b"\x1b]133;C\x07\x1b]133;A\x07\x1b]133;D;0\x07");
         assert_eq!(grid.command_finished.map(|c| c.0), Some(2));
+    }
+
+    #[test]
+    fn osc_7501_records_and_clears_agent_status() {
+        let mut grid = TerminalGrid::new(20, 4);
+        grid.feed_bytes("\x1b]7501;working;今日の予定を立てています\x07".as_bytes());
+        let st = grid.snapshot().agent_status.unwrap();
+        assert_eq!(st.status, crate::agent::AgentStatus::Running);
+        assert_eq!(st.message.as_deref(), Some("今日の予定を立てています"));
+
+        grid.feed_bytes(b"\x1b]7501;blocked\x07");
+        assert_eq!(
+            grid.snapshot().agent_status.unwrap().status,
+            crate::agent::AgentStatus::Ask
+        );
+
+        grid.feed_bytes(b"\x1b]7501;clear\x07");
+        assert_eq!(grid.snapshot().agent_status, None);
+
+        // シェルプロンプト (OSC 133;A) に戻ったら残った OSC 7501 もクリアする
+        grid.feed_bytes(b"\x1b]7501;working\x07\x1b]133;A\x07");
+        assert_eq!(grid.snapshot().agent_status, None);
     }
 
     #[test]

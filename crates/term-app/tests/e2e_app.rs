@@ -648,6 +648,66 @@ fn run_e2e_suite(
             std::thread::sleep(Duration::from_millis(150));
         }
 
+        // OSC 7501 (working) が画面の Ask 文言より優先して RUN になること
+        let r_osc = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: "printf '\\033]7501;working;planning\\007'; sleep 0.6\r".to_string(),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r_osc, "SendKeys OSC 7501 working")?;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match app.send_action(&MuxRequest::ListAgents)? {
+                MuxResponse::Agents { agents } => {
+                    if agents.iter().any(|a| {
+                        a.pane_id == initial_pane
+                            && a.status.eq_ignore_ascii_case("run")
+                            && a.summary.contains("planning")
+                    }) {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out waiting for OSC 7501 RUN agent on pane {initial_pane}: {agents:?}"
+                        ));
+                    }
+                }
+                other => return Err(format!("unexpected ListAgents response: {other:?}")),
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+
+        // 完了メッセージ (✻ Brewed for 12s) + プロンプトに戻ったときに RUN に張り付かず WAIT/DONE へ遷移すること
+        let r_done = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: "printf '\\033]7501;clear\\007Claude Code v1.0\\n✻ Brewed for 12s\\n────────\\n❯ \\n? for shortcuts\\n'; sleep 1.2\r".to_string(),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r_done, "SendKeys agent finished")?;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match app.send_action(&MuxRequest::ListAgents)? {
+                MuxResponse::Agents { agents } => {
+                    if agents.iter().any(|a| {
+                        a.pane_id == initial_pane
+                            && (a.status.eq_ignore_ascii_case("wait")
+                                || a.status.eq_ignore_ascii_case("done"))
+                    }) {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out waiting for WAIT/DONE agent after completion on pane {initial_pane}: {agents:?}"
+                        ));
+                    }
+                }
+                other => return Err(format!("unexpected ListAgents response: {other:?}")),
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+
         if let Some(tab_pid) = tab_pane_opt {
             let r1 = app.send_action(&MuxRequest::FocusPane { pane_id: tab_pid })?;
             expect_ok_or_state(r1, "FocusPane(tab_pane)")?;

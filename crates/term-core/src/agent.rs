@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::grid::GridSnapshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +31,7 @@ impl AgentKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentStatus {
     Ask,
     Running,
@@ -55,6 +57,68 @@ pub struct PaneAgentState {
     pub summary: String,
     pub last_hash: u64,
     pub last_changed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OscAgentState {
+    pub status: AgentStatus,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub kind_hint: Option<String>,
+}
+
+pub fn parse_osc_7501(params: &[&[u8]]) -> Option<Option<OscAgentState>> {
+    let args: Vec<String> = params
+        .get(1..)?
+        .iter()
+        .map(|p| String::from_utf8_lossy(p).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if args.is_empty() {
+        return Some(None);
+    }
+
+    let mut status_str: Option<&str> = None;
+    let mut message: Option<String> = None;
+    let mut kind_hint: Option<String> = None;
+
+    for arg in &args {
+        if let Some((k, v)) = arg.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            match key.as_str() {
+                "status" | "state" => status_str = Some(val),
+                "message" | "summary" | "detail" if !val.is_empty() => {
+                    message = Some(val.to_string());
+                }
+                "agent" | "kind" if !val.is_empty() => {
+                    kind_hint = Some(val.to_string());
+                }
+                _ => {}
+            }
+        } else if status_str.is_none() {
+            status_str = Some(arg.as_str());
+        } else if message.is_none() {
+            message = Some(arg.clone());
+        }
+    }
+
+    let raw = status_str?.trim().to_ascii_lowercase();
+    let status = match raw.as_str() {
+        "working" | "running" | "progress" | "busy" => AgentStatus::Running,
+        "blocked" | "ask" | "approval" | "permission" | "input" => AgentStatus::Ask,
+        "idle" | "waiting" | "ready" => AgentStatus::Waiting,
+        "done" | "completed" | "finished" => AgentStatus::Done,
+        "clear" | "none" | "off" | "exit" => return Some(None),
+        _ => return None,
+    };
+
+    Some(Some(OscAgentState {
+        status,
+        message,
+        kind_hint,
+    }))
 }
 
 pub const AGENT_RUNNING_GRACE: Duration = Duration::from_millis(2500);
@@ -194,7 +258,7 @@ fn detect_fallback_agent_kind(lines: &[String]) -> Option<AgentKind> {
 }
 
 fn contains_spinner(text: &str) -> bool {
-    text.chars().any(|c| {
+    let has_braille_or_circle = text.chars().any(|c| {
         matches!(
             c,
             '⠋' | '⠙'
@@ -219,7 +283,23 @@ fn contains_spinner(text: &str) -> bool {
                 | '◑'
                 | '◒'
         )
-    })
+    });
+    if has_braille_or_circle {
+        return true;
+    }
+    let trimmed = text.trim_start();
+    let is_sparkle = trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '✻' | '✽' | '✶' | '✳' | '✢' | '✦' | '✧'))
+        && trimmed.chars().nth(1) == Some(' ');
+    // Claude Code は完了サマリーにも `✻ Brewed for 12s` 等を残すため、進行中（… / ...）だけスピナー扱いする
+    is_sparkle && (trimmed.ends_with('…') || trimmed.ends_with("..."))
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    let t = line.trim();
+    t.chars().count() >= 4 && t.chars().all(|c| matches!(c, '─' | '━' | '-' | '═'))
 }
 
 fn is_ask_line(lower: &str) -> bool {
@@ -234,7 +314,6 @@ fn is_ask_line(lower: &str) -> bool {
         || lower.contains("enter to confirm")
         || lower.contains("enter to select")
         || lower.contains("space to select")
-        || lower.contains("esc to cancel")
         || lower.contains("select an option")
         || lower.contains("waiting for your")
         || lower.contains("yes, allow")
@@ -247,12 +326,18 @@ fn is_ask_line(lower: &str) -> bool {
 fn is_running_line(raw: &str, lower: &str) -> bool {
     contains_spinner(raw)
         || lower.contains("esc to interrupt")
+        || lower.contains("esc to stop")
         || lower.contains("ctrl+c to cancel")
         || lower.contains("ctrl+c to interrupt")
+        || lower.contains("ctrl+c to stop")
         || lower.contains("thinking...")
         || lower.contains("thinking…")
         || lower.contains("working...")
         || lower.contains("working…")
+        || lower.contains("generating...")
+        || lower.contains("generating…")
+        || lower.contains("planning...")
+        || lower.contains("planning…")
 }
 
 fn is_done_line(lower: &str) -> bool {
@@ -346,6 +431,18 @@ pub fn detect_pane_agent(
     now_ms: u64,
     prev: Option<&PaneAgentState>,
 ) -> Option<PaneAgentState> {
+    detect_pane_agent_with_osc(lines, title, text_hash, now_ms, prev, None)
+}
+
+/// ペインの表示行と OSC 7501 通知から、現在稼働中の AI Agent 種別とステータスを判定する。
+pub fn detect_pane_agent_with_osc(
+    lines: &[String],
+    title: Option<&str>,
+    text_hash: u64,
+    now_ms: u64,
+    prev: Option<&PaneAgentState>,
+    osc_status: Option<&OscAgentState>,
+) -> Option<PaneAgentState> {
     if lines.is_empty() {
         return None;
     }
@@ -387,9 +484,12 @@ pub fn detect_pane_agent(
     }
 
     let active_ui = has_active_agent_ui(active_lines);
-    let kind = detect_explicit_agent_kind(active_lines)
+    let kind = osc_status
+        .and_then(|o| o.kind_hint.as_deref())
+        .and_then(detect_agent_kind_from_title)
+        .or_else(|| detect_explicit_agent_kind(active_lines))
         .or_else(|| {
-            if active_ui {
+            if active_ui || osc_status.is_some() {
                 title.and_then(detect_agent_kind_from_title)
             } else {
                 None
@@ -397,7 +497,8 @@ pub fn detect_pane_agent(
         })
         .or_else(|| prev.map(|p| p.kind))
         .or_else(|| detect_ui_hint_agent_kind(active_lines))
-        .or_else(|| detect_fallback_agent_kind(active_lines))?;
+        .or_else(|| detect_fallback_agent_kind(active_lines))
+        .or_else(|| osc_status.map(|_| AgentKind::Unknown))?;
 
     let last_changed_ms = match prev {
         Some(p) if p.kind == kind && p.last_hash == text_hash => p.last_changed_ms,
@@ -407,33 +508,80 @@ pub fn detect_pane_agent(
     let active_tail_start = active_lines.len().saturating_sub(12);
     let active_tail = &active_lines[active_tail_start..];
 
+    if let Some(osc) = osc_status {
+        let summary = osc
+            .message
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| active_tail.last().map(String::as_str))
+            .map(|s| truncate_summary(s, 44))
+            .unwrap_or_default();
+        return Some(PaneAgentState {
+            kind,
+            status: osc.status,
+            summary,
+            last_hash: text_hash,
+            last_changed_ms,
+        });
+    }
+
     let mut status = None;
     let mut summary_line: Option<&str> = None;
 
-    // 下から順に走査し、より新しい（下にある）Running と Ask のうち先に見つかった方を優先する
-    // （過去の確認プロンプトが上に残っていても、下でタスク実行中なら Running にする）
-    for line in active_tail.iter().rev() {
+    // 最後の水平線 (───) より下にある UI 領域だけから Ask を判定し、会話本文の誤検知を防ぐ。
+    // Running と Ask の両方が見つかった場合は、より下にある方を優先する。
+    let last_rule_idx = active_tail.iter().rposition(|l| is_horizontal_rule(l));
+    let mut last_running: Option<(usize, &str)> = None;
+    let mut last_ask: Option<(usize, &str)> = None;
+    for (idx, line) in active_tail.iter().enumerate().rev() {
         let lower = line.to_lowercase();
-        if is_running_line(line, &lower) {
-            status = Some(AgentStatus::Running);
-            summary_line = Some(line.as_str());
-            break;
+        if last_running.is_none() && is_running_line(line, &lower) {
+            last_running = Some((idx, line.as_str()));
         }
-        if !is_agent_prompt(line) && is_ask_line(&lower) {
-            status = Some(AgentStatus::Ask);
-            summary_line = Some(line.as_str());
+        let in_prompt_region = last_rule_idx.is_none_or(|r| idx > r);
+        if last_ask.is_none() && in_prompt_region && !is_agent_prompt(line) && is_ask_line(&lower) {
+            last_ask = Some((idx, line.as_str()));
+        }
+        if last_running.is_some() && last_ask.is_some() {
             break;
         }
     }
 
-    if status.is_none()
-        && let Some(last) = active_tail.last()
-    {
-        let lower = last.to_lowercase();
-        if is_done_line(&lower) {
-            status = Some(AgentStatus::Done);
-        } else if is_agent_prompt(last) {
-            status = Some(AgentStatus::Waiting);
+    match (last_running, last_ask) {
+        (Some((r_idx, r_line)), Some((a_idx, a_line))) => {
+            if r_idx >= a_idx {
+                status = Some(AgentStatus::Running);
+                summary_line = Some(r_line);
+            } else {
+                status = Some(AgentStatus::Ask);
+                summary_line = Some(a_line);
+            }
+        }
+        (Some((_, r_line)), None) => {
+            status = Some(AgentStatus::Running);
+            summary_line = Some(r_line);
+        }
+        (None, Some((_, a_line))) => {
+            status = Some(AgentStatus::Ask);
+            summary_line = Some(a_line);
+        }
+        (None, None) => {}
+    }
+
+    if status.is_none() {
+        for (idx, line) in active_tail.iter().enumerate().rev() {
+            if last_rule_idx.is_some_and(|r| idx <= r) {
+                break;
+            }
+            let lower = line.to_lowercase();
+            if is_done_line(&lower) {
+                status = Some(AgentStatus::Done);
+                break;
+            }
+            if is_agent_prompt(line) {
+                status = Some(AgentStatus::Waiting);
+                break;
+            }
         }
     }
 
@@ -672,5 +820,74 @@ mod tests {
 
         let continued = detect_pane_agent(&lines, None, 902, 1500, Some(&from_title)).unwrap();
         assert_eq!(continued.kind, AgentKind::Antigravity);
+    }
+
+    #[test]
+    fn running_with_esc_to_cancel_footer_prefers_running() {
+        let lines = vec![
+            "Claude Code v1.0".to_string(),
+            "✻ 今日の予定を立てています…".to_string(),
+            "────────".to_string(),
+            "❯ ".to_string(),
+            "esc to cancel · ? for shortcuts".to_string(),
+        ];
+        let state = detect_pane_agent(&lines, None, 903, 1000, None).unwrap();
+        assert_eq!(state.kind, AgentKind::ClaudeCode);
+        assert_eq!(state.status, AgentStatus::Running);
+    }
+
+    #[test]
+    fn ask_keywords_above_horizontal_rule_do_not_trigger_ask_while_waiting() {
+        let lines = vec![
+            "Claude Code v1.0".to_string(),
+            "Select an option [y/n]".to_string(),
+            "────────".to_string(),
+            "❯ ".to_string(),
+            "? for shortcuts".to_string(),
+        ];
+        let state = detect_pane_agent(&lines, None, 904, 1000, None).unwrap();
+        assert_eq!(state.kind, AgentKind::ClaudeCode);
+        assert_eq!(state.status, AgentStatus::Waiting);
+    }
+
+    #[test]
+    fn osc_7501_overrides_screen_heuristics() {
+        let lines = vec![
+            "Claude Code v1.0".to_string(),
+            "Allow once? [y/n]".to_string(),
+        ];
+        let osc = OscAgentState {
+            status: AgentStatus::Running,
+            message: Some("今日の予定を立てています".to_string()),
+            kind_hint: None,
+        };
+        let state = detect_pane_agent_with_osc(&lines, None, 905, 1000, None, Some(&osc)).unwrap();
+        assert_eq!(state.kind, AgentKind::ClaudeCode);
+        assert_eq!(state.status, AgentStatus::Running);
+        assert_eq!(state.summary, "今日の予定を立てています");
+    }
+
+    #[test]
+    fn claude_completed_summary_with_sparkle_transitions_from_running_to_waiting() {
+        let running_lines = vec![
+            "Claude Code v1.0".to_string(),
+            "✻ 今日の予定を立てています…".to_string(),
+            "────────".to_string(),
+            "❯ ".to_string(),
+            "esc to cancel · ? for shortcuts".to_string(),
+        ];
+        let running = detect_pane_agent(&running_lines, None, 906, 1000, None).unwrap();
+        assert_eq!(running.status, AgentStatus::Running);
+
+        let done_lines = vec![
+            "Claude Code v1.0".to_string(),
+            "✻ Brewed for 12s".to_string(),
+            "────────".to_string(),
+            "❯ ".to_string(),
+            "? for shortcuts".to_string(),
+        ];
+        let waiting = detect_pane_agent(&done_lines, None, 907, 2000, Some(&running)).unwrap();
+        assert_eq!(waiting.kind, AgentKind::ClaudeCode);
+        assert_eq!(waiting.status, AgentStatus::Waiting);
     }
 }

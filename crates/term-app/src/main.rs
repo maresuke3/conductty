@@ -23,7 +23,9 @@ use global_hotkey::{
     hotkey::{Code as HotKeyCode, HotKey, Modifiers as HotKeyModifiers},
 };
 use markdown_html::{markdown_contains_mermaid, render_markdown_to_html};
-use term_core::agent::{AgentStatus, PaneAgentState, detect_pane_agent, snapshot_visible_lines};
+use term_core::agent::{
+    AgentStatus, PaneAgentState, detect_pane_agent_with_osc, snapshot_visible_lines,
+};
 use term_core::config::{
     AppConfig, FloatingTerminalPosition, LeftDrawerMode, ResolvedTheme, THEME_PRESETS, find_theme,
 };
@@ -2841,7 +2843,7 @@ impl App {
         let mut next_gens = HashMap::new();
         let mut should_ring = false;
         let mut request_attention = false;
-        let mut notify_msg: Option<(PaneId, String, String)> = None;
+        let mut notify_msgs: Vec<(PaneId, String, String)> = Vec::new();
 
         for (ws_idx, ws) in self.manager.workspaces.iter().enumerate() {
             for (tab_idx, tab) in ws.tabs.iter().enumerate() {
@@ -2891,9 +2893,14 @@ impl App {
                         continue;
                     };
                     let (lines, hash) = snapshot_visible_lines(&snap);
-                    if let Some(mut detected) =
-                        detect_pane_agent(&lines, snap.title.as_deref(), hash, now_ms, prev)
-                    {
+                    if let Some(mut detected) = detect_pane_agent_with_osc(
+                        &lines,
+                        snap.title.as_deref(),
+                        hash,
+                        now_ms,
+                        prev,
+                        snap.agent_status.as_ref(),
+                    ) {
                         let watching = self.window_focused && pane_id == focused;
                         let notice = agent_notice(prev.map(|p| p.status), detected.status);
                         let became_ask = notice == Some(AgentNotice::Ask);
@@ -2942,7 +2949,7 @@ impl App {
                             } else {
                                 format!("{}: {}", ws.name, detected.summary)
                             };
-                            notify_msg = Some((pane_id, title, body));
+                            notify_msgs.push((pane_id, title, body));
                         }
                         next_states.insert(pane_id, detected);
                     }
@@ -2961,11 +2968,12 @@ impl App {
         {
             window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
         }
-        if let Some((pane_id, title, body)) = notify_msg
-            && self.config.features.desktop_notifications
+        if self.config.features.desktop_notifications
             && self.config.features.agent_desktop_notifications
         {
-            self.show_notification(&title, &body, Some(pane_id));
+            for (pane_id, title, body) in notify_msgs {
+                self.show_notification(&title, &body, Some(pane_id));
+            }
         }
     }
 
