@@ -49,3 +49,4 @@ brew install --cask --no-quarantine conductty
 ```
 
 - **自己アップデート時の権限維持**: `conductty update` 実行時はローカル自己署名証明書（`Conductty Local Signing`）で `.app` を自動再署名するため、Downloads / Desktop などの macOS プライバシー権限が維持されます（旧版からの初回移行時のみ `conductty update --re-sign` を 1 回実行してください）。
+- **Intel Mac サポート方針**: 最初のメジャーリリース（`v1.0.0`）完了までは `aarch64-apple-darwin` / `x86_64-apple-darwin` の両方を対象とし、メジャーリリース完了後は Intel Mac（`x86_64-apple-darwin`）を非対応（Apple Silicon のみ）とする。
