@@ -65,3 +65,13 @@
 | `Ctrl + Shift + C` / `Cmd + C` | 選択中のテキストをコピー |
 | `Ctrl + V` / `Ctrl + Shift + V` / `Cmd + V` | クリップボードの内容をペースト |
 | マウスホイール（ペイン上） | スクロールバック履歴を上下スクロール（最大 2000 行） |
+
+---
+
+## URL クリック操作（OSC 8 ＋ プレーンテキスト URL）
+
+| 操作 | 動作 | 備考 |
+| :--- | :--- | :--- |
+| `Cmd`（macOS） / `Ctrl`（Win/Linux）＋ホバー | URL 上でカーソルを指アイコンにし下線を表示 | `Shift` 併用時も有効 |
+| `Cmd + クリック`（macOS） / `Ctrl + クリック`（Win/Linux） | **内蔵ブラウザ（右Drawer）** で URL を開く | `embedded_browser = false` または Linux 等非対応 OS では OS デフォルトブラウザへフォールバック |
+| `Cmd + Shift + クリック`（macOS） / `Ctrl + Shift + クリック`（Win/Linux） | **OS のデフォルトブラウザ** で URL を開く | — |

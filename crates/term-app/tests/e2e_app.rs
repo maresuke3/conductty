@@ -1102,6 +1102,75 @@ fn run_e2e_suite(
         ));
     }
 
+    // URL 検出（OSC 8 + プレーンテキスト URL）の確認
+    println!("[e2e:{mode_label}] verifying OSC 8 & plain-text URL output and detection...");
+    let case_url = (|| -> Result<(), String> {
+        let r_focus = app.send_action(&MuxRequest::FocusPane {
+            pane_id: initial_pane,
+        })?;
+        expect_ok_or_state(r_focus, "FocusPane initial_pane for URL test")?;
+        let r = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: "printf '\\n\\033]8;;https://osc8.example.com/a\\007OSC8LINK\\033]8;;\\007\\nhttps://plain.example.com/b.\\n'\r".to_string(),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r, "SendKeys URL printf")?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match app.send_action(&MuxRequest::CapturePane {
+                pane_id: initial_pane,
+            })? {
+                MuxResponse::Captured { text, .. }
+                    if text.contains("OSC8LINK")
+                        && text.contains("https://plain.example.com/b.") =>
+                {
+                    break;
+                }
+                MuxResponse::Captured { text, .. } if Instant::now() >= deadline => {
+                    return Err(format!("timed out waiting for URL output in pane:\n{text}"));
+                }
+                _ if Instant::now() >= deadline => {
+                    return Err("timed out waiting for URL output in pane".to_string());
+                }
+                _ => std::thread::sleep(Duration::from_millis(80)),
+            }
+        }
+
+        if app.mux_addr.is_some() {
+            match app.send_action(&MuxRequest::PollSnapshots)? {
+                MuxResponse::State { snapshots, .. } => {
+                    let (_, snap) = snapshots
+                        .iter()
+                        .find(|(pid, _)| *pid == initial_pane)
+                        .ok_or_else(|| "initial_pane snapshot not found".to_string())?;
+                    let mut found_osc8 = false;
+                    let mut found_plain = false;
+                    for row in 0..snap.rows {
+                        for col in 0..snap.cols {
+                            if let Some(link) = snap.link_at(col, row) {
+                                if link.url == "https://osc8.example.com/a" {
+                                    found_osc8 = true;
+                                } else if link.url == "https://plain.example.com/b" {
+                                    found_plain = true;
+                                }
+                            }
+                        }
+                    }
+                    if !found_osc8 || !found_plain {
+                        return Err(format!(
+                            "URL detection in mux snapshot failed: osc8={found_osc8}, plain={found_plain}"
+                        ));
+                    }
+                }
+                other => return Err(format!("unexpected PollSnapshots response: {other:?}")),
+            }
+        }
+
+        Ok(())
+    })();
+    results.push(("OSC 8 ＋ プレーンテキスト URL 検出", case_url));
+
     // Case 14: タブ / ペイン終了 & 右ドロワープラグイン稼働後のプロセス生存確認
     println!(
         "[e2e:{mode_label}] [14/14] closing extra panes via `exit` & ClosePane, then verifying process health..."
