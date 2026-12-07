@@ -732,6 +732,183 @@ fn run_e2e_suite(
     })();
     results.push(("AI Agent 状態検出 & タブ間フォーカス切替", case11));
 
+    // Case 11.5: AI Agent 入力中・フォーカス移動時の WAIT 維持 & 非視聴 RUN->DONE->WAIT 遷移
+    println!(
+        "[e2e:{mode_label}] [11.5/15] verifying AI Agent WAIT stability across input/focus changes and DONE->WAIT on refocus..."
+    );
+    let case11_focus = (|| -> Result<(), String> {
+        let wait_for_status = |app: &mut E2eHarness,
+                               expected: &[&str],
+                               timeout: Duration|
+         -> Result<String, String> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                match app.send_action(&MuxRequest::ListAgents)? {
+                    MuxResponse::Agents { agents } => {
+                        if let Some(found) = agents.iter().find(|a| a.pane_id == initial_pane)
+                            && expected
+                                .iter()
+                                .any(|s| found.status.eq_ignore_ascii_case(s))
+                        {
+                            return Ok(found.status.clone());
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(format!(
+                                "timed out waiting for status {:?} on pane {initial_pane}: {agents:?}",
+                                expected
+                            ));
+                        }
+                    }
+                    other => return Err(format!("unexpected ListAgents response: {other:?}")),
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        };
+
+        // 前ケースの残存 TUI 表示をクリアしてクリーンなシェル状態から開始する
+        let r_reset = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: "printf '\\033[2J\\033[H'; echo __CASE11_5_READY__\r".to_string(),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r_reset, "SendKeys reset before case11_focus")?;
+        let reset_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let MuxResponse::Captured { text, .. } =
+                app.send_action(&MuxRequest::CapturePane {
+                    pane_id: initial_pane,
+                })?
+                && text.contains("__CASE11_5_READY__")
+            {
+                let _ = app.send_action(&MuxRequest::ListAgents)?;
+                break;
+            }
+            if Instant::now() >= reset_deadline {
+                return Err("timed out waiting for __CASE11_5_READY__".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // 1. 上下水平線に挟まれたプロンプトで入力中・他ペイン/タブ/ワークスペース移動しても WAIT のまま維持されること
+        let r_wait = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: "sh -c 'printf \"\\033[2J\\033[HClaude Code v1.0\\n✻ Brewed for 12s\\n────────\\n❯ \\n────────\\n? for shortcuts\\n\"; sleep 0.6; printf \"\\033[4;1H❯ typing a message\\n\"; sleep 4.0'\r".to_string(),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r_wait, "SendKeys boxed waiting prompt")?;
+        wait_for_status(app, &["wait"], Duration::from_secs(10))?;
+
+        // 別ペイン・別タブ・別ワークスペースへ順番にフォーカスを移す
+        if let Some(sp) = split_right_pane {
+            let r = app.send_action(&MuxRequest::FocusPane { pane_id: sp })?;
+            expect_ok_or_state(r, "FocusPane(split_right_pane)")?;
+        }
+        if let Some(tp) = tab_pane_opt {
+            let r = app.send_action(&MuxRequest::FocusPane { pane_id: tp })?;
+            expect_ok_or_state(r, "FocusPane(tab_pane)")?;
+        }
+        let r_ws = app.send_action(&MuxRequest::SpawnPane {
+            kind: SpawnKind::NewWorkspace,
+        })?;
+        expect_ok_or_state(r_ws, "NewWorkspace for agent stability check")?;
+
+        // 2.5秒 (AGENT_RUNNING_GRACE) 以上経過しても RUN や DONE に誤遷移しないこと
+        let check_until = Instant::now() + Duration::from_millis(2900);
+        while Instant::now() < check_until {
+            match app.send_action(&MuxRequest::ListAgents)? {
+                MuxResponse::Agents { agents } => {
+                    if let Some(a) = agents.iter().find(|a| a.pane_id == initial_pane)
+                        && !a.status.eq_ignore_ascii_case("wait")
+                    {
+                        let _ = app.send_action(&MuxRequest::CloseWorkspace { idx: 1 });
+                        return Err(format!(
+                            "agent on pane {initial_pane} falsely transitioned to {} while typing/unfocused",
+                            a.status
+                        ));
+                    }
+                }
+                other => {
+                    let _ = app.send_action(&MuxRequest::CloseWorkspace { idx: 1 });
+                    return Err(format!("unexpected ListAgents response: {other:?}"));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+
+        let r_close_ws = app.send_action(&MuxRequest::CloseWorkspace { idx: 1 })?;
+        expect_ok_or_state(r_close_ws, "CloseWorkspace after stability check")?;
+
+        let r_ctrl_c = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: "\x03".to_string(),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r_ctrl_c, "Ctrl+C waiting sleep")?;
+        std::thread::sleep(Duration::from_millis(150));
+
+        // 2. 非視聴状態で本当に RUN -> 完了 したら DONE になり、フォーカスしたら WAIT に戻ること
+        if let Some(tp) = tab_pane_opt {
+            let r = app.send_action(&MuxRequest::FocusPane { pane_id: tp })?;
+            expect_ok_or_state(r, "FocusPane(tab_pane) before RUN")?;
+        }
+
+        let r_run = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: "sh -c 'printf \"\\033[2J\\033[HClaude Code v1.0\\n✻ Working on task…\\n────────\\n❯ \\n────────\\nesc to interrupt · ? for shortcuts\\n\"; sleep 0.6; printf \"\\033[2J\\033[HClaude Code v1.0\\nRunning cargo build...\\n> Note: markdown quote\\n\"; sleep 2.8; printf \"\\033[2J\\033[HClaude Code v1.0\\n✻ Brewed for 5s\\n────────\\n❯ \\n────────\\n? for shortcuts\\n\"; sleep 5.0'\r".to_string(),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r_run, "SendKeys running agent while unfocused")?;
+        wait_for_status(app, &["run"], Duration::from_secs(10))?;
+
+        // 2.5秒以上スピナー無しの停滞・Markdown引用出力が続いても誤って WAIT/DONE にならないこと
+        let run_check_until = Instant::now() + Duration::from_millis(2600);
+        while Instant::now() < run_check_until {
+            match app.send_action(&MuxRequest::ListAgents)? {
+                MuxResponse::Agents { agents } => {
+                    if let Some(a) = agents.iter().find(|a| a.pane_id == initial_pane)
+                        && !a.status.eq_ignore_ascii_case("run")
+                    {
+                        return Err(format!(
+                            "running agent on pane {initial_pane} falsely transitioned to {} during stalled output / markdown quote",
+                            a.status
+                        ));
+                    }
+                }
+                other => return Err(format!("unexpected ListAgents response: {other:?}")),
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+
+        if app.mux_addr.is_none() {
+            wait_for_status(app, &["done"], Duration::from_secs(10))?;
+            let r_focus = app.send_action(&MuxRequest::FocusPane {
+                pane_id: initial_pane,
+            })?;
+            expect_ok_or_state(r_focus, "FocusPane(initial_pane) to clear DONE")?;
+            // バックグラウンド実行時は OS ウィンドウ非フォーカスの場合があるため WAIT/DONE いずれも許容
+            wait_for_status(app, &["wait", "done"], Duration::from_secs(5))?;
+        } else {
+            wait_for_status(app, &["wait", "done"], Duration::from_secs(10))?;
+            let r_focus = app.send_action(&MuxRequest::FocusPane {
+                pane_id: initial_pane,
+            })?;
+            expect_ok_or_state(r_focus, "FocusPane(initial_pane) in mux")?;
+        }
+
+        let r_ctrl_c3 = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: "\x03".to_string(),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r_ctrl_c3, "Ctrl+C cleanup")?;
+        std::thread::sleep(Duration::from_millis(150));
+        Ok(())
+    })();
+    results.push((
+        "AI Agent 入力中・フォーカス移動時の WAIT 維持 & DONE->WAIT 遷移",
+        case11_focus,
+    ));
+
     // Case 12: Kitty インライン画像プロトコル送信 & 生存確認
     println!("[e2e:{mode_label}] [12/15] verifying Kitty inline image sequence handling...");
     let case12 = (|| -> Result<(), String> {

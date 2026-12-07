@@ -383,16 +383,37 @@ fn is_shell_prompt(line: &str) -> bool {
 
 fn is_agent_prompt(line: &str) -> bool {
     let t = line.trim();
+    let boxed = t.starts_with('│') || t.starts_with('┃');
     let stripped = t.trim_start_matches(['│', '┃', ' ']);
-    stripped == ">"
-        || stripped == "❯"
-        || stripped == "›"
-        || stripped.starts_with("> ")
-        || stripped.starts_with("❯ ")
-        || stripped.starts_with("› ")
+    if stripped == ">" {
+        return true;
+    }
+    if boxed
+        && stripped
+            .strip_prefix('>')
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        return true;
+    }
+    stripped
+        .strip_prefix(['❯', '›'])
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
         || stripped.starts_with("codex>")
         || stripped.starts_with("aider>")
         || stripped.starts_with("gemini>")
+}
+
+fn find_prompt_or_done(lines: &[String]) -> Option<AgentStatus> {
+    for line in lines.iter().rev() {
+        let lower = line.to_lowercase();
+        if is_done_line(&lower) {
+            return Some(AgentStatus::Done);
+        }
+        if is_agent_prompt(line) {
+            return Some(AgentStatus::Waiting);
+        }
+    }
+    None
 }
 
 fn truncate_summary(s: &str, max_chars: usize) -> String {
@@ -569,30 +590,39 @@ pub fn detect_pane_agent_with_osc(
     }
 
     if status.is_none() {
-        for (idx, line) in active_tail.iter().enumerate().rev() {
-            if last_rule_idx.is_some_and(|r| idx <= r) {
-                break;
-            }
-            let lower = line.to_lowercase();
-            if is_done_line(&lower) {
-                status = Some(AgentStatus::Done);
-                break;
-            }
-            if is_agent_prompt(line) {
-                status = Some(AgentStatus::Waiting);
-                break;
+        let below_last_rule = match last_rule_idx {
+            Some(r) => &active_tail[r + 1..],
+            None => active_tail,
+        };
+        status = find_prompt_or_done(below_last_rule);
+
+        // Claude Code / Codex 等は入力欄の上下に水平線 (────) を描画するため、
+        // 最後の水平線が下枠である場合は直前の水平線との間（入力ボックス内）も確認する。
+        if status.is_none()
+            && let Some(r_tail) = last_rule_idx
+        {
+            let last_rule_in_active = active_tail_start + r_tail;
+            if let Some(prev_rule_in_active) = active_lines[..last_rule_in_active]
+                .iter()
+                .rposition(|l| is_horizontal_rule(l))
+            {
+                status = find_prompt_or_done(
+                    &active_lines[prev_rule_in_active + 1..last_rule_in_active],
+                );
             }
         }
     }
 
     if status.is_none() {
-        let recently_active = prev.is_some_and(|p| {
+        let keep_running = prev.is_some_and(|p| {
             p.kind == kind
-                && (text_hash != p.last_hash
-                    || now_ms.saturating_sub(last_changed_ms)
-                        < AGENT_RUNNING_GRACE.as_millis() as u64)
+                && (p.status == AgentStatus::Running
+                    || (p.status == AgentStatus::Ask
+                        && (text_hash != p.last_hash
+                            || now_ms.saturating_sub(last_changed_ms)
+                                < AGENT_RUNNING_GRACE.as_millis() as u64)))
         });
-        status = Some(if recently_active {
+        status = Some(if keep_running {
             AgentStatus::Running
         } else {
             AgentStatus::Waiting
@@ -889,5 +919,118 @@ mod tests {
         let waiting = detect_pane_agent(&done_lines, None, 907, 2000, Some(&running)).unwrap();
         assert_eq!(waiting.kind, AgentKind::ClaudeCode);
         assert_eq!(waiting.status, AgentStatus::Waiting);
+    }
+
+    #[test]
+    fn waiting_prompt_between_horizontal_rules_stays_waiting_while_typing() {
+        let initial_lines = vec![
+            "Claude Code v1.0".to_string(),
+            "✻ Brewed for 12s".to_string(),
+            "────────".to_string(),
+            "❯ ".to_string(),
+            "────────".to_string(),
+            "? for shortcuts".to_string(),
+        ];
+        let initial = detect_pane_agent(&initial_lines, None, 1000, 1000, None).unwrap();
+        assert_eq!(initial.kind, AgentKind::ClaudeCode);
+        assert_eq!(initial.status, AgentStatus::Waiting);
+
+        let typing_lines = vec![
+            "Claude Code v1.0".to_string(),
+            "✻ Brewed for 12s".to_string(),
+            "────────".to_string(),
+            "❯ fix".to_string(),
+            "────────".to_string(),
+            "? for shortcuts".to_string(),
+        ];
+        let typing = detect_pane_agent(&typing_lines, None, 1001, 1200, Some(&initial)).unwrap();
+        assert_eq!(typing.status, AgentStatus::Waiting);
+
+        let more_typing_lines = vec![
+            "Claude Code v1.0".to_string(),
+            "✻ Brewed for 12s".to_string(),
+            "────────".to_string(),
+            "❯ fix the bug".to_string(),
+            "────────".to_string(),
+            "? for shortcuts".to_string(),
+        ];
+        let more_typing =
+            detect_pane_agent(&more_typing_lines, None, 1002, 1500, Some(&typing)).unwrap();
+        assert_eq!(more_typing.status, AgentStatus::Waiting);
+    }
+
+    #[test]
+    fn waiting_agent_does_not_become_running_on_hash_change_without_running_signal() {
+        let initial_lines = vec![
+            "Claude Code v1.0".to_string(),
+            "────────".to_string(),
+            "❯ ".to_string(),
+            "────────".to_string(),
+            "? for shortcuts".to_string(),
+        ];
+        let initial = detect_pane_agent(&initial_lines, None, 1100, 1000, None).unwrap();
+        assert_eq!(initial.status, AgentStatus::Waiting);
+
+        // 例えばフォーカス喪失や複数行入力でプロンプト行が見えなくなりハッシュが変わっても、
+        // 実行シグナルがなければ Waiting のまま維持する
+        let redrawn_lines = vec![
+            "Claude Code v1.0".to_string(),
+            "────────".to_string(),
+            "wrapped input line".to_string(),
+            "────────".to_string(),
+            "? for shortcuts (dimmed)".to_string(),
+        ];
+        let redrawn = detect_pane_agent(&redrawn_lines, None, 1101, 1200, Some(&initial)).unwrap();
+        assert_eq!(redrawn.status, AgentStatus::Waiting);
+    }
+
+    #[test]
+    fn prompt_between_horizontal_rules_ignores_history_above_top_rule() {
+        let lines = vec![
+            "Claude Code v1.0".to_string(),
+            "Select an option [y/n]".to_string(),
+            "> old markdown quote".to_string(),
+            "────────".to_string(),
+            "❯ hello".to_string(),
+            "────────".to_string(),
+            "? for shortcuts".to_string(),
+        ];
+        let state = detect_pane_agent(&lines, None, 1200, 1000, None).unwrap();
+        assert_eq!(state.kind, AgentKind::ClaudeCode);
+        assert_eq!(state.status, AgentStatus::Waiting);
+    }
+
+    #[test]
+    fn running_agent_stays_running_after_grace_when_no_prompt_or_done_appears() {
+        let initial_lines = vec!["Claude Code v1.0".to_string(), "⠋ Thinking...".to_string()];
+        let initial = detect_pane_agent(&initial_lines, None, 1300, 1000, None).unwrap();
+        assert_eq!(initial.status, AgentStatus::Running);
+
+        let stalled_lines = vec![
+            "Claude Code v1.0".to_string(),
+            "Running cargo build...".to_string(),
+        ];
+        let stalled = detect_pane_agent(&stalled_lines, None, 1301, 1100, Some(&initial)).unwrap();
+        assert_eq!(stalled.status, AgentStatus::Running);
+
+        // 2.5秒 (AGENT_RUNNING_GRACE) 以上出力が止まっても、プロンプトや完了シグナルがなければ Running を維持する
+        let after_grace =
+            detect_pane_agent(&stalled_lines, None, 1301, 5000, Some(&stalled)).unwrap();
+        assert_eq!(after_grace.status, AgentStatus::Running);
+    }
+
+    #[test]
+    fn markdown_blockquote_or_diff_gt_in_output_does_not_end_running_state() {
+        let initial_lines = vec!["Claude Code v1.0".to_string(), "⠋ Thinking...".to_string()];
+        let initial = detect_pane_agent(&initial_lines, None, 1400, 1000, None).unwrap();
+        assert_eq!(initial.status, AgentStatus::Running);
+
+        let quote_lines = vec![
+            "Claude Code v1.0".to_string(),
+            "Here is the diff:".to_string(),
+            "> Note: markdown quote".to_string(),
+        ];
+        let continued = detect_pane_agent(&quote_lines, None, 1401, 1500, Some(&initial)).unwrap();
+        assert_eq!(continued.status, AgentStatus::Running);
     }
 }
