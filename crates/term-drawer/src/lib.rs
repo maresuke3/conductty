@@ -131,26 +131,7 @@ impl DrawerSnapshot {
     }
 }
 
-pub fn validate_http_url(url: &str) -> Result<&str, String> {
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return Err("URL must use http:// or https://".to_string());
-    }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
-    {
-        return Err("URL contains invalid characters".to_string());
-    }
-    let after_scheme = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or("");
-    if after_scheme.is_empty() || after_scheme.starts_with('/') {
-        return Err("URL host is empty".to_string());
-    }
-    Ok(trimmed)
-}
+pub use term_core::url::validate_http_url;
 
 pub fn sanitize_terminal_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

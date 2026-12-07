@@ -3674,6 +3674,7 @@ version = "0.3.11"
 dependencies = [
  "serde",
  "serde_json",
+ "term-core",
  "tokio",
 ]
 

@@ -41,6 +41,7 @@ use term_core::mouse::{
     MouseAction, MouseButton as CoreMouseButton, MouseEvent as CoreMouseEvent, encode_mouse,
 };
 use term_core::pty::PtySession;
+use term_core::url::HoveredLink;
 use term_drawer::{
     DrawerEffect, DrawerItem, DrawerSection, DrawerSnapshot, fetch_plugin_snapshot,
     format_item_for_pane, invoke_plugin_action, validate_http_url,
@@ -110,6 +111,7 @@ struct QuickTerminalWindow {
     term_rect: Option<CoreRect>,
     selection: Option<((usize, usize), (usize, usize))>,
     selecting: bool,
+    hovered_link: Option<HoveredLink>,
     ime_preedit: Option<(String, Option<(usize, usize)>)>,
     keys_sent_to_pty: std::collections::HashSet<PhysicalKey>,
     wheel_pixel_acc: f64,
@@ -557,7 +559,7 @@ struct App {
     /// カーソルの点滅を数え始めた時刻。キーを打つと戻して、打っている間はカーソルを見せる
     cursor_blink_epoch: std::time::Instant,
     /// Cmd（Mac 以外は Ctrl）を押しながらマウスを重ねているリンクの URI
-    hovered_link: Option<String>,
+    hovered_link: Option<(PaneId, HoveredLink)>,
     /// ウィンドウに付けているタイトル
     window_title: String,
     /// server のペインごとに、クリップボードへ反映した OSC 52 の通し番号
@@ -648,6 +650,38 @@ fn compute_terminal_area(
         width: (w - left_w - right_w).max(100.0),
         height: (h - top_y).max(80.0),
     }
+}
+
+fn quick_hit_test_cell(q: &QuickTerminalWindow, pad_x: f32, pad_y: f32) -> Option<(usize, usize)> {
+    let rect = q.term_rect?;
+    if q.cursor_pos.x < rect.x
+        || q.cursor_pos.x > rect.x + rect.width
+        || q.cursor_pos.y < rect.y
+        || q.cursor_pos.y > rect.y + rect.height
+    {
+        return None;
+    }
+    let (char_w, row_h) = q.cell_size;
+    let col = ((q.cursor_pos.x - rect.x - pad_x).max(0.0) / char_w).floor() as usize;
+    let row = ((q.cursor_pos.y - rect.y - pad_y).max(0.0) / row_h).floor() as usize;
+    Some((col, row))
+}
+
+fn update_quick_hovered_link(q: &mut QuickTerminalWindow, pad_x: f32, pad_y: f32) {
+    let hovered = is_link_modifier_held(cfg!(target_os = "macos"), q.modifiers)
+        .then(|| quick_hit_test_cell(q, pad_x, pad_y))
+        .flatten()
+        .and_then(|(col, row)| q.runtime.grid.lock().ok().and_then(|g| g.link_at(col, row)));
+    if hovered == q.hovered_link {
+        return;
+    }
+    q.window.set_cursor(if hovered.is_some() {
+        winit::window::CursorIcon::Pointer
+    } else {
+        winit::window::CursorIcon::Default
+    });
+    q.window.request_redraw();
+    q.hovered_link = hovered;
 }
 
 impl App {
@@ -1246,6 +1280,7 @@ impl App {
             term_rect: None,
             selection: None,
             selecting: false,
+            hovered_link: None,
             ime_preedit: None,
             keys_sent_to_pty: std::collections::HashSet::new(),
             wheel_pixel_acc: 0.0,
@@ -2112,24 +2147,45 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// セルが指す OSC 8 のリンクの URI
-    fn link_at(&self, pane_id: PaneId, col: usize, row: usize) -> Option<String> {
-        if self.config.features.multiplexer_mode {
-            let snap = self.mux_snapshots.get(&pane_id)?;
-            let id = snap.cells.get(row * snap.cols + col)?.link?;
-            return snap.links.get(id as usize).cloned();
+    /// セルが指すリンク（OSC 8 優先 + プレーンテキスト URL）
+    fn link_at(&self, pane_id: PaneId, col: usize, row: usize) -> Option<HoveredLink> {
+        if let Some(overlay) = self.overlay_runtime(pane_id) {
+            return overlay.grid.lock().ok()?.link_at(col, row);
         }
-        let g = self.panes.get(&pane_id)?.grid.lock().ok()?;
-        let id = g.visible_cell(col, row)?.link?;
-        g.links.get(id as usize).cloned()
+        if self.config.features.multiplexer_mode {
+            return self.mux_snapshots.get(&pane_id)?.link_at(col, row);
+        }
+        self.panes
+            .get(&pane_id)?
+            .grid
+            .lock()
+            .ok()?
+            .link_at(col, row)
     }
 
     /// リンクを開くときに押す修飾キー（Ghostty と同じく Mac は Cmd、ほかは Ctrl）
     fn link_modifier_held(&self) -> bool {
-        if cfg!(target_os = "macos") {
-            self.modifiers.super_key()
-        } else {
-            self.modifiers.control_key()
+        is_link_modifier_held(cfg!(target_os = "macos"), self.modifiers)
+    }
+
+    /// 修飾キー＋クリックでリンクを開く（Shift なしなら内蔵ブラウザ、Shift ありまたは非対応時は外部ブラウザ）
+    fn open_terminal_link(&mut self, url: String, shift_held: bool) {
+        let supports_embedded = cfg!(any(target_os = "macos", target_os = "windows"));
+        match decide_link_open_target(
+            shift_held,
+            self.config.features.embedded_browser,
+            supports_embedded,
+        ) {
+            LinkOpenTarget::EmbeddedBrowser => {
+                self.right_drawer_open = true;
+                self.pending_browser_url = Some(url);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            LinkOpenTarget::ExternalBrowser => {
+                open_url(&url);
+            }
         }
     }
 
@@ -2139,7 +2195,9 @@ impl App {
             .link_modifier_held()
             .then(|| self.hit_test_cell(self.cursor_pos))
             .flatten()
-            .and_then(|(pane_id, col, row)| self.link_at(pane_id, col, row));
+            .and_then(|(pane_id, col, row)| {
+                self.link_at(pane_id, col, row).map(|link| (pane_id, link))
+            });
         if hovered == self.hovered_link {
             return;
         }
@@ -3495,50 +3553,41 @@ impl App {
             }
             WindowEvent::ModifiersChanged(new_mods) => {
                 q.modifiers = new_mods.state();
+                update_quick_hovered_link(
+                    &mut q,
+                    self.config.appearance.window_padding_x,
+                    self.config.appearance.window_padding_y,
+                );
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let scale = q.window.scale_factor() as f32;
                 q.cursor_pos = Pos2::new(position.x as f32 / scale, position.y as f32 / scale);
+                update_quick_hovered_link(
+                    &mut q,
+                    self.config.appearance.window_padding_x,
+                    self.config.appearance.window_padding_y,
+                );
                 if q.selecting
-                    && let Some(rect) = q.term_rect
-                    && q.cursor_pos.x >= rect.x
-                    && q.cursor_pos.x <= rect.x + rect.width
-                    && q.cursor_pos.y >= rect.y
-                    && q.cursor_pos.y <= rect.y + rect.height
+                    && let Some((col, row)) = quick_hit_test_cell(
+                        &q,
+                        self.config.appearance.window_padding_x,
+                        self.config.appearance.window_padding_y,
+                    )
                     && let Some((start, _)) = q.selection
                 {
-                    let (char_w, row_h) = q.cell_size;
-                    let col = ((q.cursor_pos.x - rect.x - self.config.appearance.window_padding_x)
-                        .max(0.0)
-                        / char_w)
-                        .floor() as usize;
-                    let row = ((q.cursor_pos.y - rect.y - self.config.appearance.window_padding_y)
-                        .max(0.0)
-                        / row_h)
-                        .floor() as usize;
                     q.selection = Some((start, (col, row)));
                     q.window.request_redraw();
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => match (button, state) {
                 (MouseButton::Left, ElementState::Pressed) => {
-                    if let Some(rect) = q.term_rect
-                        && q.cursor_pos.x >= rect.x
-                        && q.cursor_pos.x <= rect.x + rect.width
-                        && q.cursor_pos.y >= rect.y
-                        && q.cursor_pos.y <= rect.y + rect.height
-                    {
-                        let (char_w, row_h) = q.cell_size;
-                        let col =
-                            ((q.cursor_pos.x - rect.x - self.config.appearance.window_padding_x)
-                                .max(0.0)
-                                / char_w)
-                                .floor() as usize;
-                        let row =
-                            ((q.cursor_pos.y - rect.y - self.config.appearance.window_padding_y)
-                                .max(0.0)
-                                / row_h)
-                                .floor() as usize;
+                    if let Some(link) = q.hovered_link.clone() {
+                        self.open_terminal_link(link.url, q.modifiers.shift_key());
+                    } else if let Some((col, row)) = quick_hit_test_cell(
+                        &q,
+                        self.config.appearance.window_padding_x,
+                        self.config.appearance.window_padding_y,
+                    ) {
                         q.selection = Some(((col, row), (col, row)));
                         q.selecting = true;
                         q.window.request_redraw();
@@ -3814,7 +3863,7 @@ impl App {
                                     selection.map(|(s, e)| (QUICK_PANE_ID, s, e)),
                                     &theme,
                                     cursor_look,
-                                    None,
+                                    q.hovered_link.as_ref(),
                                     &mut glyph_cells,
                                 );
                                 ime_cursor_rect = Some(render_ime_preedit(
@@ -3857,6 +3906,9 @@ impl App {
                         cursor_rect,
                         should_interrupt_composition: false,
                     });
+                }
+                if q.hovered_link.is_some() {
+                    platform_output.cursor_icon = egui::CursorIcon::PointingHand;
                 }
                 q.egui_state
                     .handle_platform_output(&q.window, platform_output);
@@ -4441,11 +4493,11 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     return;
                 }
-                // Cmd（Mac 以外は Ctrl）+クリックで OSC 8 のリンクを開く。マウスの報告や選択より先に見る
+                // Cmd（Mac 以外は Ctrl）+クリックでリンクを開く（Shift なしなら内蔵ブラウザ、ありなら外部ブラウザ）。マウスの報告や選択より先に見る
                 if (button, state) == (MouseButton::Left, ElementState::Pressed)
-                    && let Some(url) = self.hovered_link.clone()
+                    && let Some((_, link)) = self.hovered_link.clone()
                 {
-                    open_url(&url);
+                    self.open_terminal_link(link.url, self.modifiers.shift_key());
                     return;
                 }
                 let core_button = match button {
@@ -6712,7 +6764,10 @@ impl ApplicationHandler<UserEvent> for App {
                                 let pane_hovered_link = if is_previewing {
                                     None
                                 } else {
-                                    hovered_link.as_deref()
+                                    hovered_link
+                                        .as_ref()
+                                        .filter(|(pid, _)| *pid == *pane_id)
+                                        .map(|(_, link)| link)
                                 };
                                 let painter = ui.painter().with_clip_rect(egui_rect);
 
@@ -7854,7 +7909,10 @@ impl ApplicationHandler<UserEvent> for App {
                                         selection.filter(|(p, _, _)| *p == FLOATING_PANE_ID),
                                         &theme,
                                         cursor_look,
-                                        hovered_link.as_deref(),
+                                        hovered_link
+                                            .as_ref()
+                                            .filter(|(pid, _)| *pid == FLOATING_PANE_ID)
+                                            .map(|(_, link)| link),
                                         &mut float_glyphs,
                                     );
                                     ime_cursor_rect = Some(render_ime_preedit(
@@ -7958,6 +8016,9 @@ impl ApplicationHandler<UserEvent> for App {
                         cursor_rect,
                         should_interrupt_composition: false,
                     });
+                }
+                if hovered_link.is_some() {
+                    platform_output.cursor_icon = egui::CursorIcon::PointingHand;
                 }
                 egui_state.handle_platform_output(window, platform_output);
 
@@ -9288,7 +9349,7 @@ fn render_grid_snapshot(
     selection: Option<PaneSelection>,
     theme: &ResolvedTheme,
     cursor: CursorLook,
-    hovered_link: Option<&str>,
+    hovered_link: Option<&HoveredLink>,
     out_glyphs: &mut Vec<DrawGlyphCell>,
 ) {
     let sel_range = selection.map(|(_, a, b)| {
@@ -9394,12 +9455,8 @@ fn render_grid_snapshot(
             } else {
                 fg_color
             };
-            // Cmd を押しながら重ねているリンクには下線を引く
-            let is_hovered_link = hovered_link.is_some_and(|url| {
-                cell.link
-                    .and_then(|id| snap.links.get(id as usize))
-                    .is_some_and(|u| u == url)
-            });
+            // Cmd / Ctrl を押しながら重ねているリンクには下線を引く
+            let is_hovered_link = hovered_link.is_some_and(|link| link.contains(row, col));
             let deco = Cell {
                 underline: if is_hovered_link {
                     Underline::Single
@@ -10482,6 +10539,32 @@ fn build_chime_wav() -> Vec<u8> {
         buf.extend_from_slice(&sample.to_le_bytes());
     }
     buf
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkOpenTarget {
+    EmbeddedBrowser,
+    ExternalBrowser,
+}
+
+fn is_link_modifier_held(is_macos: bool, modifiers: ModifiersState) -> bool {
+    if is_macos {
+        modifiers.super_key()
+    } else {
+        modifiers.control_key()
+    }
+}
+
+fn decide_link_open_target(
+    shift_held: bool,
+    embedded_browser_enabled: bool,
+    supports_embedded_browser: bool,
+) -> LinkOpenTarget {
+    if !shift_held && embedded_browser_enabled && supports_embedded_browser {
+        LinkOpenTarget::EmbeddedBrowser
+    } else {
+        LinkOpenTarget::ExternalBrowser
+    }
 }
 
 fn open_url(url: &str) {
@@ -12243,5 +12326,42 @@ mod tests {
         assert_eq!(find_pane_location(&manager, 3), Some((0, 1)));
         assert_eq!(find_pane_location(&manager, 4), Some((1, 0)));
         assert_eq!(find_pane_location(&manager, 999), None);
+    }
+
+    #[test]
+    fn link_modifier_and_open_target_branching() {
+        let cmd = ModifiersState::SUPER;
+        let ctrl = ModifiersState::CONTROL;
+        let cmd_shift = ModifiersState::SUPER | ModifiersState::SHIFT;
+        let ctrl_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+
+        assert!(is_link_modifier_held(true, cmd));
+        assert!(is_link_modifier_held(true, cmd_shift));
+        assert!(!is_link_modifier_held(true, ctrl));
+
+        assert!(is_link_modifier_held(false, ctrl));
+        assert!(is_link_modifier_held(false, ctrl_shift));
+        assert!(!is_link_modifier_held(false, cmd));
+
+        // Shift なし + embedded_browser 有効 + 対応 OS => 内蔵ブラウザ
+        assert_eq!(
+            decide_link_open_target(false, true, true),
+            LinkOpenTarget::EmbeddedBrowser
+        );
+        // Shift あり => 外部ブラウザ
+        assert_eq!(
+            decide_link_open_target(true, true, true),
+            LinkOpenTarget::ExternalBrowser
+        );
+        // embedded_browser 無効 => 外部ブラウザへフォールバック
+        assert_eq!(
+            decide_link_open_target(false, false, true),
+            LinkOpenTarget::ExternalBrowser
+        );
+        // 内蔵ブラウザ非対応 OS（Linux 等）=> 外部ブラウザへフォールバック
+        assert_eq!(
+            decide_link_open_target(false, true, false),
+            LinkOpenTarget::ExternalBrowser
+        );
     }
 }

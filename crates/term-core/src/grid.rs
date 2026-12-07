@@ -191,6 +191,20 @@ impl GridSnapshot {
             |cell| self.cell_grapheme(cell),
         )
     }
+
+    /// 指定 `(col, row)` にあるリンク（OSC 8 優先 + プレーンテキスト URL）を返す。
+    pub fn link_at(&self, col: usize, row: usize) -> Option<crate::url::HoveredLink> {
+        if row >= self.rows {
+            return None;
+        }
+        crate::url::link_at_in_row(
+            self.cols,
+            row,
+            col,
+            |c| self.cells.get(row * self.cols + c),
+            &self.links,
+        )
+    }
 }
 
 fn extract_text_with<'a, F, G>(
@@ -1121,6 +1135,20 @@ impl TerminalGrid {
         } else {
             self.cell(col, abs_row - sb_len)
         }
+    }
+
+    /// 指定 `(col, row)` にあるリンク（OSC 8 優先 + プレーンテキスト URL）を返す。
+    pub fn link_at(&self, col: usize, row: usize) -> Option<crate::url::HoveredLink> {
+        if row >= self.rows {
+            return None;
+        }
+        crate::url::link_at_in_row(
+            self.cols,
+            row,
+            col,
+            |c| self.visible_cell(c, row),
+            &self.links,
+        )
     }
 
     pub fn cell(&self, col: usize, row: usize) -> Option<&Cell> {

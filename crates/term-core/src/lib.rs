@@ -6,3 +6,4 @@ pub mod kitty;
 pub mod layout;
 pub mod mouse;
 pub mod pty;
+pub mod url;
