@@ -573,7 +573,7 @@ struct App {
     /// 最後に通知音を鳴らした時刻（連続鳴動を防ぐ）
     last_sound_at: Option<std::time::Instant>,
     /// ペインごとに最後に出したエージェント通知の種類と時刻（状態が揺れても同じ通知を連発しない）
-    agent_notified_at: HashMap<PaneId, (AgentNotice, std::time::Instant)>,
+    agent_notified_at: HashMap<(PaneId, AgentNotice), std::time::Instant>,
     /// ペインごとにユーザーが最後にキー入力を送った時刻（入力直後の誤鳴動を防ぐ）
     last_user_input_at: HashMap<PaneId, std::time::Instant>,
     /// タスク完了後にまだ人間がフォーカスを当てていないペイン（フォーカスするまで DONE を維持）
@@ -2819,7 +2819,7 @@ impl App {
         self.last_agent_grid_gen.remove(&pane_id);
         self.last_user_input_at.remove(&pane_id);
         self.agent_unseen_done.remove(&pane_id);
-        self.agent_notified_at.remove(&pane_id);
+        self.agent_notified_at.retain(|(pid, _), _| *pid != pane_id);
         self.mux_last_sizes.remove(&pane_id);
         self.kitty_textures.retain(|(pid, _), _| *pid != pane_id);
     }
@@ -2836,7 +2836,6 @@ impl App {
         self.agent_scan_deferred = false;
         self.last_agent_scan = std::time::Instant::now();
         let now_ms = self.agent_scan_start.elapsed().as_millis() as u64;
-        let grace_ms = term_core::agent::AGENT_RUNNING_GRACE.as_millis() as u64;
         let focused = self.manager.active_tab().focused_pane;
         let active_ws = self.manager.active_workspace;
         let mut next_states = HashMap::new();
@@ -2848,22 +2847,28 @@ impl App {
         for (ws_idx, ws) in self.manager.workspaces.iter().enumerate() {
             for (tab_idx, tab) in ws.tabs.iter().enumerate() {
                 for pane_id in tab.all_panes() {
+                    let watching = self.window_focused && pane_id == focused;
                     let prev = self.agent_states.get(&pane_id);
                     let prev_gen = self.last_agent_grid_gen.get(&pane_id).copied();
-                    let grace_expired = prev.is_some_and(|st| {
-                        st.status == AgentStatus::Running
-                            && now_ms.saturating_sub(st.last_changed_ms) >= grace_ms
-                    });
 
                     let (snap_opt, gen_opt) = if self.config.features.multiplexer_mode {
                         let snap = self.mux_snapshots.get(&pane_id);
                         let cur_gen = snap.map(|s| s.generation);
-                        if cur_gen.is_some() && cur_gen == prev_gen && !grace_expired {
+                        if cur_gen.is_some() && cur_gen == prev_gen {
                             if let Some(g) = cur_gen {
                                 next_gens.insert(pane_id, g);
                             }
                             if let Some(st) = prev {
-                                next_states.insert(pane_id, st.clone());
+                                next_states.insert(
+                                    pane_id,
+                                    clear_unseen_done_if_watching(
+                                        watching,
+                                        pane_id,
+                                        st,
+                                        &mut self.agent_unseen_done,
+                                        &mut self.agent_notified_at,
+                                    ),
+                                );
                             }
                             continue;
                         }
@@ -2871,10 +2876,19 @@ impl App {
                     } else if let Some(rt) = self.panes.get(&pane_id) {
                         if let Ok(g) = rt.grid.lock() {
                             let cur_gen = g.generation;
-                            if Some(cur_gen) == prev_gen && !grace_expired {
+                            if Some(cur_gen) == prev_gen {
                                 next_gens.insert(pane_id, cur_gen);
                                 if let Some(st) = prev {
-                                    next_states.insert(pane_id, st.clone());
+                                    next_states.insert(
+                                        pane_id,
+                                        clear_unseen_done_if_watching(
+                                            watching,
+                                            pane_id,
+                                            st,
+                                            &mut self.agent_unseen_done,
+                                            &mut self.agent_notified_at,
+                                        ),
+                                    );
                                 }
                                 continue;
                             }
@@ -2901,7 +2915,6 @@ impl App {
                         prev,
                         snap.agent_status.as_ref(),
                     ) {
-                        let watching = self.window_focused && pane_id == focused;
                         let notice = agent_notice(prev.map(|p| p.status), detected.status);
                         let became_ask = notice == Some(AgentNotice::Ask);
                         let became_finished = notice == Some(AgentNotice::Done);
@@ -2935,14 +2948,17 @@ impl App {
                             self.window_focused && ws_idx == active_ws && tab_idx == ws.active_tab;
                         if watching {
                             // 見に来たら抑止を解き、次の Ask はすぐ知らせる
-                            self.agent_notified_at.remove(&pane_id);
+                            self.agent_notified_at.retain(|(pid, _), _| *pid != pane_id);
                         }
                         let now = std::time::Instant::now();
                         if let Some(kind) = notice
                             && !in_view
-                            && agent_notice_due(self.agent_notified_at.get(&pane_id), kind, now)
+                            && agent_notice_due(
+                                self.agent_notified_at.get(&(pane_id, kind)).copied(),
+                                now,
+                            )
                         {
-                            self.agent_notified_at.insert(pane_id, (kind, now));
+                            self.agent_notified_at.insert((pane_id, kind), now);
                             let title = format!("{} - {kind:?}", detected.kind.label());
                             let body = if detected.summary.is_empty() {
                                 ws.name.clone()
@@ -2952,6 +2968,8 @@ impl App {
                             notify_msgs.push((pane_id, title, body));
                         }
                         next_states.insert(pane_id, detected);
+                    } else {
+                        self.agent_unseen_done.remove(&pane_id);
                     }
                 }
             }
@@ -9624,10 +9642,27 @@ fn tab_agent_badge(statuses: impl Iterator<Item = AgentStatus>) -> Option<AgentS
 }
 
 /// OS 通知の対象になるエージェントの状態遷移
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum AgentNotice {
     Ask,
     Done,
+}
+
+fn clear_unseen_done_if_watching(
+    watching: bool,
+    pane_id: PaneId,
+    prev: &PaneAgentState,
+    agent_unseen_done: &mut std::collections::HashSet<PaneId>,
+    agent_notified_at: &mut HashMap<(PaneId, AgentNotice), std::time::Instant>,
+) -> PaneAgentState {
+    let mut st = prev.clone();
+    if watching {
+        agent_notified_at.retain(|(pid, _), _| *pid != pane_id);
+        if agent_unseen_done.remove(&pane_id) && st.status == AgentStatus::Done {
+            st.status = AgentStatus::Waiting;
+        }
+    }
+    st
 }
 
 /// 前回 → 今回の状態から、知らせるべき遷移を返す（Ask に入った / Running・Ask から終わった）
@@ -9646,12 +9681,8 @@ fn agent_notice(prev: Option<AgentStatus>, next: AgentStatus) -> Option<AgentNot
 /// 同じペインの同じ種類の通知は、検出が揺れても AGENT_NOTICE_COOLDOWN の間は出さない
 const AGENT_NOTICE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
-fn agent_notice_due(
-    last: Option<&(AgentNotice, std::time::Instant)>,
-    kind: AgentNotice,
-    now: std::time::Instant,
-) -> bool {
-    last.is_none_or(|(k, t)| *k != kind || now.duration_since(*t) >= AGENT_NOTICE_COOLDOWN)
+fn agent_notice_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|t| now.duration_since(t) >= AGENT_NOTICE_COOLDOWN)
 }
 
 /// コマンドパレットで選んだときにすること
@@ -11515,13 +11546,46 @@ mod tests {
     fn agent_notice_cooldown_suppresses_repeats_of_same_kind() {
         let t0 = std::time::Instant::now();
         let soon = t0 + std::time::Duration::from_secs(1);
-        let last = (AgentNotice::Ask, t0);
-        assert!(agent_notice_due(None, AgentNotice::Ask, t0));
-        assert!(!agent_notice_due(Some(&last), AgentNotice::Ask, soon));
-        assert!(agent_notice_due(Some(&last), AgentNotice::Done, soon));
+        assert!(agent_notice_due(None, t0));
+        assert!(!agent_notice_due(Some(t0), soon));
+        assert!(agent_notice_due(Some(t0), t0 + AGENT_NOTICE_COOLDOWN));
+    }
+
+    #[test]
+    fn agent_notice_cooldown_suppresses_alternating_ask_and_done() {
+        let t0 = std::time::Instant::now();
+        let mut notified: HashMap<(PaneId, AgentNotice), std::time::Instant> = HashMap::new();
+
+        // t=0s: Ask fires
         assert!(agent_notice_due(
-            Some(&last),
-            AgentNotice::Ask,
+            notified.get(&(1, AgentNotice::Ask)).copied(),
+            t0
+        ));
+        notified.insert((1, AgentNotice::Ask), t0);
+
+        // t=1s: Done fires once
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        assert!(agent_notice_due(
+            notified.get(&(1, AgentNotice::Done)).copied(),
+            t1
+        ));
+        notified.insert((1, AgentNotice::Done), t1);
+
+        // t=2s, t=3s: Alternating Ask / Done within 30s must be suppressed
+        let t2 = t0 + std::time::Duration::from_secs(2);
+        let t3 = t0 + std::time::Duration::from_secs(3);
+        assert!(!agent_notice_due(
+            notified.get(&(1, AgentNotice::Ask)).copied(),
+            t2
+        ));
+        assert!(!agent_notice_due(
+            notified.get(&(1, AgentNotice::Done)).copied(),
+            t3
+        ));
+
+        // After cooldown, Ask is due again
+        assert!(agent_notice_due(
+            notified.get(&(1, AgentNotice::Ask)).copied(),
             t0 + AGENT_NOTICE_COOLDOWN
         ));
     }
@@ -11537,6 +11601,31 @@ mod tests {
         );
         assert_eq!(tab_agent_badge([Waiting].into_iter()), None);
         assert_eq!(tab_agent_badge(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn clear_unseen_done_transitions_done_to_waiting_only_when_watching() {
+        let mut unseen = std::collections::HashSet::from([1]);
+        let mut notified = HashMap::from([((1, AgentNotice::Done), std::time::Instant::now())]);
+        let done_state = PaneAgentState {
+            kind: term_core::agent::AgentKind::ClaudeCode,
+            status: AgentStatus::Done,
+            summary: "❯ ".to_string(),
+            last_hash: 42,
+            last_changed_ms: 1000,
+        };
+
+        let still_unseen =
+            clear_unseen_done_if_watching(false, 1, &done_state, &mut unseen, &mut notified);
+        assert_eq!(still_unseen.status, AgentStatus::Done);
+        assert!(unseen.contains(&1));
+        assert!(notified.contains_key(&(1, AgentNotice::Done)));
+
+        let watched =
+            clear_unseen_done_if_watching(true, 1, &done_state, &mut unseen, &mut notified);
+        assert_eq!(watched.status, AgentStatus::Waiting);
+        assert!(!unseen.contains(&1));
+        assert!(!notified.contains_key(&(1, AgentNotice::Done)));
     }
 
     #[test]
