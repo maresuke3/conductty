@@ -570,8 +570,8 @@ struct App {
     pane_signals_seen: HashMap<PaneId, (u64, u64, u64)>,
     /// ベルが鳴ったが、まだ見ていないペイン（タブに 🔔 を付ける）
     bell_pending: std::collections::HashSet<PaneId>,
-    /// 最後にデスクトップの通知を出した時刻（出しすぎないため）
-    last_notification_at: Option<std::time::Instant>,
+    /// ペインごとに最後にデスクトップの通知を出した時刻（出しすぎないため）
+    last_notification_at: HashMap<Option<PaneId>, std::time::Instant>,
     /// 最後に通知音を鳴らした時刻（連続鳴動を防ぐ）
     last_sound_at: Option<std::time::Instant>,
     /// ペインごとに最後に出したエージェント通知の種類と時刻（状態が揺れても同じ通知を連発しない）
@@ -2335,16 +2335,13 @@ impl App {
         }
     }
 
-    /// 1 秒に 1 回までデスクトップの通知を出す（アプリが連続で送っても通知であふれないように）
+    /// ペインごとに 1 秒に 1 回までデスクトップの通知を出す（アプリが連続で送っても通知であふれないように）
     fn show_notification(&mut self, title: &str, body: &str, pane_id: Option<PaneId>) {
         let now = std::time::Instant::now();
-        if self
-            .last_notification_at
-            .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(1))
-        {
+        if !notification_due_for_pane(&self.last_notification_at, pane_id, now) {
             return;
         }
-        self.last_notification_at = Some(now);
+        self.last_notification_at.insert(pane_id, now);
         notify::send(
             if title.is_empty() { "conductty" } else { title },
             body,
@@ -2882,6 +2879,15 @@ impl App {
         self.kitty_textures.retain(|(pid, _), _| *pid != pane_id);
     }
 
+    fn schedule_deferred_agent_scan(&mut self) {
+        if let Some(next) =
+            deferred_agent_scan_deadline(self.agent_scan_deferred, self.last_agent_scan)
+        {
+            self.pending_redraw_deadline =
+                Some(self.pending_redraw_deadline.map_or(next, |d| d.min(next)));
+        }
+    }
+
     fn refresh_agent_states(&mut self) {
         self.refresh_agent_states_inner(false);
     }
@@ -3046,10 +3052,9 @@ impl App {
         }
         if self.config.features.desktop_notifications
             && self.config.features.agent_desktop_notifications
+            && let Some((pane_id, title, body)) = coalesce_agent_notifications(&notify_msgs)
         {
-            for (pane_id, title, body) in notify_msgs {
-                self.show_notification(&title, &body, Some(pane_id));
-            }
+            self.show_notification(&title, &body, pane_id);
         }
     }
 
@@ -4071,6 +4076,9 @@ impl ApplicationHandler<UserEvent> for App {
                     let is_minimized = window.is_minimized().unwrap_or(false);
                     if self.window_occluded || is_minimized {
                         self.pending_occluded_redraw = true;
+                        self.handle_pane_signals();
+                        self.refresh_agent_states();
+                        self.schedule_deferred_agent_scan();
                     } else {
                         let min_interval = if self.window_focused {
                             std::time::Duration::from_millis(16)
@@ -4338,10 +4346,20 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(deadline) = self.pending_redraw_deadline {
             if std::time::Instant::now() >= deadline {
                 self.pending_redraw_deadline = None;
+                if self.agent_scan_deferred {
+                    self.handle_pane_signals();
+                    self.refresh_agent_states();
+                    self.schedule_deferred_agent_scan();
+                }
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
-                event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+                if let Some(next_deadline) = self.pending_redraw_deadline {
+                    event_loop
+                        .set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next_deadline));
+                } else {
+                    event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+                }
             } else {
                 event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(deadline));
             }
@@ -5189,6 +5207,7 @@ impl ApplicationHandler<UserEvent> for App {
                     .unwrap_or(false);
                 if self.window_occluded || is_minimized {
                     self.pending_occluded_redraw = true;
+                    self.schedule_deferred_agent_scan();
                     return;
                 }
                 self.last_redraw_at = std::time::Instant::now();
@@ -8344,11 +8363,7 @@ impl ApplicationHandler<UserEvent> for App {
                         need_redraw = true;
                     }
                 }
-                if self.agent_scan_deferred {
-                    let next = self.last_agent_scan + AGENT_SCAN_INTERVAL;
-                    self.pending_redraw_deadline =
-                        Some(self.pending_redraw_deadline.map_or(next, |d| d.min(next)));
-                }
+                self.schedule_deferred_agent_scan();
                 // Running は出力停止から AGENT_RUNNING_GRACE 経過で解除されるので、その時刻に 1 回だけ起こす
                 // (+300ms は should_throttle_agent_scan の 250ms に弾かれないための余裕)
                 let grace_ms = term_core::agent::AGENT_RUNNING_GRACE.as_millis() as u64;
@@ -8361,8 +8376,11 @@ impl ApplicationHandler<UserEvent> for App {
                     .filter(|&ms| ms > now_ms)
                     .min()
                 {
+                    let grace_deadline =
+                        self.agent_scan_start + std::time::Duration::from_millis(expiry_ms + 300);
                     self.pending_redraw_deadline = Some(
-                        self.agent_scan_start + std::time::Duration::from_millis(expiry_ms + 300),
+                        self.pending_redraw_deadline
+                            .map_or(grace_deadline, |d| d.min(grace_deadline)),
                     );
                 }
                 // 非表示・非フォーカス時でもエージェント状態遷移（Ask/完了通知）を検知する
@@ -11558,7 +11576,7 @@ fn main() {
         keys_sent_to_pty: std::collections::HashSet::new(),
         pane_signals_seen: HashMap::new(),
         bell_pending: std::collections::HashSet::new(),
-        last_notification_at: None,
+        last_notification_at: HashMap::new(),
         agent_notified_at: HashMap::new(),
         last_sound_at: None,
         last_user_input_at: HashMap::new(),
@@ -11598,6 +11616,46 @@ const AGENT_SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_milli
 
 fn should_throttle_agent_scan(elapsed: std::time::Duration) -> bool {
     elapsed < AGENT_SCAN_INTERVAL
+}
+
+fn deferred_agent_scan_deadline(
+    deferred: bool,
+    last_scan: std::time::Instant,
+) -> Option<std::time::Instant> {
+    if deferred {
+        Some(last_scan + AGENT_SCAN_INTERVAL)
+    } else {
+        None
+    }
+}
+
+fn notification_due_for_pane(
+    last_by_pane: &HashMap<Option<PaneId>, std::time::Instant>,
+    pane_id: Option<PaneId>,
+    now: std::time::Instant,
+) -> bool {
+    last_by_pane
+        .get(&pane_id)
+        .is_none_or(|t| now.duration_since(*t) >= std::time::Duration::from_secs(1))
+}
+
+fn coalesce_agent_notifications(
+    msgs: &[(PaneId, String, String)],
+) -> Option<(Option<PaneId>, String, String)> {
+    match msgs {
+        [] => None,
+        [(pane_id, title, body)] => Some((Some(*pane_id), title.clone(), body.clone())),
+        many => {
+            let first_pane = many[0].0;
+            let title = format!("{} AI Agents need attention", many.len());
+            let body = many
+                .iter()
+                .map(|(_, t, b)| format!("{t} ({b})"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some((Some(first_pane), title, body))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -11899,6 +11957,67 @@ mod tests {
         assert!(!should_throttle_agent_scan(
             std::time::Duration::from_millis(250)
         ));
+    }
+
+    #[test]
+    fn deferred_agent_scan_deadline_schedules_when_deferred() {
+        let last = std::time::Instant::now();
+        assert_eq!(deferred_agent_scan_deadline(false, last), None);
+        assert_eq!(
+            deferred_agent_scan_deadline(true, last),
+            Some(last + AGENT_SCAN_INTERVAL)
+        );
+    }
+
+    #[test]
+    fn coalesce_agent_notifications_combines_multiple_panes() {
+        assert_eq!(coalesce_agent_notifications(&[]), None);
+
+        let single = vec![(
+            1,
+            "Claude Code - Ask".to_string(),
+            "ws1: Allow once?".to_string(),
+        )];
+        assert_eq!(
+            coalesce_agent_notifications(&single),
+            Some((
+                Some(1),
+                "Claude Code - Ask".to_string(),
+                "ws1: Allow once?".to_string()
+            ))
+        );
+
+        let multi = vec![
+            (
+                1,
+                "Claude Code - Ask".to_string(),
+                "ws1: Do you want to edit?".to_string(),
+            ),
+            (2, "Codex - Done".to_string(), "ws2: Completed".to_string()),
+        ];
+        let coalesced = coalesce_agent_notifications(&multi).unwrap();
+        assert_eq!(coalesced.0, Some(1));
+        assert!(coalesced.1.contains("2"));
+        assert!(coalesced.2.contains("Claude Code - Ask"));
+        assert!(coalesced.2.contains("Codex - Done"));
+        assert!(coalesced.2.contains("ws1: Do you want to edit?"));
+        assert!(coalesced.2.contains("ws2: Completed"));
+    }
+
+    #[test]
+    fn notification_throttle_is_per_pane() {
+        let t0 = std::time::Instant::now();
+        let soon = t0 + std::time::Duration::from_millis(200);
+        let later = t0 + std::time::Duration::from_secs(1);
+        let mut last_by_pane: HashMap<Option<PaneId>, std::time::Instant> = HashMap::new();
+
+        assert!(notification_due_for_pane(&last_by_pane, Some(1), t0));
+        last_by_pane.insert(Some(1), t0);
+
+        // 同じペインは 1 秒未満は抑止されるが、別ペインは即時に通知できる
+        assert!(!notification_due_for_pane(&last_by_pane, Some(1), soon));
+        assert!(notification_due_for_pane(&last_by_pane, Some(2), soon));
+        assert!(notification_due_for_pane(&last_by_pane, Some(1), later));
     }
 
     #[test]

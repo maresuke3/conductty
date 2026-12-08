@@ -302,14 +302,63 @@ fn is_horizontal_rule(line: &str) -> bool {
     t.chars().count() >= 4 && t.chars().all(|c| matches!(c, '─' | '━' | '-' | '═'))
 }
 
+fn is_numbered_choice(s: &str) -> bool {
+    let t = s.trim_start();
+    let digits_len = t.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return false;
+    }
+    t[digits_len..]
+        .strip_prefix(['.', ')'])
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
+fn is_numbered_ask_choice(raw: &str, lower: &str) -> bool {
+    let stripped = raw.trim().trim_start_matches(['│', '┃', ' ']);
+    if stripped
+        .strip_prefix(['❯', '›'])
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace) && is_numbered_choice(rest))
+    {
+        return true;
+    }
+    let l_stripped = lower.trim().trim_start_matches(['│', '┃', '●', '•', ' ']);
+    let digits_len = l_stripped
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits_len == 0 {
+        return false;
+    }
+    let Some(after_punct) = l_stripped[digits_len..].strip_prefix(['.', ')']) else {
+        return false;
+    };
+    let rest = after_punct.trim_start();
+    if rest.is_empty() {
+        return false;
+    }
+    [
+        "yes", "allow", "approve", "proceed", "confirm", "accept", "deny", "reject", "cancel",
+        "skip", "always", "once",
+    ]
+    .iter()
+    .any(|kw| rest.starts_with(kw))
+        || rest == "no"
+        || rest.starts_with("no,")
+        || rest.starts_with("no ")
+}
+
 fn is_ask_line(lower: &str) -> bool {
     lower.contains("[y/n]")
         || lower.contains("(y/n)")
         || lower.contains("[y/n/a]")
+        || lower.contains("(yes/no)")
+        || lower.contains("[yes/no]")
         || lower.contains("allow once")
         || lower.contains("allow for this session")
         || lower.contains("allow this tool")
-        || lower.contains("do you want to proceed")
+        || lower.contains("allow execution")
+        || lower.contains("do you want to ")
+        || lower.contains("would you like to ")
         || lower.contains("press enter to continue")
         || lower.contains("enter to confirm")
         || lower.contains("enter to select")
@@ -389,16 +438,15 @@ fn is_agent_prompt(line: &str) -> bool {
         return true;
     }
     if boxed
-        && stripped
-            .strip_prefix('>')
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        && stripped.strip_prefix('>').is_some_and(|rest| {
+            (rest.is_empty() || rest.starts_with(char::is_whitespace)) && !is_numbered_choice(rest)
+        })
     {
         return true;
     }
-    stripped
-        .strip_prefix(['❯', '›'])
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-        || stripped.starts_with("codex>")
+    stripped.strip_prefix(['❯', '›']).is_some_and(|rest| {
+        (rest.is_empty() || rest.starts_with(char::is_whitespace)) && !is_numbered_choice(rest)
+    }) || stripped.starts_with("codex>")
         || stripped.starts_with("aider>")
         || stripped.starts_with("gemini>")
 }
@@ -427,10 +475,11 @@ fn truncate_summary(s: &str, max_chars: usize) -> String {
 }
 
 fn has_active_agent_ui(lines: &[String]) -> bool {
-    let tail_start = lines.len().saturating_sub(12);
+    let tail_start = lines.len().saturating_sub(30);
     lines[tail_start..].iter().any(|line| {
         let lower = line.to_lowercase();
         is_ask_line(&lower)
+            || is_numbered_ask_choice(line, &lower)
             || is_running_line(line, &lower)
             || is_agent_prompt(line)
             || lower.contains("? for shortcuts")
@@ -526,7 +575,7 @@ pub fn detect_pane_agent_with_osc(
         _ => now_ms,
     };
 
-    let active_tail_start = active_lines.len().saturating_sub(12);
+    let active_tail_start = active_lines.len().saturating_sub(30);
     let active_tail = &active_lines[active_tail_start..];
 
     if let Some(osc) = osc_status {
@@ -549,23 +598,59 @@ pub fn detect_pane_agent_with_osc(
     let mut status = None;
     let mut summary_line: Option<&str> = None;
 
-    // 最後の水平線 (───) より下にある UI 領域だけから Ask を判定し、会話本文の誤検知を防ぐ。
-    // Running と Ask の両方が見つかった場合は、より下にある方を優先する。
+    // 末尾の入力プロンプトボックス（Waiting / Done）が存在する場合は、その上枠より前の会話履歴から Ask を誤検知しない。
+    // 下枠線やフッター（`? for shortcuts` 等）付きの Ask ダイアログでは通常プロンプトが見つからないため、active_tail 全体から Ask を検出する。
     let last_rule_idx = active_tail.iter().rposition(|l| is_horizontal_rule(l));
+    let below_last_rule = match last_rule_idx {
+        Some(r) => &active_tail[r + 1..],
+        None => active_tail,
+    };
+    let mut prompt_or_done = find_prompt_or_done(below_last_rule);
+    let mut prompt_region_start = last_rule_idx.map_or(0, |r| r + 1);
+
+    if prompt_or_done.is_none()
+        && let Some(r_tail) = last_rule_idx
+    {
+        let last_rule_in_active = active_tail_start + r_tail;
+        if let Some(prev_rule_in_active) = active_lines[..last_rule_in_active]
+            .iter()
+            .rposition(|l| is_horizontal_rule(l))
+        {
+            let between =
+                find_prompt_or_done(&active_lines[prev_rule_in_active + 1..last_rule_in_active]);
+            if between.is_some() {
+                prompt_or_done = between;
+                prompt_region_start = prev_rule_in_active.saturating_sub(active_tail_start) + 1;
+            }
+        }
+    }
+
+    let ask_search_start = if prompt_or_done.is_some() {
+        prompt_region_start
+    } else {
+        0
+    };
     let mut last_running: Option<(usize, &str)> = None;
     let mut last_ask: Option<(usize, &str)> = None;
+    let mut last_weak_ask: Option<(usize, &str)> = None;
     for (idx, line) in active_tail.iter().enumerate().rev() {
         let lower = line.to_lowercase();
         if last_running.is_none() && is_running_line(line, &lower) {
             last_running = Some((idx, line.as_str()));
         }
-        let in_prompt_region = last_rule_idx.is_none_or(|r| idx > r);
-        if last_ask.is_none() && in_prompt_region && !is_agent_prompt(line) && is_ask_line(&lower) {
-            last_ask = Some((idx, line.as_str()));
+        if idx >= ask_search_start && !is_agent_prompt(line) {
+            if last_ask.is_none() && (is_ask_line(&lower) || is_numbered_ask_choice(line, &lower)) {
+                last_ask = Some((idx, line.as_str()));
+            } else if last_weak_ask.is_none() && lower.contains("esc to cancel") {
+                last_weak_ask = Some((idx, line.as_str()));
+            }
         }
         if last_running.is_some() && last_ask.is_some() {
             break;
         }
+    }
+    if last_ask.is_none() && last_running.is_none() && prompt_or_done.is_none() {
+        last_ask = last_weak_ask;
     }
 
     match (last_running, last_ask) {
@@ -590,37 +675,14 @@ pub fn detect_pane_agent_with_osc(
     }
 
     if status.is_none() {
-        let below_last_rule = match last_rule_idx {
-            Some(r) => &active_tail[r + 1..],
-            None => active_tail,
-        };
-        status = find_prompt_or_done(below_last_rule);
-
-        // Claude Code / Codex 等は入力欄の上下に水平線 (────) を描画するため、
-        // 最後の水平線が下枠である場合は直前の水平線との間（入力ボックス内）も確認する。
-        if status.is_none()
-            && let Some(r_tail) = last_rule_idx
-        {
-            let last_rule_in_active = active_tail_start + r_tail;
-            if let Some(prev_rule_in_active) = active_lines[..last_rule_in_active]
-                .iter()
-                .rposition(|l| is_horizontal_rule(l))
-            {
-                status = find_prompt_or_done(
-                    &active_lines[prev_rule_in_active + 1..last_rule_in_active],
-                );
-            }
-        }
+        status = prompt_or_done;
     }
 
     if status.is_none() {
         let keep_running = prev.is_some_and(|p| {
             p.kind == kind
                 && (p.status == AgentStatus::Running
-                    || (p.status == AgentStatus::Ask
-                        && (text_hash != p.last_hash
-                            || now_ms.saturating_sub(last_changed_ms)
-                                < AGENT_RUNNING_GRACE.as_millis() as u64)))
+                    || (p.status == AgentStatus::Ask && text_hash != p.last_hash))
         });
         status = Some(if keep_running {
             AgentStatus::Running
@@ -1032,5 +1094,109 @@ mod tests {
         ];
         let continued = detect_pane_agent(&quote_lines, None, 1401, 1500, Some(&initial)).unwrap();
         assert_eq!(continued.status, AgentStatus::Running);
+    }
+
+    #[test]
+    fn ask_dialog_with_bottom_rule_and_footer_is_detected_over_spinner() {
+        let lines = vec![
+            "Claude Code v1.0".to_string(),
+            "✻ Editing src/main.rs…".to_string(),
+            "────────".to_string(),
+            "Do you want to edit src/main.rs?".to_string(),
+            "❯ 1. Yes".to_string(),
+            "  2. Yes, allow all edits during this session".to_string(),
+            "  3. No".to_string(),
+            "────────".to_string(),
+            "Esc to cancel · ? for shortcuts".to_string(),
+        ];
+        let state = detect_pane_agent(&lines, None, 1500, 1000, None).unwrap();
+        assert_eq!(state.kind, AgentKind::ClaudeCode);
+        assert_eq!(state.status, AgentStatus::Ask);
+    }
+
+    #[test]
+    fn ask_dialog_with_long_diff_and_choices_within_30_lines_is_detected() {
+        let mut lines = vec![
+            "Claude Code v1.0".to_string(),
+            "✻ Planning changes…".to_string(),
+            "────────".to_string(),
+            "Do you want to make this edit to crates/term-app/src/main.rs?".to_string(),
+        ];
+        for i in 1..=18 {
+            lines.push(format!("+    let line_{i} = {i};"));
+        }
+        lines.extend([
+            "❯ 1. Yes".to_string(),
+            "  2. Yes, allow all edits during this session".to_string(),
+            "  3. No".to_string(),
+            "────────".to_string(),
+            "Esc to cancel · ? for shortcuts".to_string(),
+        ]);
+        let state = detect_pane_agent(&lines, None, 1600, 1000, None).unwrap();
+        assert_eq!(state.kind, AgentKind::ClaudeCode);
+        assert_eq!(state.status, AgentStatus::Ask);
+    }
+
+    #[test]
+    fn ask_dialog_stays_ask_when_arrow_keys_move_selection() {
+        let choice1 = vec![
+            "Claude Code v1.0".to_string(),
+            "────────".to_string(),
+            "Do you want to edit src/main.rs?".to_string(),
+            "❯ 1. Yes".to_string(),
+            "  2. Yes, allow all edits during this session".to_string(),
+            "  3. No, and tell Claude what to do differently".to_string(),
+            "────────".to_string(),
+            "Esc to cancel · ? for shortcuts".to_string(),
+        ];
+        let s1 = detect_pane_agent(&choice1, None, 1700, 1000, None).unwrap();
+        assert_eq!(s1.status, AgentStatus::Ask);
+
+        let choice2 = vec![
+            "Claude Code v1.0".to_string(),
+            "────────".to_string(),
+            "Do you want to edit src/main.rs?".to_string(),
+            "  1. Yes".to_string(),
+            "❯ 2. Yes, allow all edits during this session".to_string(),
+            "  3. No, and tell Claude what to do differently".to_string(),
+            "────────".to_string(),
+            "Esc to cancel · ? for shortcuts".to_string(),
+        ];
+        let s2 = detect_pane_agent(&choice2, None, 1701, 1200, Some(&s1)).unwrap();
+        assert_eq!(s2.status, AgentStatus::Ask);
+
+        let choice3 = vec![
+            "Claude Code v1.0".to_string(),
+            "────────".to_string(),
+            "Do you want to edit src/main.rs?".to_string(),
+            "  1. Yes".to_string(),
+            "  2. Yes, allow all edits during this session".to_string(),
+            "❯ 3. No, and tell Claude what to do differently".to_string(),
+            "────────".to_string(),
+            "Esc to cancel · ? for shortcuts".to_string(),
+        ];
+        let s3 = detect_pane_agent(&choice3, None, 1702, 1400, Some(&s2)).unwrap();
+        assert_eq!(s3.status, AgentStatus::Ask);
+    }
+
+    #[test]
+    fn ask_patterns_cover_codex_and_gemini_prompts() {
+        let codex_lines = vec![
+            "OpenAI Codex".to_string(),
+            "Would you like to run the following command?".to_string(),
+            "› 1. Yes, proceed (y)".to_string(),
+            "  2. No".to_string(),
+        ];
+        let codex = detect_pane_agent(&codex_lines, None, 1800, 1000, None).unwrap();
+        assert_eq!(codex.kind, AgentKind::Codex);
+        assert_eq!(codex.status, AgentStatus::Ask);
+
+        let gemini_lines = vec![
+            "Gemini CLI".to_string(),
+            "Allow execution of shell tool? (yes/no)".to_string(),
+        ];
+        let gemini = detect_pane_agent(&gemini_lines, None, 1801, 1000, None).unwrap();
+        assert_eq!(gemini.kind, AgentKind::GeminiCli);
+        assert_eq!(gemini.status, AgentStatus::Ask);
     }
 }
