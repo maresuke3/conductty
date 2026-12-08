@@ -909,6 +909,88 @@ fn run_e2e_suite(
         case11_focus,
     ));
 
+    // Case 11.6: 長い Diff + 下枠線/フッター付き Ask ダイアログ & 選択肢移動時の ASK 維持
+    println!(
+        "[e2e:{mode_label}] [11.6/15] verifying Ask detection with bottom rule/footer, long diff, and selection change..."
+    );
+    let case11_ask = (|| -> Result<(), String> {
+        let wait_for_status = |app: &mut E2eHarness,
+                               expected: &[&str],
+                               timeout: Duration|
+         -> Result<String, String> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                match app.send_action(&MuxRequest::ListAgents)? {
+                    MuxResponse::Agents { agents } => {
+                        if let Some(found) = agents.iter().find(|a| a.pane_id == initial_pane)
+                            && expected
+                                .iter()
+                                .any(|s| found.status.eq_ignore_ascii_case(s))
+                        {
+                            return Ok(found.status.clone());
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(format!(
+                                "timed out waiting for status {:?} on pane {initial_pane}: {agents:?}",
+                                expected
+                            ));
+                        }
+                    }
+                    other => return Err(format!("unexpected ListAgents response: {other:?}")),
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        };
+
+        // 1. 下枠線・フッター付き Ask ダイアログ（上部にスピナー残存・長い Diff 付き）が RUN にならず ASK になること
+        let mut diff_lines = String::new();
+        for i in 1..=16 {
+            diff_lines.push_str(&format!("+    let step_{i} = {i};\\n"));
+        }
+        let ask_cmd = format!(
+            "sh -c 'printf \"\\033[2J\\033[HClaude Code v1.0\\n✻ Planning edit…\\n────────\\nDo you want to edit src/main.rs?\\n{diff_lines}❯ 1. Yes\\n  2. Yes, allow all edits during this session\\n  3. No\\n────────\\nEsc to cancel · ? for shortcuts\\n\"; sleep 0.8; printf \"\\033[2J\\033[HClaude Code v1.0\\n────────\\nDo you want to edit src/main.rs?\\n  1. Yes\\n❯ 2. Yes, allow all edits during this session\\n  3. No\\n────────\\nEsc to cancel · ? for shortcuts\\n\"; sleep 3.0'\r"
+        );
+        let r_ask = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: ask_cmd,
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r_ask, "SendKeys Ask dialog with diff and footer")?;
+        wait_for_status(app, &["ask"], Duration::from_secs(10))?;
+
+        // 選択肢移動でハッシュが変わっても RUN に戻らず ASK を維持すること
+        let check_until = Instant::now() + Duration::from_millis(1800);
+        while Instant::now() < check_until {
+            match app.send_action(&MuxRequest::ListAgents)? {
+                MuxResponse::Agents { agents } => {
+                    if let Some(a) = agents.iter().find(|a| a.pane_id == initial_pane)
+                        && !a.status.eq_ignore_ascii_case("ask")
+                    {
+                        return Err(format!(
+                            "Ask dialog on pane {initial_pane} falsely transitioned to {}",
+                            a.status
+                        ));
+                    }
+                }
+                other => return Err(format!("unexpected ListAgents response: {other:?}")),
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+
+        let r_ctrl_c = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: "\x03".to_string(),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r_ctrl_c, "Ctrl+C Ask dialog")?;
+        std::thread::sleep(Duration::from_millis(150));
+        Ok(())
+    })();
+    results.push((
+        "Ask ダイアログ検出 (下枠線/長Diff/選択肢移動維持)",
+        case11_ask,
+    ));
+
     // Case 12: Kitty インライン画像プロトコル送信 & 生存確認
     println!("[e2e:{mode_label}] [12/15] verifying Kitty inline image sequence handling...");
     let case12 = (|| -> Result<(), String> {
