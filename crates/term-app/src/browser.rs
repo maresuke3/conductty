@@ -10,6 +10,7 @@ pub struct BrowserBounds {
 /// HTML プレビュー表示中の `EmbeddedBrowser::url`（http(s) ではないので External ボタンは出さない）
 pub const HTML_URL: &str = "about:blank";
 
+#[allow(dead_code)]
 #[derive(Default)]
 pub struct BrowserCallbacks {
     pub on_page_load: Option<Box<dyn Fn(bool, String) + 'static>>,
