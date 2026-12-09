@@ -104,21 +104,26 @@ pub fn parse_osc_7501(params: &[&[u8]]) -> Option<Option<OscAgentState>> {
         }
     }
 
-    let raw = status_str?.trim().to_ascii_lowercase();
-    let status = match raw.as_str() {
-        "working" | "running" | "progress" | "busy" => AgentStatus::Running,
+    Some(
+        parse_agent_status_word(status_str?)?.map(|status| OscAgentState {
+            status,
+            message,
+            kind_hint,
+        }),
+    )
+}
+
+/// OSC 7501 / `conductty agent-report` の状態語を解釈する。`Some(None)` は状態の解除、`None` は未知の語
+pub fn parse_agent_status_word(raw: &str) -> Option<Option<AgentStatus>> {
+    let status = match raw.trim().to_ascii_lowercase().as_str() {
+        "run" | "working" | "running" | "progress" | "busy" => AgentStatus::Running,
         "blocked" | "ask" | "approval" | "permission" | "input" => AgentStatus::Ask,
-        "idle" | "waiting" | "ready" => AgentStatus::Waiting,
+        "wait" | "idle" | "waiting" | "ready" => AgentStatus::Waiting,
         "done" | "completed" | "finished" => AgentStatus::Done,
         "clear" | "none" | "off" | "exit" => return Some(None),
         _ => return None,
     };
-
-    Some(Some(OscAgentState {
-        status,
-        message,
-        kind_hint,
-    }))
+    Some(Some(status))
 }
 
 pub const AGENT_RUNNING_GRACE: Duration = Duration::from_millis(2500);
@@ -588,7 +593,11 @@ pub fn detect_pane_agent_with_osc(
             .unwrap_or_default();
         return Some(PaneAgentState {
             kind,
-            status: osc.status,
+            // 報告された done は「終わって入力待ち」。DONE 表示は見ていないペインだけに付け、見たら WAIT に戻す（アプリ側）
+            status: match osc.status {
+                AgentStatus::Done => AgentStatus::Waiting,
+                s => s,
+            },
             summary,
             last_hash: text_hash,
             last_changed_ms,
@@ -679,15 +688,18 @@ pub fn detect_pane_agent_with_osc(
     }
 
     if status.is_none() {
-        let keep_running = prev.is_some_and(|p| {
-            p.kind == kind
-                && (p.status == AgentStatus::Running
-                    || (p.status == AgentStatus::Ask && text_hash != p.last_hash))
-        });
-        status = Some(if keep_running {
-            AgentStatus::Running
-        } else {
-            AgentStatus::Waiting
+        // 実行中表示もプロンプトもない: 画面が動いている間だけ Running。動いていた Agent が止まったまま
+        // 通常プロンプトに戻らないなら、文言に関係なく人の介入（承認・回答）待ちとして Ask にする
+        let grace_ms = AGENT_RUNNING_GRACE.as_millis() as u64;
+        let recently_changed = now_ms.saturating_sub(last_changed_ms) < grace_ms;
+        status = Some(match prev.filter(|p| p.kind == kind) {
+            Some(p) if p.status == AgentStatus::Running && recently_changed => AgentStatus::Running,
+            Some(p) if p.status == AgentStatus::Running => AgentStatus::Ask,
+            Some(p) if p.status == AgentStatus::Ask && text_hash != p.last_hash => {
+                AgentStatus::Running
+            }
+            Some(p) if p.status == AgentStatus::Ask => AgentStatus::Ask,
+            _ => AgentStatus::Waiting,
         });
     }
 
@@ -1063,7 +1075,7 @@ mod tests {
     }
 
     #[test]
-    fn running_agent_stays_running_after_grace_when_no_prompt_or_done_appears() {
+    fn running_agent_without_spinner_becomes_ask_not_done_after_grace() {
         let initial_lines = vec!["Claude Code v1.0".to_string(), "⠋ Thinking...".to_string()];
         let initial = detect_pane_agent(&initial_lines, None, 1300, 1000, None).unwrap();
         assert_eq!(initial.status, AgentStatus::Running);
@@ -1075,10 +1087,128 @@ mod tests {
         let stalled = detect_pane_agent(&stalled_lines, None, 1301, 1100, Some(&initial)).unwrap();
         assert_eq!(stalled.status, AgentStatus::Running);
 
-        // 2.5秒 (AGENT_RUNNING_GRACE) 以上出力が止まっても、プロンプトや完了シグナルがなければ Running を維持する
+        // グレース内は画面が止まっていても Running
+        let within_grace =
+            detect_pane_agent(&stalled_lines, None, 1301, 3000, Some(&stalled)).unwrap();
+        assert_eq!(within_grace.status, AgentStatus::Running);
+
+        // スピナーが消えて 3 秒止まり、通常プロンプトにも戻らないなら Done ではなく Ask（介入待ち）
         let after_grace =
-            detect_pane_agent(&stalled_lines, None, 1301, 5000, Some(&stalled)).unwrap();
-        assert_eq!(after_grace.status, AgentStatus::Running);
+            detect_pane_agent(&stalled_lines, None, 1301, 4100, Some(&within_grace)).unwrap();
+        assert_eq!(after_grace.status, AgentStatus::Ask);
+        assert_eq!(after_grace.kind, AgentKind::ClaudeCode);
+    }
+
+    #[test]
+    fn unknown_approval_ui_without_keywords_becomes_ask_after_output_stops() {
+        let running = detect_pane_agent(
+            &["Antigravity CLI".to_string(), "⠋ Working...".to_string()],
+            None,
+            1310,
+            1000,
+            None,
+        )
+        .unwrap();
+        assert_eq!(running.status, AgentStatus::Running);
+
+        for dialog in [
+            vec![
+                "Antigravity CLI".to_string(),
+                "needs approval for bash".to_string(),
+                "  ▸ rm -rf build".to_string(),
+            ],
+            vec![
+                "Antigravity CLI".to_string(),
+                "bash の実行には承認が必要です".to_string(),
+                "  ▸ 許可する".to_string(),
+                "    拒否する".to_string(),
+            ],
+        ] {
+            let shown = detect_pane_agent(&dialog, None, 1311, 1200, Some(&running)).unwrap();
+            assert_eq!(shown.status, AgentStatus::Running, "{dialog:?}");
+            let stopped = detect_pane_agent(&dialog, None, 1311, 4000, Some(&shown)).unwrap();
+            assert_eq!(stopped.status, AgentStatus::Ask, "{dialog:?}");
+            assert_eq!(stopped.kind, AgentKind::Antigravity);
+            // 静止したままなら Ask を維持する
+            let still = detect_pane_agent(&dialog, None, 1311, 9000, Some(&stopped)).unwrap();
+            assert_eq!(still.status, AgentStatus::Ask);
+        }
+    }
+
+    #[test]
+    fn generic_ask_resumes_running_on_screen_change_and_waits_on_prompt() {
+        let ask = PaneAgentState {
+            kind: AgentKind::Antigravity,
+            status: AgentStatus::Ask,
+            summary: String::new(),
+            last_hash: 1320,
+            last_changed_ms: 1000,
+        };
+        // 承認後に出力が流れ始めたら Running へ戻る
+        let resumed = vec![
+            "Antigravity CLI".to_string(),
+            "Compiling crate v0.1.0".to_string(),
+        ];
+        let running = detect_pane_agent(&resumed, None, 1321, 5000, Some(&ask)).unwrap();
+        assert_eq!(running.status, AgentStatus::Running);
+
+        // 通常入力プロンプトに戻ったら Waiting
+        let prompt = vec!["Antigravity CLI".to_string(), "> ".to_string()];
+        let waiting = detect_pane_agent(&prompt, None, 1322, 6000, Some(&ask)).unwrap();
+        assert_eq!(waiting.status, AgentStatus::Waiting);
+    }
+
+    #[test]
+    fn idle_waiting_agent_does_not_become_ask_when_screen_is_static() {
+        let lines = vec!["Claude Code v1.0".to_string(), "some output".to_string()];
+        let waiting = PaneAgentState {
+            kind: AgentKind::ClaudeCode,
+            status: AgentStatus::Waiting,
+            summary: String::new(),
+            last_hash: 1330,
+            last_changed_ms: 1000,
+        };
+        let later = detect_pane_agent(&lines, None, 1330, 60_000, Some(&waiting)).unwrap();
+        assert_eq!(later.status, AgentStatus::Waiting);
+    }
+
+    #[test]
+    fn reported_done_is_exposed_as_waiting_so_shell_can_mark_unseen_done() {
+        let lines = vec!["hook-driven agent".to_string()];
+        let done = OscAgentState {
+            status: AgentStatus::Done,
+            message: None,
+            kind_hint: Some("claude".to_string()),
+        };
+        let state =
+            detect_pane_agent_with_osc(&lines, None, 1340, 1000, None, Some(&done)).unwrap();
+        assert_eq!(state.kind, AgentKind::ClaudeCode);
+        assert_eq!(state.status, AgentStatus::Waiting);
+    }
+
+    #[test]
+    fn parses_agent_status_words_for_osc_and_ipc_reports() {
+        for (word, expected) in [
+            ("run", Some(Some(AgentStatus::Running))),
+            ("working", Some(Some(AgentStatus::Running))),
+            ("ASK", Some(Some(AgentStatus::Ask))),
+            ("blocked", Some(Some(AgentStatus::Ask))),
+            ("wait", Some(Some(AgentStatus::Waiting))),
+            ("idle", Some(Some(AgentStatus::Waiting))),
+            ("done", Some(Some(AgentStatus::Done))),
+            ("clear", Some(None)),
+            ("bogus", None),
+        ] {
+            assert_eq!(parse_agent_status_word(word), expected, "{word}");
+        }
+        assert_eq!(
+            parse_osc_7501(&[b"7501", b"run"]),
+            Some(Some(OscAgentState {
+                status: AgentStatus::Running,
+                message: None,
+                kind_hint: None,
+            }))
+        );
     }
 
     #[test]

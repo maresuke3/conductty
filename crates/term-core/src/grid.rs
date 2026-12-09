@@ -685,6 +685,12 @@ impl TerminalGrid {
         }
     }
 
+    /// `conductty agent-report` 等で直接報告されたエージェント状態を OSC 7501 と同じ枠に入れる（OSC 133;A で消える）
+    pub fn set_agent_status(&mut self, status: Option<crate::agent::OscAgentState>) {
+        self.agent_status = status;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     pub fn take_replies(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.pending_replies)
     }
@@ -2629,6 +2635,26 @@ mod tests {
 
         // シェルプロンプト (OSC 133;A) に戻ったら残った OSC 7501 もクリアする
         grid.feed_bytes(b"\x1b]7501;working\x07\x1b]133;A\x07");
+        assert_eq!(grid.snapshot().agent_status, None);
+    }
+
+    #[test]
+    fn reported_agent_status_bumps_generation_and_clears_on_prompt() {
+        let mut grid = TerminalGrid::new(20, 4);
+        let before = grid.generation;
+        grid.set_agent_status(Some(crate::agent::OscAgentState {
+            status: crate::agent::AgentStatus::Ask,
+            message: Some("承認待ち".to_string()),
+            kind_hint: Some("claude".to_string()),
+        }));
+        assert_ne!(grid.generation, before, "再判定のため generation を進める");
+        assert_eq!(
+            grid.snapshot().agent_status.unwrap().status,
+            crate::agent::AgentStatus::Ask
+        );
+
+        // シェルプロンプト (OSC 133;A) に戻ったら直接報告された状態もクリアする
+        grid.feed_bytes(b"\x1b]133;A\x07");
         assert_eq!(grid.snapshot().agent_status, None);
     }
 

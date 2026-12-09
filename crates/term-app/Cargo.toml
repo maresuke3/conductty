@@ -16,7 +16,7 @@ egui-winit.workspace = true
 global-hotkey.workspace = true
 image.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
 term-core = { path = "../term-core" }
 term-drawer = { path = "../term-drawer" }
 term-mux = { path = "../term-mux" }

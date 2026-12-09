@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod agent_integration;
 mod agent_usage;
 mod browser;
 mod markdown_html;
@@ -827,6 +828,11 @@ impl App {
             &self.config.shell.windows_default_prog,
             cwd.map(std::path::Path::new),
             self.config.shell.shell_integration,
+            // `conductty agent-report` が報告先のペインと、この GUI の IPC 接続先を知るため
+            &[
+                ("CONDUCTTY_PANE_ID", id.to_string()),
+                ("CONDUCTTY_IPC_ADDR", ipc_addr()),
+            ],
         ) {
             Ok(mut pty) => {
                 let (_, dummy_rx) = std::sync::mpsc::channel();
@@ -1656,6 +1662,18 @@ impl App {
                 MuxResponse::Ok {
                     delivered_to: delivered,
                 }
+            }
+            MuxRequest::AgentReport { pane_id, state } => {
+                let Some(pane) = self.panes.get(&pane_id) else {
+                    return MuxResponse::Error {
+                        message: format!("pane {pane_id} not found"),
+                    };
+                };
+                if let Ok(mut g) = pane.grid.lock() {
+                    g.set_agent_status(state);
+                }
+                self.refresh_agent_states_inner(true);
+                MuxResponse::Ok { delivered_to: 1 }
             }
             MuxRequest::SetTheme { theme } => {
                 let Some((name, _)) = find_theme(&theme) else {
@@ -3241,11 +3259,12 @@ impl App {
                     let watching = self.window_focused && pane_id == focused;
                     let prev = self.agent_states.get(&pane_id);
                     let prev_gen = self.last_agent_grid_gen.get(&pane_id).copied();
+                    let rescan = agent_needs_time_rescan(prev, now_ms);
 
                     let (snap_opt, gen_opt) = if self.config.features.multiplexer_mode {
                         let snap = self.mux_snapshots.get(&pane_id);
                         let cur_gen = snap.map(|s| s.generation);
-                        if cur_gen.is_some() && cur_gen == prev_gen {
+                        if cur_gen.is_some() && cur_gen == prev_gen && !rescan {
                             if let Some(g) = cur_gen {
                                 next_gens.insert(pane_id, g);
                             }
@@ -3267,7 +3286,7 @@ impl App {
                     } else if let Some(rt) = self.panes.get(&pane_id) {
                         if let Ok(g) = rt.grid.lock() {
                             let cur_gen = g.generation;
-                            if Some(cur_gen) == prev_gen {
+                            if Some(cur_gen) == prev_gen && !rescan {
                                 next_gens.insert(pane_id, cur_gen);
                                 if let Some(st) = prev {
                                     next_states.insert(
@@ -10676,6 +10695,14 @@ fn clear_unseen_done_if_watching(
     st
 }
 
+/// 画面が止まった Running はグレース切れで Ask へ移るため、grid が変わっていなくても判定し直す
+fn agent_needs_time_rescan(prev: Option<&PaneAgentState>, now_ms: u64) -> bool {
+    let grace_ms = term_core::agent::AGENT_RUNNING_GRACE.as_millis() as u64;
+    prev.is_some_and(|st| {
+        st.status == AgentStatus::Running && now_ms >= st.last_changed_ms.saturating_add(grace_ms)
+    })
+}
+
 /// 前回 → 今回の状態から、知らせるべき遷移を返す（Ask に入った / Running・Ask から終わった）
 fn agent_notice(prev: Option<AgentStatus>, next: AgentStatus) -> Option<AgentNotice> {
     match (prev, next) {
@@ -12098,6 +12125,10 @@ fn print_cli_help() {
   rename-pane <pane_id> <name>      Rename a pane (empty to reset)
   kill-pane <pane_id>               Close a pane
   kill-space <idx_or_name>          Close a space (except Master Space)
+  agent-report [--pane <id>] --status <run|ask|wait|done|clear> [--summary <text>] [--agent <name>]
+                                    Report AI agent status (defaults to $CONDUCTTY_PANE_ID)
+  integration <install|uninstall> claude
+                                    Add/remove Claude Code hooks in ~/.claude/settings.json
   theme [list]                      Pick a theme with live preview (plain list when piped)
   theme <name>                      Save theme to config and apply it to running conductty
   update [--check] [--force]        Update conductty from the latest GitHub release
@@ -12553,8 +12584,108 @@ fn run_cli_subcommand(args: &[String], rt: &tokio::runtime::Runtime) -> Option<i
                 }
             }
         }
+        ("agent-report", _) => {
+            let env_pane = std::env::var("CONDUCTTY_PANE_ID").ok();
+            match agent_integration::parse_agent_report_args(&args[2..], env_pane.as_deref()) {
+                Ok((pane_id, state)) => Some(send_cli_action_ok(
+                    args,
+                    &MuxRequest::AgentReport { pane_id, state },
+                    rt,
+                    "reported",
+                )),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    Some(2)
+                }
+            }
+        }
+        ("integration", Some(action @ ("install" | "uninstall"))) => Some(run_integration_cli(
+            action == "install",
+            args.get(3).map(String::as_str),
+        )),
         _ => None,
     }
+}
+
+/// `conductty integration <install|uninstall> claude`: ~/.claude/settings.json の Hook を登録・解除する
+fn run_integration_cli(install: bool, target: Option<&str>) -> i32 {
+    if target != Some("claude") {
+        eprintln!("usage: conductty integration <install|uninstall> claude");
+        return 2;
+    }
+    let home = if cfg!(target_os = "windows") {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    } else {
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    };
+    let Some(home) = home else {
+        eprintln!("error: cannot resolve home directory");
+        return 1;
+    };
+    let path = PathBuf::from(home).join(".claude").join("settings.json");
+    // dotfiles 管理で symlink にしている場合もリンク自体を壊さず実体を書き換える
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let current = match std::fs::read_to_string(&path) {
+        Ok(text) if text.trim().is_empty() => serde_json::json!({}),
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!(
+                    "error: {} is not valid JSON ({err}); left unchanged",
+                    path.display()
+                );
+                return 1;
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(err) => {
+            eprintln!("error: failed to read {}: {err}", path.display());
+            return 1;
+        }
+    };
+    let updated = if install {
+        agent_integration::install_claude_hooks(current.clone())
+    } else {
+        agent_integration::uninstall_claude_hooks(current.clone())
+    };
+    let updated = match updated {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("error: {err} ({}); left unchanged", path.display());
+            return 1;
+        }
+    };
+    let verb = if install { "installed" } else { "uninstalled" };
+    if updated == current {
+        println!("Claude Code hooks already {verb}: {}", path.display());
+        return 0;
+    }
+    let mut text = match serde_json::to_string_pretty(&updated) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return 1;
+        }
+    };
+    text.push('\n');
+    // 書き込み途中で壊れないよう、一時ファイルに書いてから置き換える（元の権限は引き継ぐ）
+    let tmp = path.with_extension("json.conductty-tmp");
+    let result = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|_| std::fs::write(&tmp, text))
+        .and_then(|_| match std::fs::metadata(&path) {
+            Ok(meta) => std::fs::set_permissions(&tmp, meta.permissions()),
+            Err(_) => Ok(()),
+        })
+        .and_then(|_| std::fs::rename(&tmp, &path));
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!("error: failed to write {}: {err}", path.display());
+        return 1;
+    }
+    println!("Claude Code hooks {verb}: {}", path.display());
+    0
 }
 
 #[cfg(target_os = "windows")]
@@ -12871,6 +13002,22 @@ mod tests {
         );
         assert_eq!(tab_agent_badge([Waiting].into_iter()), None);
         assert_eq!(tab_agent_badge(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn stalled_running_agent_is_rescanned_after_grace_even_without_grid_change() {
+        let mut st = PaneAgentState {
+            kind: term_core::agent::AgentKind::ClaudeCode,
+            status: AgentStatus::Running,
+            summary: String::new(),
+            last_hash: 1,
+            last_changed_ms: 1000,
+        };
+        assert!(!agent_needs_time_rescan(Some(&st), 2000));
+        assert!(agent_needs_time_rescan(Some(&st), 3500));
+        st.status = AgentStatus::Ask;
+        assert!(!agent_needs_time_rescan(Some(&st), 9000));
+        assert!(!agent_needs_time_rescan(None, 9000));
     }
 
     #[test]

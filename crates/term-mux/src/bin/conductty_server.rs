@@ -75,6 +75,11 @@ impl ServerState {
             &self.config.shell.windows_default_prog,
             cwd.as_deref().map(std::path::Path::new),
             self.config.shell.shell_integration,
+            // `conductty agent-report` が報告先のペインと、このサーバーへの接続先を知るため
+            &[
+                ("CONDUCTTY_PANE_ID", id.to_string()),
+                ("CONDUCTTY_MUX_ADDR", mux_server_addr()),
+            ],
         ) {
             Ok(p) => p,
             Err(err) => {
@@ -601,6 +606,17 @@ impl ServerState {
                     manager: self.manager.clone(),
                     snapshots: self.collect_snapshots(),
                 }
+            }
+            MuxRequest::AgentReport { pane_id, state } => {
+                let Some(pane) = self.panes.get(&pane_id) else {
+                    return MuxResponse::Error {
+                        message: format!("pane {pane_id} not found"),
+                    };
+                };
+                if let Ok(mut g) = pane.grid.lock() {
+                    g.set_agent_status(state);
+                }
+                MuxResponse::Ok { delivered_to: 1 }
             }
             MuxRequest::SetTheme { theme } => {
                 let Some((name, _)) = find_theme(&theme) else {
