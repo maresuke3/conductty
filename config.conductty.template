@@ -55,6 +55,10 @@ tab_agent_badges = true
 floating_terminal_position = "left"
 # Quick Terminal の表示位置: "center" | "top" | "bottom" | "left" | "right"
 quick_terminal_position = "top"
+# URL クリック・プレビューの開き先: "floating" (既定) | "drawer" | "external"
+url_open_target = "floating"
+# Floating Browser の表示位置: "center" (既定) | "top" | "bottom" | "left" | "right"
+floating_browser_position = "center"
 
 [appearance]
 font_families = ["Cica", "FiraCode Nerd Font", "Fira Code"]
@@ -142,6 +146,9 @@ floating_terminal = ""
 # 他アプリ使用中でも前面に呼び出すグローバルホットキー（未設定・空文字なら無効）
 # quick_terminal = "ctrl+alt+space"
 quick_terminal = ""
+# Floating Browser を開閉するホットキー（既定: "double+alt" / Option・Alt 2回押し。空文字 "" で無効化。コマンドパレット "Toggle Floating Browser" からは常に開ける）
+# floating_browser = "ctrl+shift+b"
+floating_browser = "double+alt"
 
 [shell]
 # Windows で起動するデフォルトシェル（既定値: ["powershell.exe"]）

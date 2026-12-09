@@ -27,13 +27,14 @@ use term_core::agent::{
     AgentStatus, PaneAgentState, detect_pane_agent_with_osc, snapshot_visible_lines,
 };
 use term_core::config::{
-    AppConfig, FloatingTerminalPosition, LeftDrawerMode, ResolvedTheme, THEME_PRESETS, find_theme,
+    AppConfig, FloatingTerminalPosition, LeftDrawerMode, ResolvedTheme, THEME_PRESETS,
+    UrlOpenTarget, find_theme,
 };
 use term_core::grid::{
     Cell, CursorStyle, GridSnapshot, MouseTracking, TerminalGrid, TerminalModes, Underline,
 };
 use term_core::input::{
-    Action, DoubleCtrlDetector, GoToCommand, InputDecision, InputMode, InputRouter,
+    Action, DoubleTapDetector, GoToCommand, InputDecision, InputMode, InputRouter,
     KeyCode as CoreKeyCode, KeyEvent as CoreKeyEvent, KeyEventKind, Modifiers, PerformableContext,
 };
 use term_core::layout::{NavDirection, PaneId, Rect as CoreRect, SplitDirection, WorkspaceManager};
@@ -525,7 +526,8 @@ struct App {
     pending_open_quick_window: bool,
     review_window: Option<ReviewWindow>,
     pending_open_review_window: bool,
-    double_ctrl_detector: DoubleCtrlDetector,
+    double_ctrl_detector: DoubleTapDetector,
+    double_alt_detector: DoubleTapDetector,
     global_hotkey_manager: Option<GlobalHotKeyManager>,
     registered_quick_hotkey: Option<HotKey>,
     global_hotkey_handler_installed: bool,
@@ -585,6 +587,13 @@ struct App {
     pending_browser_url: Option<String>,
     pending_browser_html: Option<String>,
     browser_error: Option<String>,
+    floating_browser: Option<EmbeddedBrowser>,
+    floating_browser_open: bool,
+    floating_browser_url_input: String,
+    floating_browser_last_url: String,
+    floating_browser_url_focused: bool,
+    floating_browser_error: Option<String>,
+    pending_floating_browser_url: Option<String>,
     kitty_textures: HashMap<(PaneId, u32), (egui::TextureHandle, u64)>,
     router: InputRouter,
     modifiers: ModifiersState,
@@ -1761,10 +1770,7 @@ impl App {
             match eff {
                 DrawerEffect::OpenUrl { url } => open_url(&url),
                 DrawerEffect::PreviewUrl { url } => {
-                    if self.config.features.embedded_browser {
-                        self.right_drawer_open = true;
-                        self.pending_browser_url = Some(url);
-                    }
+                    self.open_url_by_config(url);
                 }
                 DrawerEffect::SendToPane { text } => {
                     self.send_text_to_focused_pane(&text);
@@ -2104,9 +2110,113 @@ impl App {
         }
     }
 
+    fn floating_browser_bounds_for_window(&self) -> (CoreRect, BrowserBounds) {
+        let (w, h) = self
+            .window
+            .as_ref()
+            .map(|win| {
+                let sz = win.inner_size().to_logical::<f32>(win.scale_factor());
+                (sz.width.max(100.0), sz.height.max(100.0))
+            })
+            .unwrap_or((1200.0, 800.0));
+        floating_browser_bounds(
+            (w, h),
+            self.config.features.floating_browser_position,
+            FLOATING_BROWSER_TOOLBAR_HEIGHT,
+        )
+    }
+
+    fn close_floating_browser(&mut self) {
+        if self.floating_browser_open {
+            self.floating_browser_open = false;
+            self.floating_browser_url_focused = false;
+            if let Some(fb) = &self.floating_browser {
+                fb.set_visible(false);
+            }
+            if let Some(window) = &self.window {
+                window.focus_window();
+                window.request_redraw();
+            }
+        }
+    }
+
+    fn toggle_floating_browser(&mut self) {
+        if self.floating_browser_open {
+            self.close_floating_browser();
+            return;
+        }
+        if !self.config.features.embedded_browser
+            || !cfg!(any(target_os = "macos", target_os = "windows"))
+        {
+            return;
+        }
+        self.floating_browser_open = true;
+        self.floating_browser_error = None;
+        if let Some(fb) = &self.floating_browser {
+            fb.set_visible(true);
+            if let Some(parent) = &self.window {
+                let (_, bounds) = self.floating_browser_bounds_for_window();
+                fb.sync_to_parent(parent, bounds);
+            }
+            if let Some(url) = fb.current_url() {
+                self.floating_browser_last_url = url.clone();
+                self.floating_browser_url_input = url;
+            }
+        } else {
+            let url = if self.floating_browser_url_input.trim().is_empty() {
+                FLOATING_BROWSER_DEFAULT_URL.to_string()
+            } else {
+                browser::resolve_browser_input(&self.floating_browser_url_input)
+                    .unwrap_or_else(|| FLOATING_BROWSER_DEFAULT_URL.to_string())
+            };
+            self.pending_floating_browser_url = Some(url);
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn open_url_in_floating_browser(&mut self, url: String) {
+        self.floating_browser_open = true;
+        self.floating_browser_error = None;
+        self.floating_browser_url_input = url.clone();
+        self.floating_browser_last_url = url.clone();
+        self.pending_floating_browser_url = Some(url);
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn open_url_by_config(&mut self, url: String) {
+        let supports_embedded = cfg!(any(target_os = "macos", target_os = "windows"));
+        match decide_link_open_target(
+            self.config.features.url_open_target,
+            false,
+            self.config.features.embedded_browser,
+            supports_embedded,
+        ) {
+            LinkOpenTarget::FloatingBrowser => self.open_url_in_floating_browser(url),
+            LinkOpenTarget::RightDrawer => {
+                self.close_floating_browser();
+                self.right_drawer_open = true;
+                self.pending_browser_url = Some(url);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            LinkOpenTarget::ExternalBrowser => open_url(&url),
+        }
+    }
+
     fn sync_browser_window(&self) {
         if let (Some(browser), Some(parent)) = (&self.browser, &self.window) {
             browser.sync_to_parent(parent, self.right_browser_bounds());
+        }
+        if self.floating_browser_open
+            && let (Some(fb), Some(parent)) = (&self.floating_browser, &self.window)
+        {
+            let (_, bounds) = self.floating_browser_bounds_for_window();
+            fb.sync_to_parent(parent, bounds);
         }
     }
 
@@ -2168,15 +2278,20 @@ impl App {
         is_link_modifier_held(cfg!(target_os = "macos"), self.modifiers)
     }
 
-    /// 修飾キー＋クリックでリンクを開く（Shift なしなら内蔵ブラウザ、Shift ありまたは非対応時は外部ブラウザ）
+    /// 修飾キー＋クリックでリンクを開く（Shift ありまたは非対応時は外部ブラウザ、それ以外は `url_open_target` に従う）
     fn open_terminal_link(&mut self, url: String, shift_held: bool) {
         let supports_embedded = cfg!(any(target_os = "macos", target_os = "windows"));
         match decide_link_open_target(
+            self.config.features.url_open_target,
             shift_held,
             self.config.features.embedded_browser,
             supports_embedded,
         ) {
-            LinkOpenTarget::EmbeddedBrowser => {
+            LinkOpenTarget::FloatingBrowser => {
+                self.open_url_in_floating_browser(url);
+            }
+            LinkOpenTarget::RightDrawer => {
+                self.close_floating_browser();
                 self.right_drawer_open = true;
                 self.pending_browser_url = Some(url);
                 if let Some(window) = &self.window {
@@ -3403,9 +3518,8 @@ impl App {
                 if let Some(item) = self.selected_drawer_item() {
                     if item.body.as_ref().is_some_and(|b| !b.is_empty()) {
                         self.open_body_preview(item);
-                    } else if self.config.features.embedded_browser && !item.url.is_empty() {
-                        self.right_drawer_open = true;
-                        self.pending_browser_url = Some(item.url);
+                    } else if !item.url.is_empty() {
+                        self.open_url_by_config(item.url);
                     }
                 }
             }
@@ -3469,6 +3583,9 @@ impl App {
             Action::ToggleFloatingTerminal => {
                 self.toggle_floating_terminal();
             }
+            Action::ToggleFloatingBrowser => {
+                self.toggle_floating_browser();
+            }
             Action::ReloadConfig => {
                 let new_cfg = AppConfig::load();
                 self.theme = new_cfg.resolve_theme();
@@ -3486,6 +3603,11 @@ impl App {
                     self.browser = None;
                 } else if !new_cfg.features.embedded_browser {
                     self.browser = None;
+                }
+                if !new_cfg.features.embedded_browser {
+                    self.floating_browser = None;
+                    self.floating_browser_open = false;
+                    self.floating_browser_url_focused = false;
                 }
                 if !new_cfg.features.kitty_graphics {
                     self.kitty_textures.clear();
@@ -3519,6 +3641,7 @@ impl App {
                 }
                 self.config = new_cfg;
                 self.sync_quick_terminal_hotkey();
+                self.sync_browser_window();
             }
             Action::EnterPaneMoveMode
             | Action::ExitPaneMoveMode
@@ -3647,6 +3770,10 @@ impl App {
                 }
             }
             WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
+                if !text.is_empty() {
+                    self.double_ctrl_detector.on_other_input();
+                    self.double_alt_detector.on_other_input();
+                }
                 q.ime_preedit = if text.is_empty() {
                     None
                 } else {
@@ -3660,6 +3787,10 @@ impl App {
                 }
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
+                if !text.is_empty() {
+                    self.double_ctrl_detector.on_other_input();
+                    self.double_alt_detector.on_other_input();
+                }
                 q.ime_preedit = None;
                 if !(q.modifiers.alt_key() && self.router.macos_left_option_as_alt) {
                     let _ = q.runtime.pty.write_bytes(text.as_bytes());
@@ -4316,6 +4447,7 @@ impl ApplicationHandler<UserEvent> for App {
         let pending = (self.pending_browser_url.take().map(|u| (u, false)))
             .or_else(|| self.pending_browser_html.take().map(|h| (h, true)));
         if let Some((content, is_html)) = pending {
+            self.close_floating_browser();
             self.right_drawer_open = true;
             self.browser_error = None;
             let bounds = self.right_browser_bounds();
@@ -4337,6 +4469,28 @@ impl ApplicationHandler<UserEvent> for App {
                 match opened {
                     Ok(b) => self.browser = Some(b),
                     Err(err) => self.browser_error = Some(err),
+                }
+            }
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+        if let Some(url) = self.pending_floating_browser_url.take() {
+            self.floating_browser_open = true;
+            self.floating_browser_error = None;
+            self.floating_browser_url_input = url.clone();
+            self.floating_browser_last_url = url.clone();
+            let (_, bounds) = self.floating_browser_bounds_for_window();
+            if let Some(fb) = &mut self.floating_browser {
+                fb.load_url(&url);
+                fb.set_visible(true);
+                if let Some(parent) = &self.window {
+                    fb.sync_to_parent(parent, bounds);
+                }
+            } else if let Some(parent) = &self.window {
+                match EmbeddedBrowser::open(event_loop, parent, &url, bounds) {
+                    Ok(fb) => self.floating_browser = Some(fb),
+                    Err(err) => self.floating_browser_error = Some(err),
                 }
             }
             if let Some(window) = &self.window {
@@ -4385,6 +4539,81 @@ impl ApplicationHandler<UserEvent> for App {
             self.handle_review_window_event(event);
             return;
         }
+        if self
+            .floating_browser
+            .as_ref()
+            .is_some_and(|b| b.window_id() == id)
+        {
+            match &event {
+                WindowEvent::CloseRequested => {
+                    self.close_floating_browser();
+                    return;
+                }
+                WindowEvent::Focused(false) => {
+                    self.modifiers = ModifiersState::empty();
+                    self.double_ctrl_detector.on_other_input();
+                    self.double_alt_detector.on_other_input();
+                    return;
+                }
+                WindowEvent::ModifiersChanged(new_mods) => {
+                    self.modifiers = new_mods.state();
+                    return;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    ..
+                } => {
+                    self.double_ctrl_detector.on_other_input();
+                    self.double_alt_detector.on_other_input();
+                    return;
+                }
+                WindowEvent::KeyboardInput { event: key_ev, .. } => {
+                    match process_double_tap_key(
+                        self.router.floating_double_ctrl,
+                        self.router.floating_browser_double_alt,
+                        &mut self.double_ctrl_detector,
+                        &mut self.double_alt_detector,
+                        &key_ev.logical_key,
+                        key_ev.state,
+                        key_ev.repeat,
+                        self.modifiers,
+                        std::time::Instant::now(),
+                    ) {
+                        DoubleTapOutcome::Trigger(Action::ToggleFloatingBrowser) => {
+                            self.close_floating_browser();
+                            if let Some(window) = &self.window {
+                                window.request_redraw();
+                            }
+                            return;
+                        }
+                        DoubleTapOutcome::Trigger(Action::ToggleFloatingTerminal) => {
+                            self.toggle_floating_terminal();
+                            if let Some(window) = &self.window {
+                                window.request_redraw();
+                            }
+                            return;
+                        }
+                        DoubleTapOutcome::Trigger(_) | DoubleTapOutcome::Consumed => return,
+                        DoubleTapOutcome::PassThrough => {}
+                    }
+                    if key_ev.state == ElementState::Pressed
+                        && (matches!(key_ev.logical_key, Key::Named(NamedKey::Escape))
+                            || to_core_key_event(key_ev, self.modifiers).is_some_and(|core_ev| {
+                                self.router.normal_bindings.iter().any(|b| {
+                                    b.action == Action::ToggleFloatingBrowser && b.matches(&core_ev)
+                                })
+                            }))
+                    {
+                        self.close_floating_browser();
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
+                    }
+                    return;
+                }
+                _ => return,
+            }
+        }
         if self.browser.as_ref().is_some_and(|b| b.window_id() == id) {
             let should_close = matches!(event, WindowEvent::CloseRequested)
                 || matches!(
@@ -4405,6 +4634,7 @@ impl ApplicationHandler<UserEvent> for App {
 
         let is_text_editing = self.renaming_workspace_idx.is_some()
             || self.rename_modal.is_some()
+            || self.floating_browser_url_focused
             || self
                 .right_drawer_panes
                 .iter()
@@ -4436,6 +4666,8 @@ impl ApplicationHandler<UserEvent> for App {
                 self.sync_focus_events();
                 if !focused {
                     self.modifiers = ModifiersState::empty();
+                    self.double_ctrl_detector.on_other_input();
+                    self.double_alt_detector.on_other_input();
                 } else if self.pending_occluded_redraw && !self.window_occluded {
                     self.pending_occluded_redraw = false;
                     if let Some(window) = &self.window {
@@ -4494,6 +4726,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::MouseInput { state, button, .. } => {
                 if state == ElementState::Pressed {
                     self.double_ctrl_detector.on_other_input();
+                    self.double_alt_detector.on_other_input();
                 }
                 if state == ElementState::Pressed
                     && self.floating_terminal_open
@@ -4660,6 +4893,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
+                if !text.is_empty() {
+                    self.double_ctrl_detector.on_other_input();
+                    self.double_alt_detector.on_other_input();
+                }
                 if self.renaming_workspace_idx.is_some()
                     || self.rename_modal.is_some()
                     || self
@@ -4695,6 +4932,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
+                if !text.is_empty() {
+                    self.double_ctrl_detector.on_other_input();
+                    self.double_alt_detector.on_other_input();
+                }
                 self.ime_preedit = None;
                 if self.renaming_workspace_idx.is_some()
                     || self.rename_modal.is_some()
@@ -4767,19 +5008,26 @@ impl ApplicationHandler<UserEvent> for App {
             }
             // キティのキーボードプロトコルで離したことを求められていれば送る。押したことを PTY に送ったキーだけ
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Released => {
-                if self.router.floating_double_ctrl
-                    && matches!(event.logical_key, Key::Named(NamedKey::Control))
-                {
-                    if self
-                        .double_ctrl_detector
-                        .on_ctrl_release(std::time::Instant::now())
-                    {
-                        self.toggle_floating_terminal();
+                match process_double_tap_key(
+                    self.router.floating_double_ctrl,
+                    self.router.floating_browser_double_alt,
+                    &mut self.double_ctrl_detector,
+                    &mut self.double_alt_detector,
+                    &event.logical_key,
+                    event.state,
+                    event.repeat,
+                    self.modifiers,
+                    std::time::Instant::now(),
+                ) {
+                    DoubleTapOutcome::Trigger(action) => {
+                        self.handle_action(action);
                         if let Some(window) = &self.window {
                             window.request_redraw();
                         }
+                        return;
                     }
-                    return;
+                    DoubleTapOutcome::Consumed => return,
+                    DoubleTapOutcome::PassThrough => {}
                 }
                 if self.keys_sent_to_pty.remove(&event.physical_key)
                     && let Some(core_ev) = to_core_key_event(&event, self.modifiers)
@@ -4792,21 +5040,38 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                if self.router.floating_double_ctrl {
-                    if matches!(event.logical_key, Key::Named(NamedKey::Control)) {
-                        if !event.repeat {
-                            let other_mods = self.modifiers.alt_key()
-                                || self.modifiers.shift_key()
-                                || self.modifiers.super_key();
-                            self.double_ctrl_detector.on_ctrl_press(other_mods);
+                match process_double_tap_key(
+                    self.router.floating_double_ctrl,
+                    self.router.floating_browser_double_alt,
+                    &mut self.double_ctrl_detector,
+                    &mut self.double_alt_detector,
+                    &event.logical_key,
+                    event.state,
+                    event.repeat,
+                    self.modifiers,
+                    std::time::Instant::now(),
+                ) {
+                    DoubleTapOutcome::Trigger(action) => {
+                        self.handle_action(action);
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
                         }
                         return;
                     }
-                    self.double_ctrl_detector.on_other_input();
+                    DoubleTapOutcome::Consumed => return,
+                    DoubleTapOutcome::PassThrough => {}
                 }
-                // Workspace 名のリネームや右 Drawer のテキスト入力中は egui TextEdit にキー入力を委ねる
+                if self.floating_browser_open
+                    && !self.palette_open
+                    && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+                {
+                    self.close_floating_browser();
+                    return;
+                }
+                // Workspace 名のリネームや右 Drawer / フローティングブラウザのテキスト入力中は egui TextEdit にキー入力を委ねる
                 if self.renaming_workspace_idx.is_some()
                     || self.rename_modal.is_some()
+                    || self.floating_browser_url_focused
                     || self
                         .right_drawer_panes
                         .iter()
@@ -5231,6 +5496,28 @@ impl ApplicationHandler<UserEvent> for App {
                 let mut floating_resize: Option<(usize, usize)> = None;
                 let floating_hotkey_label =
                     self.config.keybinds.floating_terminal.trim().to_string();
+                let floating_browser_open = self.floating_browser_open;
+                let floating_browser_pos = self.config.features.floating_browser_position;
+                let floating_browser_error = self.floating_browser_error.clone();
+                if floating_browser_open
+                    && !self.floating_browser_url_focused
+                    && let Some(live_url) = self
+                        .floating_browser
+                        .as_ref()
+                        .and_then(|fb| fb.current_url())
+                    && live_url != self.floating_browser_last_url
+                {
+                    self.floating_browser_last_url = live_url.clone();
+                    self.floating_browser_url_input = live_url;
+                }
+                let mut fb_url_input = self.floating_browser_url_input.clone();
+                let mut fb_url_focused = false;
+                let mut fb_back = false;
+                let mut fb_forward = false;
+                let mut fb_reload = false;
+                let mut fb_navigate_url: Option<String> = None;
+                let mut fb_open_external: Option<String> = None;
+                let mut fb_close_requested = false;
                 let copy_toast = self.copy_toast.clone();
                 let mut hints_scroll_offset = self.keybind_hints_scroll_offset;
                 let mut hints_max_scroll = self.keybind_hints_max_scroll;
@@ -7967,6 +8254,115 @@ impl ApplicationHandler<UserEvent> for App {
                             height: r.height(),
                         });
                     }
+                    if floating_browser_open {
+                        let screen_rect = ui.ctx().content_rect();
+                        let (rel_rect, _) = floating_browser_bounds(
+                            (screen_rect.width(), screen_rect.height()),
+                            floating_browser_pos,
+                            FLOATING_BROWSER_TOOLBAR_HEIGHT,
+                        );
+                        let frame_min = Pos2::new(
+                            screen_rect.min.x + rel_rect.x,
+                            screen_rect.min.y + rel_rect.y,
+                        );
+                        let frame_size = Vec2::new(rel_rect.width, rel_rect.height);
+                        let win_bg = panel_color(theme.bg, ui_opacity.max(0.96));
+                        egui::Area::new(egui::Id::NULL.with("floating_browser"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(frame_min)
+                            .show(ui.ctx(), |ui| {
+                                egui::Frame::window(ui.style())
+                                    .fill(win_bg)
+                                    .stroke(Stroke::new(1.5_f32, pal.accent))
+                                    .corner_radius(8.0)
+                                    .inner_margin(egui::Margin::same(0))
+                                    .show(ui, |ui| {
+                                        ui.set_min_size(frame_size);
+                                        ui.set_max_size(frame_size);
+                                        ui.allocate_ui(
+                                            Vec2::new(
+                                                frame_size.x,
+                                                FLOATING_BROWSER_TOOLBAR_HEIGHT,
+                                            ),
+                                            |ui| {
+                                                ui.set_min_size(Vec2::new(
+                                                    frame_size.x,
+                                                    FLOATING_BROWSER_TOOLBAR_HEIGHT,
+                                                ));
+                                            ui.add_space(5.0);
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(8.0);
+                                                if ui.small_button("<").clicked() {
+                                                    fb_back = true;
+                                                }
+                                                if ui.small_button(">").clicked() {
+                                                    fb_forward = true;
+                                                }
+                                                if ui.small_button("↻").clicked() {
+                                                    fb_reload = true;
+                                                }
+                                                let right_controls_w = 140.0_f32;
+                                                let edit_w =
+                                                    (ui.available_width() - right_controls_w)
+                                                        .max(120.0);
+                                                let edit_resp = ui.add_sized(
+                                                    Vec2::new(edit_w, 24.0),
+                                                    egui::TextEdit::singleline(&mut fb_url_input)
+                                                        .hint_text("URL or search..."),
+                                                );
+                                                fb_url_focused = edit_resp.has_focus();
+                                                if edit_resp.lost_focus()
+                                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                                    && let Some(resolved) =
+                                                        browser::resolve_browser_input(&fb_url_input)
+                                                {
+                                                    fb_navigate_url = Some(resolved);
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.add_space(8.0);
+                                                        if ui.small_button("×").clicked() {
+                                                            fb_close_requested = true;
+                                                        }
+                                                        if ui.small_button("External").clicked()
+                                                            && let Some(resolved) =
+                                                                browser::resolve_browser_input(
+                                                                    &fb_url_input,
+                                                                )
+                                                        {
+                                                            fb_open_external = Some(resolved);
+                                                        }
+                                                        if ui.small_button("Copy").clicked() {
+                                                            ui.ctx().copy_text(
+                                                                fb_url_input.clone(),
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                        let body_h = (frame_size.y
+                                            - FLOATING_BROWSER_TOOLBAR_HEIGHT)
+                                            .max(40.0);
+                                        if let Some(err) = &floating_browser_error {
+                                            ui.centered_and_justified(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(err)
+                                                        .color(Color32::LIGHT_RED),
+                                                );
+                                            });
+                                        } else {
+                                            let (_, _) = ui.allocate_space(Vec2::new(
+                                                frame_size.x,
+                                                body_h,
+                                            ));
+                                        }
+                                    });
+                            });
+                    }
                     if let Some((ref msg, started)) = copy_toast {
                         let elapsed = started.elapsed().as_secs_f32();
                         let duration = 1.6_f32;
@@ -8015,6 +8411,8 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.floating_terminal_rect = floating_window_rect;
                 self.floating_terminal_terminal_rect = floating_term_rect;
+                self.floating_browser_url_input = fb_url_input;
+                self.floating_browser_url_focused = fb_url_focused;
                 self.keybind_hints_scroll_offset = hints_scroll_offset;
                 self.keybind_hints_max_scroll = hints_max_scroll;
                 let egui_wants_repaint = full_output
@@ -8184,6 +8582,26 @@ impl ApplicationHandler<UserEvent> for App {
                     self.handle_action(Action::ToggleLeftDrawerCollapse);
                     need_redraw = true;
                 }
+                if fb_back && let Some(fb) = &self.floating_browser {
+                    fb.go_back();
+                }
+                if fb_forward && let Some(fb) = &self.floating_browser {
+                    fb.go_forward();
+                }
+                if fb_reload && let Some(fb) = &self.floating_browser {
+                    fb.reload();
+                }
+                if let Some(url) = fb_navigate_url {
+                    self.open_url_in_floating_browser(url);
+                    need_redraw = true;
+                }
+                if let Some(url) = fb_open_external {
+                    open_url(&url);
+                }
+                if fb_close_requested {
+                    self.close_floating_browser();
+                    need_redraw = true;
+                }
                 if hovered_ws_preview != self.hovered_ws_preview {
                     self.hovered_ws_preview = hovered_ws_preview;
                     need_redraw = true;
@@ -8334,7 +8752,7 @@ impl ApplicationHandler<UserEvent> for App {
                     need_redraw = true;
                 }
                 if let Some(url) = preview_url_target {
-                    self.pending_browser_url = Some(url);
+                    self.open_url_by_config(url);
                     need_redraw = true;
                 }
                 if let Some(url) = open_url_target {
@@ -9784,6 +10202,7 @@ fn palette_items(manager: &WorkspaceManager) -> Vec<PaletteItem> {
         ("New Workspace", Action::NewWorkspace),
         ("Reload Config", Action::ReloadConfig),
         ("Toggle Right Drawer", Action::ToggleRightDrawer),
+        ("Toggle Floating Browser", Action::ToggleFloatingBrowser),
     ]
     .into_iter()
     .map(|(label, action)| item(label.to_string(), PaletteCommand::Run(action)))
@@ -10045,6 +10464,88 @@ fn parse_global_hotkey(spec: &str) -> Option<HotKey> {
     };
 
     Some(HotKey::new((!mods.is_empty()).then_some(mods), code))
+}
+
+const FLOATING_BROWSER_TOOLBAR_HEIGHT: f32 = 38.0;
+const FLOATING_BROWSER_DEFAULT_URL: &str = "https://www.google.com";
+
+fn floating_browser_bounds(
+    window_size: (f32, f32),
+    position: FloatingTerminalPosition,
+    toolbar_height: f32,
+) -> (CoreRect, BrowserBounds) {
+    let sw = window_size.0.max(100.0);
+    let sh = window_size.1.max(100.0);
+    let margin_x = 12.0_f32;
+    let margin_y = 12.0_f32;
+    let (x, y, w, h) = match position {
+        FloatingTerminalPosition::Center => {
+            let w = (sw * 0.76).clamp(420.0, (sw - 32.0).max(420.0)).min(sw);
+            let h = (sh * 0.76).clamp(300.0, (sh - 32.0).max(300.0)).min(sh);
+            ((sw - w) * 0.5, (sh - h) * 0.5, w, h)
+        }
+        FloatingTerminalPosition::Top => {
+            let w = (sw - margin_x * 2.0).max(420.0).min(sw);
+            let h = (sh * 0.50)
+                .clamp(260.0, (sh - margin_y * 2.0).max(260.0))
+                .min(sh);
+            (
+                margin_x.min((sw - w) * 0.5).max(0.0),
+                margin_y.min(sh - h).max(0.0),
+                w,
+                h,
+            )
+        }
+        FloatingTerminalPosition::Bottom => {
+            let w = (sw - margin_x * 2.0).max(420.0).min(sw);
+            let h = (sh * 0.50)
+                .clamp(260.0, (sh - margin_y * 2.0).max(260.0))
+                .min(sh);
+            (
+                margin_x.min((sw - w) * 0.5).max(0.0),
+                (sh - margin_y - h).max(0.0),
+                w,
+                h,
+            )
+        }
+        FloatingTerminalPosition::Left => {
+            let w = (sw * 0.48)
+                .clamp(380.0, (sw - margin_x * 2.0).max(380.0))
+                .min(sw);
+            let h = (sh - margin_y * 2.0).max(300.0).min(sh);
+            (
+                margin_x.min(sw - w).max(0.0),
+                margin_y.min(sh - h).max(0.0),
+                w,
+                h,
+            )
+        }
+        FloatingTerminalPosition::Right => {
+            let w = (sw * 0.48)
+                .clamp(380.0, (sw - margin_x * 2.0).max(380.0))
+                .min(sw);
+            let h = (sh - margin_y * 2.0).max(300.0).min(sh);
+            (
+                (sw - margin_x - w).max(0.0),
+                margin_y.min(sh - h).max(0.0),
+                w,
+                h,
+            )
+        }
+    };
+    let frame = CoreRect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
+    let webview = BrowserBounds {
+        x: x as f64,
+        y: (y + toolbar_height) as f64,
+        width: w.max(100.0) as f64,
+        height: (h - toolbar_height).max(100.0) as f64,
+    };
+    (frame, webview)
 }
 
 fn quick_terminal_window_bounds(
@@ -10561,7 +11062,8 @@ fn build_chime_wav() -> Vec<u8> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinkOpenTarget {
-    EmbeddedBrowser,
+    FloatingBrowser,
+    RightDrawer,
     ExternalBrowser,
 }
 
@@ -10574,14 +11076,18 @@ fn is_link_modifier_held(is_macos: bool, modifiers: ModifiersState) -> bool {
 }
 
 fn decide_link_open_target(
+    configured: UrlOpenTarget,
     shift_held: bool,
     embedded_browser_enabled: bool,
     supports_embedded_browser: bool,
 ) -> LinkOpenTarget {
-    if !shift_held && embedded_browser_enabled && supports_embedded_browser {
-        LinkOpenTarget::EmbeddedBrowser
-    } else {
-        LinkOpenTarget::ExternalBrowser
+    if shift_held || !embedded_browser_enabled || !supports_embedded_browser {
+        return LinkOpenTarget::ExternalBrowser;
+    }
+    match configured {
+        UrlOpenTarget::Floating => LinkOpenTarget::FloatingBrowser,
+        UrlOpenTarget::Drawer => LinkOpenTarget::RightDrawer,
+        UrlOpenTarget::External => LinkOpenTarget::ExternalBrowser,
     }
 }
 
@@ -10920,6 +11426,82 @@ fn resolve_core_key_code(
         }
     }
     key_to_core_code(logical_key, mods)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DoubleTapOutcome {
+    PassThrough,
+    Consumed,
+    Trigger(Action),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_double_tap_key(
+    floating_double_ctrl: bool,
+    floating_browser_double_alt: bool,
+    double_ctrl_detector: &mut DoubleTapDetector,
+    double_alt_detector: &mut DoubleTapDetector,
+    logical_key: &Key,
+    state: ElementState,
+    repeat: bool,
+    modifiers: ModifiersState,
+    now: std::time::Instant,
+) -> DoubleTapOutcome {
+    match state {
+        ElementState::Pressed => {
+            if matches!(logical_key, Key::Named(NamedKey::Control)) {
+                if floating_browser_double_alt {
+                    double_alt_detector.on_other_input();
+                }
+                if floating_double_ctrl {
+                    if !repeat {
+                        let other_mods =
+                            modifiers.alt_key() || modifiers.shift_key() || modifiers.super_key();
+                        double_ctrl_detector.on_press(other_mods);
+                    }
+                    return DoubleTapOutcome::Consumed;
+                }
+                return DoubleTapOutcome::PassThrough;
+            }
+            if matches!(logical_key, Key::Named(NamedKey::Alt)) {
+                if floating_double_ctrl {
+                    double_ctrl_detector.on_other_input();
+                }
+                if floating_browser_double_alt {
+                    if !repeat {
+                        let other_mods = modifiers.control_key()
+                            || modifiers.shift_key()
+                            || modifiers.super_key();
+                        double_alt_detector.on_press(other_mods);
+                    }
+                    return DoubleTapOutcome::Consumed;
+                }
+                return DoubleTapOutcome::PassThrough;
+            }
+            if floating_double_ctrl {
+                double_ctrl_detector.on_other_input();
+            }
+            if floating_browser_double_alt {
+                double_alt_detector.on_other_input();
+            }
+            DoubleTapOutcome::PassThrough
+        }
+        ElementState::Released => {
+            if floating_double_ctrl && matches!(logical_key, Key::Named(NamedKey::Control)) {
+                if double_ctrl_detector.on_release(now) {
+                    return DoubleTapOutcome::Trigger(Action::ToggleFloatingTerminal);
+                }
+                return DoubleTapOutcome::Consumed;
+            }
+            if floating_browser_double_alt && matches!(logical_key, Key::Named(NamedKey::Alt)) {
+                if double_alt_detector.on_release(now) {
+                    return DoubleTapOutcome::Trigger(Action::ToggleFloatingBrowser);
+                }
+                return DoubleTapOutcome::Consumed;
+            }
+            DoubleTapOutcome::PassThrough
+        }
+    }
 }
 
 fn to_core_key_event(event: &WinitKeyEvent, mods: ModifiersState) -> Option<CoreKeyEvent> {
@@ -11543,7 +12125,8 @@ fn main() {
         pending_open_quick_window: false,
         review_window: None,
         pending_open_review_window: false,
-        double_ctrl_detector: DoubleCtrlDetector::default(),
+        double_ctrl_detector: DoubleTapDetector::default(),
+        double_alt_detector: DoubleTapDetector::default(),
         global_hotkey_manager: None,
         registered_quick_hotkey: None,
         global_hotkey_handler_installed: false,
@@ -11586,6 +12169,13 @@ fn main() {
         pending_browser_url: None,
         pending_browser_html: None,
         browser_error: None,
+        floating_browser: None,
+        floating_browser_open: false,
+        floating_browser_url_input: String::new(),
+        floating_browser_last_url: String::new(),
+        floating_browser_url_focused: false,
+        floating_browser_error: None,
+        pending_floating_browser_url: None,
         kitty_textures: HashMap::new(),
         router,
         modifiers: ModifiersState::empty(),
@@ -12462,25 +13052,267 @@ mod tests {
         assert!(is_link_modifier_held(false, ctrl_shift));
         assert!(!is_link_modifier_held(false, cmd));
 
-        // Shift なし + embedded_browser 有効 + 対応 OS => 内蔵ブラウザ
+        // Shift なし + embedded_browser 有効 + 対応 OS => 設定値 (Floating / Drawer / External) に従う
         assert_eq!(
-            decide_link_open_target(false, true, true),
-            LinkOpenTarget::EmbeddedBrowser
+            decide_link_open_target(UrlOpenTarget::Floating, false, true, true),
+            LinkOpenTarget::FloatingBrowser
         );
-        // Shift あり => 外部ブラウザ
         assert_eq!(
-            decide_link_open_target(true, true, true),
+            decide_link_open_target(UrlOpenTarget::Drawer, false, true, true),
+            LinkOpenTarget::RightDrawer
+        );
+        assert_eq!(
+            decide_link_open_target(UrlOpenTarget::External, false, true, true),
+            LinkOpenTarget::ExternalBrowser
+        );
+        // Shift あり => 設定に関わらず外部ブラウザ
+        assert_eq!(
+            decide_link_open_target(UrlOpenTarget::Floating, true, true, true),
+            LinkOpenTarget::ExternalBrowser
+        );
+        assert_eq!(
+            decide_link_open_target(UrlOpenTarget::Drawer, true, true, true),
             LinkOpenTarget::ExternalBrowser
         );
         // embedded_browser 無効 => 外部ブラウザへフォールバック
         assert_eq!(
-            decide_link_open_target(false, false, true),
+            decide_link_open_target(UrlOpenTarget::Floating, false, false, true),
             LinkOpenTarget::ExternalBrowser
         );
         // 内蔵ブラウザ非対応 OS（Linux 等）=> 外部ブラウザへフォールバック
         assert_eq!(
-            decide_link_open_target(false, true, false),
+            decide_link_open_target(UrlOpenTarget::Floating, false, true, false),
             LinkOpenTarget::ExternalBrowser
+        );
+    }
+
+    #[test]
+    fn floating_browser_bounds_places_frame_and_webview_below_toolbar() {
+        let win = (1440.0, 900.0);
+        let toolbar_h = 38.0;
+        for pos in [
+            FloatingTerminalPosition::Center,
+            FloatingTerminalPosition::Top,
+            FloatingTerminalPosition::Bottom,
+            FloatingTerminalPosition::Left,
+            FloatingTerminalPosition::Right,
+        ] {
+            let (frame, webview) = floating_browser_bounds(win, pos, toolbar_h);
+            assert!(frame.x >= 0.0 && frame.y >= 0.0);
+            assert!(frame.x + frame.width <= win.0 + 0.1);
+            assert!(frame.y + frame.height <= win.1 + 0.1);
+            assert!((webview.x - frame.x as f64).abs() < 0.01);
+            assert!((webview.y - (frame.y + toolbar_h) as f64).abs() < 0.01);
+            assert!((webview.width - frame.width as f64).abs() < 0.01);
+            assert!((webview.height - (frame.height - toolbar_h) as f64).abs() < 0.01);
+        }
+
+        let (left_frame, _) =
+            floating_browser_bounds(win, FloatingTerminalPosition::Left, toolbar_h);
+        let (right_frame, _) =
+            floating_browser_bounds(win, FloatingTerminalPosition::Right, toolbar_h);
+        assert!(left_frame.x < right_frame.x);
+
+        let (top_frame, _) = floating_browser_bounds(win, FloatingTerminalPosition::Top, toolbar_h);
+        let (bottom_frame, _) =
+            floating_browser_bounds(win, FloatingTerminalPosition::Bottom, toolbar_h);
+        assert!(top_frame.y < bottom_frame.y);
+    }
+
+    #[test]
+    fn palette_items_includes_toggle_floating_browser() {
+        let mgr = WorkspaceManager::new(1);
+        let items = palette_items(&mgr);
+        assert!(items.iter().any(|it| {
+            it.label == "Toggle Floating Browser"
+                && it.command == PaletteCommand::Run(Action::ToggleFloatingBrowser)
+        }));
+    }
+
+    #[test]
+    fn double_alt_triggers_floating_browser_and_cancels_on_other_keys() {
+        let mut ctrl_det = DoubleTapDetector::default();
+        let mut alt_det = DoubleTapDetector::default();
+        let alt_key = Key::Named(NamedKey::Alt);
+        let ctrl_key = Key::Named(NamedKey::Control);
+        let d_key = Key::Character("d".into());
+        let t0 = std::time::Instant::now();
+
+        // 1回目 Alt 単独タップ
+        assert_eq!(
+            process_double_tap_key(
+                true,
+                true,
+                &mut ctrl_det,
+                &mut alt_det,
+                &alt_key,
+                ElementState::Pressed,
+                false,
+                ModifiersState::ALT,
+                t0,
+            ),
+            DoubleTapOutcome::Consumed
+        );
+        assert_eq!(
+            process_double_tap_key(
+                true,
+                true,
+                &mut ctrl_det,
+                &mut alt_det,
+                &alt_key,
+                ElementState::Released,
+                false,
+                ModifiersState::empty(),
+                t0 + std::time::Duration::from_millis(50),
+            ),
+            DoubleTapOutcome::Consumed
+        );
+
+        // 400ms 以内の 2回目 Alt 単独タップで ToggleFloatingBrowser が発火
+        assert_eq!(
+            process_double_tap_key(
+                true,
+                true,
+                &mut ctrl_det,
+                &mut alt_det,
+                &alt_key,
+                ElementState::Pressed,
+                false,
+                ModifiersState::ALT,
+                t0 + std::time::Duration::from_millis(150),
+            ),
+            DoubleTapOutcome::Consumed
+        );
+        assert_eq!(
+            process_double_tap_key(
+                true,
+                true,
+                &mut ctrl_det,
+                &mut alt_det,
+                &alt_key,
+                ElementState::Released,
+                false,
+                ModifiersState::empty(),
+                t0 + std::time::Duration::from_millis(200),
+            ),
+            DoubleTapOutcome::Trigger(Action::ToggleFloatingBrowser)
+        );
+
+        // Alt+d が挟まった場合はダブルタップがキャンセルされる
+        assert_eq!(
+            process_double_tap_key(
+                true,
+                true,
+                &mut ctrl_det,
+                &mut alt_det,
+                &alt_key,
+                ElementState::Pressed,
+                false,
+                ModifiersState::ALT,
+                t0 + std::time::Duration::from_millis(300),
+            ),
+            DoubleTapOutcome::Consumed
+        );
+        assert_eq!(
+            process_double_tap_key(
+                true,
+                true,
+                &mut ctrl_det,
+                &mut alt_det,
+                &d_key,
+                ElementState::Pressed,
+                false,
+                ModifiersState::ALT,
+                t0 + std::time::Duration::from_millis(320),
+            ),
+            DoubleTapOutcome::PassThrough
+        );
+        assert_eq!(
+            process_double_tap_key(
+                true,
+                true,
+                &mut ctrl_det,
+                &mut alt_det,
+                &alt_key,
+                ElementState::Released,
+                false,
+                ModifiersState::empty(),
+                t0 + std::time::Duration::from_millis(340),
+            ),
+            DoubleTapOutcome::Consumed
+        );
+        // 直後に Alt 単独タップをもう 1 回しても 2 回目扱いにならず発火しない
+        assert_eq!(
+            process_double_tap_key(
+                true,
+                true,
+                &mut ctrl_det,
+                &mut alt_det,
+                &alt_key,
+                ElementState::Pressed,
+                false,
+                ModifiersState::ALT,
+                t0 + std::time::Duration::from_millis(380),
+            ),
+            DoubleTapOutcome::Consumed
+        );
+        assert_eq!(
+            process_double_tap_key(
+                true,
+                true,
+                &mut ctrl_det,
+                &mut alt_det,
+                &alt_key,
+                ElementState::Released,
+                false,
+                ModifiersState::empty(),
+                t0 + std::time::Duration::from_millis(400),
+            ),
+            DoubleTapOutcome::Consumed
+        );
+
+        // Alt 1回目タップの後に Ctrl が挟まった場合もリセットされる
+        assert_eq!(
+            process_double_tap_key(
+                true,
+                true,
+                &mut ctrl_det,
+                &mut alt_det,
+                &ctrl_key,
+                ElementState::Pressed,
+                false,
+                ModifiersState::CONTROL,
+                t0 + std::time::Duration::from_millis(420),
+            ),
+            DoubleTapOutcome::Consumed
+        );
+        assert_eq!(
+            process_double_tap_key(
+                true,
+                true,
+                &mut ctrl_det,
+                &mut alt_det,
+                &alt_key,
+                ElementState::Pressed,
+                false,
+                ModifiersState::ALT,
+                t0 + std::time::Duration::from_millis(450),
+            ),
+            DoubleTapOutcome::Consumed
+        );
+        assert_eq!(
+            process_double_tap_key(
+                true,
+                true,
+                &mut ctrl_det,
+                &mut alt_det,
+                &alt_key,
+                ElementState::Released,
+                false,
+                ModifiersState::empty(),
+                t0 + std::time::Duration::from_millis(470),
+            ),
+            DoubleTapOutcome::Consumed
         );
     }
 }

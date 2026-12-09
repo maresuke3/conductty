@@ -73,5 +73,6 @@
 | 操作 | 動作 | 備考 |
 | :--- | :--- | :--- |
 | `Cmd`（macOS） / `Ctrl`（Win/Linux）＋ホバー | URL 上でカーソルを指アイコンにし下線を表示 | `Shift` 併用時も有効 |
-| `Cmd + クリック`（macOS） / `Ctrl + クリック`（Win/Linux） | **内蔵ブラウザ（右Drawer）** で URL を開く | `embedded_browser = false` または Linux 等非対応 OS では OS デフォルトブラウザへフォールバック |
-| `Cmd + Shift + クリック`（macOS） / `Ctrl + Shift + クリック`（Win/Linux） | **OS のデフォルトブラウザ** で URL を開く | — |
+| `Cmd + クリック`（macOS） / `Ctrl + クリック`（Win/Linux） | `features.url_open_target`（既定 `"floating"` / `"drawer"` / `"external"`）に従い URL を開く | `embedded_browser = false` または Linux 等非対応 OS では OS デフォルトブラウザへフォールバック |
+| `Cmd + Shift + クリック`（macOS） / `Ctrl + Shift + クリック`（Win/Linux） | **OS のデフォルトブラウザ** で URL を開く | `url_open_target` の設定に関わらず一時的に外部ブラウザで開く |
+| `Option / Alt` 2回押し（`double+alt`） / コマンドパレット `Toggle Floating Browser` | **Floating Browser** の表示/非表示をトグル | 既定は `keybinds.floating_browser = "double+alt"`。閉じてもページ状態を保持。`Esc` / `×` ボタンでも非表示に戻せる |
