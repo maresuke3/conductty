@@ -114,6 +114,15 @@ pub enum FloatingTerminalPosition {
     Right,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UrlOpenTarget {
+    #[default]
+    Floating,
+    Drawer,
+    External,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FeaturesConfig {
@@ -153,6 +162,10 @@ pub struct FeaturesConfig {
     pub floating_terminal_position: FloatingTerminalPosition,
     /// Quick Terminal の表示位置: "center" / "top" / "bottom" / "left" / "right"
     pub quick_terminal_position: FloatingTerminalPosition,
+    /// URL クリック / プレビューの開き先: "floating" / "drawer" / "external"
+    pub url_open_target: UrlOpenTarget,
+    /// Floating Browser の表示位置: "center" / "top" / "bottom" / "left" / "right"
+    pub floating_browser_position: FloatingTerminalPosition,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,6 +256,8 @@ pub struct KeybindsConfig {
     pub floating_terminal: String,
     /// 他アプリ使用中でも前面に呼び出すグローバルホットキー（未設定・空文字なら無効）
     pub quick_terminal: String,
+    /// Floating Browser を開く／閉じるホットキー（未設定・空文字なら無効。コマンドパレットからは常に開ける）
+    pub floating_browser: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -369,6 +384,8 @@ impl Default for FeaturesConfig {
             tab_agent_badges: true,
             floating_terminal_position: FloatingTerminalPosition::Left,
             quick_terminal_position: FloatingTerminalPosition::Top,
+            url_open_target: UrlOpenTarget::Floating,
+            floating_browser_position: FloatingTerminalPosition::Center,
         }
     }
 }
@@ -448,6 +465,7 @@ impl Default for KeybindsConfig {
             jump_to_next_prompt: "cmd+down".to_string(),
             floating_terminal: String::new(),
             quick_terminal: String::new(),
+            floating_browser: "double+alt".to_string(),
         }
     }
 }
@@ -2187,5 +2205,51 @@ surface = "bogus_surface"
         assert_eq!(cfg.appearance.font_size, 19.0);
         assert_eq!(cfg.plugins.len(), 1);
         assert_eq!(cfg.plugins[0].id, "github");
+    }
+
+    #[test]
+    fn url_open_target_defaults_to_floating_and_parses_all_variants() {
+        let def = AppConfig::default();
+        assert_eq!(def.features.url_open_target, UrlOpenTarget::Floating);
+        assert_eq!(
+            def.features.floating_browser_position,
+            FloatingTerminalPosition::Center
+        );
+        assert_eq!(def.keybinds.floating_browser, "double+alt");
+
+        for (raw, expected) in [
+            ("floating", UrlOpenTarget::Floating),
+            ("drawer", UrlOpenTarget::Drawer),
+            ("external", UrlOpenTarget::External),
+        ] {
+            let toml_str = format!("[features]\nurl_open_target = \"{raw}\"\n");
+            let cfg: AppConfig = toml::from_str(&toml_str).unwrap();
+            assert_eq!(cfg.features.url_open_target, expected);
+        }
+
+        for (raw, expected) in [
+            ("center", FloatingTerminalPosition::Center),
+            ("top", FloatingTerminalPosition::Top),
+            ("bottom", FloatingTerminalPosition::Bottom),
+            ("left", FloatingTerminalPosition::Left),
+            ("right", FloatingTerminalPosition::Right),
+        ] {
+            let toml_str = format!("[features]\nfloating_browser_position = \"{raw}\"\n");
+            let cfg: AppConfig = toml::from_str(&toml_str).unwrap();
+            assert_eq!(cfg.features.floating_browser_position, expected);
+        }
+    }
+
+    #[test]
+    fn resilient_load_warns_and_falls_back_on_invalid_url_open_target() {
+        let raw = r#"
+[features]
+url_open_target = "invalid_target"
+"#;
+        let val: toml::Value = toml::from_str(raw).unwrap();
+        let (cfg, warnings) = AppConfig::from_toml_value_resilient(val);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("features.url_open_target"));
+        assert_eq!(cfg.features.url_open_target, UrlOpenTarget::Floating);
     }
 }

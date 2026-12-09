@@ -35,6 +35,8 @@ command_notify_after_secs = 5       # この秒数以上かかったコマンド
 titlebar_tabs = true                # macOS タイトルバーにタブを統合する
 titlebar_status_badges = true       # macOS タイトルバー右端にステータスバッジを表示する
 tab_agent_badges = true             # タブに AI Agent の状態ドットを表示する
+url_open_target = "floating"        # URL の開き先: "floating" (既定) | "drawer" | "external"
+floating_browser_position = "center" # Floating Browser の表示位置: "center" | "top" | "bottom" | "left" | "right"
 
 [appearance]
 font_families = ["Cica", "FiraCode Nerd Font", "Fira Code"]
@@ -78,4 +80,7 @@ window_padding_balance = true
 save_state = "always"
 split_preserve_zoom = "navigation"
 macos_option_as_alt = "left"
+
+[keybinds]
+floating_browser = "double+alt"     # Floating Browser トグル（Option / Alt 2回押し。"" で無効化）
 ```

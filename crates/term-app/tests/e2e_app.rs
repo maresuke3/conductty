@@ -83,7 +83,7 @@ impl E2eHarness {
         std::fs::write(
             &config_path,
             format!(
-                "[appearance]\nbackground_opacity = 0.7\n\n[features]\nmultiplexer_mode = {mux_mode}\ncommand_notify_after_secs = 1\ndesktop_notifications = false\nright_drawer = true\nright_drawer_default_open = true\nright_drawer_panes = [\"e2e-mock\"]\n\n[[plugins]]\nid = \"e2e-mock\"\nname = \"E2E Mock\"\ncategory = \"tasks\"\ncommand = \"sh\"\nargs = [\"-c\", \"printf '{{\\\"title\\\":\\\"E2E\\\",\\\"sections\\\":[{{\\\"title\\\":\\\"S\\\",\\\"items\\\":[{{\\\"label\\\":\\\"ok\\\"}}]}}]}}'\"]\nenabled = true\n"
+                "[appearance]\nbackground_opacity = 0.7\n\n[features]\nmultiplexer_mode = {mux_mode}\ncommand_notify_after_secs = 1\ndesktop_notifications = false\nright_drawer = true\nright_drawer_default_open = true\nright_drawer_panes = [\"e2e-mock\"]\nurl_open_target = \"floating\"\nfloating_browser_position = \"center\"\n\n[keybinds]\nfloating_browser = \"ctrl+shift+b\"\n\n[[plugins]]\nid = \"e2e-mock\"\nname = \"E2E Mock\"\ncategory = \"tasks\"\ncommand = \"sh\"\nargs = [\"-c\", \"printf '{{\\\"title\\\":\\\"E2E\\\",\\\"sections\\\":[{{\\\"title\\\":\\\"S\\\",\\\"items\\\":[{{\\\"label\\\":\\\"ok\\\"}}]}}]}}'\"]\nenabled = true\n"
             ),
         )
         .expect("write isolated config");

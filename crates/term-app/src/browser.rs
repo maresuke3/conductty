@@ -124,6 +124,31 @@ mod imp {
             self.url = HTML_URL.to_string();
             let _ = self.webview.load_html(html);
         }
+
+        pub fn set_visible(&self, visible: bool) {
+            self.window.set_visible(visible);
+            let _ = self.webview.set_visible(visible);
+        }
+
+        pub fn go_back(&self) {
+            let _ = self.webview.go_back();
+        }
+
+        pub fn go_forward(&self) {
+            let _ = self.webview.go_forward();
+        }
+
+        pub fn reload(&self) {
+            let _ = self.webview.reload();
+        }
+
+        pub fn current_url(&self) -> Option<String> {
+            self.webview
+                .url()
+                .ok()
+                .filter(|u| !u.is_empty())
+                .or_else(|| (!self.url.is_empty()).then(|| self.url.clone()))
+        }
     }
 
     /// HTML 文字列のロードは macOS で about:blank、Windows(WebView2) で data:text/html として通知される
@@ -184,7 +209,113 @@ mod imp {
         pub fn load_html(&mut self, _html: &str) {
             self.url = super::HTML_URL.to_string();
         }
+
+        pub fn set_visible(&self, _visible: bool) {}
+
+        pub fn go_back(&self) {}
+
+        pub fn go_forward(&self) {}
+
+        pub fn reload(&self) {}
+
+        pub fn current_url(&self) -> Option<String> {
+            (!self.url.is_empty()).then(|| self.url.clone())
+        }
     }
 }
 
 pub use imp::EmbeddedBrowser;
+
+/// アドレスバー入力を URL または検索 URL に解決する純粋関数
+pub fn resolve_browser_input(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(trimmed.to_string());
+    }
+    if is_domain_like(trimmed) {
+        return Some(format!("https://{trimmed}"));
+    }
+    Some(format!(
+        "https://www.google.com/search?q={}",
+        percent_encode_query(trimmed)
+    ))
+}
+
+fn is_domain_like(s: &str) -> bool {
+    if s.chars().any(char::is_whitespace) || s.contains("://") {
+        return false;
+    }
+    let authority = s.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.split_once(':').map_or(authority, |(h, _)| h);
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.contains('.')
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+}
+
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for byte in s.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_browser_input;
+
+    #[test]
+    fn resolve_browser_input_handles_urls_domains_and_search_queries() {
+        assert_eq!(resolve_browser_input("   "), None);
+        assert_eq!(
+            resolve_browser_input("https://example.com/path?a=1"),
+            Some("https://example.com/path?a=1".to_string())
+        );
+        assert_eq!(
+            resolve_browser_input("http://localhost:3000"),
+            Some("http://localhost:3000".to_string())
+        );
+        assert_eq!(
+            resolve_browser_input("github.com/rust-lang"),
+            Some("https://github.com/rust-lang".to_string())
+        );
+        assert_eq!(
+            resolve_browser_input("  docs.rs/egui  "),
+            Some("https://docs.rs/egui".to_string())
+        );
+        assert_eq!(
+            resolve_browser_input("rust async trait"),
+            Some("https://www.google.com/search?q=rust%20async%20trait".to_string())
+        );
+        assert_eq!(
+            resolve_browser_input("c++"),
+            Some("https://www.google.com/search?q=c%2B%2B".to_string())
+        );
+        assert_eq!(
+            resolve_browser_input("日本語 検索"),
+            Some(
+                "https://www.google.com/search?q=%E6%97%A5%E6%9C%AC%E8%AA%9E%20%E6%A4%9C%E7%B4%A2"
+                    .to_string()
+            )
+        );
+    }
+}
