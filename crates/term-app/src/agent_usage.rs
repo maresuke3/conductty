@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tokio::process::Command;
@@ -12,6 +12,50 @@ pub struct AgentUsageQuota {
     pub provider: String,
     pub remaining_percent: f32,
     pub resets_in: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProviderUsageOutcome {
+    Updated(AgentUsageQuota),
+    TransientError { rate_limited: bool },
+    Unavailable,
+}
+
+pub fn merge_agent_usage(
+    prev: &[AgentUsageQuota],
+    outcomes: &[(&str, ProviderUsageOutcome)],
+) -> Vec<AgentUsageQuota> {
+    let mut out = Vec::new();
+    for (provider, outcome) in outcomes {
+        match outcome {
+            ProviderUsageOutcome::Updated(q) => out.push(q.clone()),
+            ProviderUsageOutcome::TransientError { .. } => {
+                if let Some(old) = prev.iter().find(|q| q.provider == *provider) {
+                    out.push(old.clone());
+                }
+            }
+            ProviderUsageOutcome::Unavailable => {}
+        }
+    }
+    out
+}
+
+pub fn next_usage_fetch_delay(consecutive_errors: u32, rate_limited: bool) -> Duration {
+    if consecutive_errors == 0 {
+        return Duration::from_secs(60);
+    }
+    if rate_limited {
+        match consecutive_errors {
+            1 => Duration::from_secs(180),
+            _ => Duration::from_secs(300),
+        }
+    } else {
+        match consecutive_errors {
+            1 => Duration::from_secs(120),
+            2 => Duration::from_secs(240),
+            _ => Duration::from_secs(300),
+        }
+    }
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -75,24 +119,46 @@ fn find_newest_jsonl(dir: &Path) -> Option<(SystemTime, PathBuf)> {
     best
 }
 
-fn collect_codex_5h_usage() -> Option<AgentUsageQuota> {
+fn collect_codex_5h_usage() -> ProviderUsageOutcome {
     const TAIL_BYTES: u64 = 256 * 1024;
-    let sessions_dir = home_dir()?.join(".codex").join("sessions");
-    let (_, newest) = find_newest_jsonl(&sessions_dir)?;
-    let mut file = File::open(newest).ok()?;
-    let len = file.metadata().ok()?.len();
+    let Some(home) = home_dir() else {
+        return ProviderUsageOutcome::Unavailable;
+    };
+    let sessions_dir = home.join(".codex").join("sessions");
+    let Some((_, newest)) = find_newest_jsonl(&sessions_dir) else {
+        return ProviderUsageOutcome::Unavailable;
+    };
+    let Ok(mut file) = File::open(newest) else {
+        return ProviderUsageOutcome::TransientError {
+            rate_limited: false,
+        };
+    };
+    let Ok(meta) = file.metadata() else {
+        return ProviderUsageOutcome::TransientError {
+            rate_limited: false,
+        };
+    };
+    let len = meta.len();
     let start = len.saturating_sub(TAIL_BYTES);
-    file.seek(SeekFrom::Start(start)).ok()?;
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return ProviderUsageOutcome::TransientError {
+            rate_limited: false,
+        };
+    }
     let mut buf = Vec::with_capacity((len - start) as usize);
-    file.read_to_end(&mut buf).ok()?;
+    if file.read_to_end(&mut buf).is_err() {
+        return ProviderUsageOutcome::TransientError {
+            rate_limited: false,
+        };
+    }
     let content = String::from_utf8_lossy(&buf);
     let now_secs = now_epoch_secs();
     for line in content.lines().rev() {
         if let Some(q) = parse_codex_rate_limit_line(line, now_secs) {
-            return Some(q);
+            return ProviderUsageOutcome::Updated(q);
         }
     }
-    None
+    ProviderUsageOutcome::Unavailable
 }
 
 async fn read_claude_access_token() -> Option<String> {
@@ -148,14 +214,44 @@ pub fn parse_claude_usage_json(raw: &str) -> Option<AgentUsageQuota> {
     })
 }
 
-async fn collect_claude_5h_usage() -> Option<AgentUsageQuota> {
+pub fn parse_claude_curl_output(stdout: &str) -> ProviderUsageOutcome {
+    let trimmed = stdout.trim_end_matches(['\r', '\n']);
+    let (body, code_str) = match trimmed.rsplit_once('\n') {
+        Some((b, c)) => (b, c),
+        None => ("", trimmed),
+    };
+    let Ok(status) = code_str.trim().parse::<u16>() else {
+        return ProviderUsageOutcome::TransientError {
+            rate_limited: false,
+        };
+    };
+    match status {
+        200..=299 => match parse_claude_usage_json(body.trim()) {
+            Some(q) => ProviderUsageOutcome::Updated(q),
+            None => ProviderUsageOutcome::TransientError {
+                rate_limited: false,
+            },
+        },
+        429 => ProviderUsageOutcome::TransientError { rate_limited: true },
+        401 | 403 => ProviderUsageOutcome::Unavailable,
+        _ => ProviderUsageOutcome::TransientError {
+            rate_limited: false,
+        },
+    }
+}
+
+async fn collect_claude_5h_usage() -> ProviderUsageOutcome {
     use tokio::io::AsyncWriteExt;
-    let token = read_claude_access_token().await?;
-    let mut child = Command::new("curl")
+    let Some(token) = read_claude_access_token().await else {
+        return ProviderUsageOutcome::Unavailable;
+    };
+    let Ok(mut child) = Command::new("curl")
         .args([
             "-sS",
             "--max-time",
             "5",
+            "-w",
+            "\n%{http_code}",
             "-K",
             "-",
             "https://api.anthropic.com/api/oauth/usage",
@@ -164,7 +260,11 @@ async fn collect_claude_5h_usage() -> Option<AgentUsageQuota> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+    else {
+        return ProviderUsageOutcome::TransientError {
+            rate_limited: false,
+        };
+    };
     if let Some(mut stdin) = child.stdin.take() {
         let safe_tok = token.replace(['\r', '\n', '"'], "");
         let cfg = format!(
@@ -172,27 +272,32 @@ async fn collect_claude_5h_usage() -> Option<AgentUsageQuota> {
         );
         let _ = stdin.write_all(cfg.as_bytes()).await;
     }
-    let out = child.wait_with_output().await.ok()?;
+    let Ok(out) = child.wait_with_output().await else {
+        return ProviderUsageOutcome::TransientError {
+            rate_limited: false,
+        };
+    };
     if !out.status.success() {
-        return None;
+        return ProviderUsageOutcome::TransientError {
+            rate_limited: false,
+        };
     }
-    let body = String::from_utf8_lossy(&out.stdout);
-    parse_claude_usage_json(body.trim())
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_claude_curl_output(&stdout)
 }
 
-pub async fn collect_5h_usage() -> Vec<AgentUsageQuota> {
+pub async fn collect_5h_usage() -> Vec<(&'static str, ProviderUsageOutcome)> {
     let (claude, codex) = tokio::join!(
         collect_claude_5h_usage(),
         tokio::task::spawn_blocking(collect_codex_5h_usage)
     );
-    let mut out = Vec::new();
-    if let Some(c) = claude {
-        out.push(c);
-    }
-    if let Ok(Some(cx)) = codex {
-        out.push(cx);
-    }
-    out
+    let codex_outcome = match codex {
+        Ok(outcome) => outcome,
+        Err(_) => ProviderUsageOutcome::TransientError {
+            rate_limited: false,
+        },
+    };
+    vec![("Claude", claude), ("Codex", codex_outcome)]
 }
 
 #[cfg(test)]
@@ -215,5 +320,138 @@ mod tests {
         assert_eq!(q.provider, "Claude");
         assert!((q.remaining_percent - 66.0).abs() < 1e-4);
         assert_eq!(q.resets_in.as_deref(), Some("2026-12-01T16:30"));
+    }
+
+    #[test]
+    fn merge_agent_usage_retains_on_transient_error_updates_and_drops_unavailable() {
+        let prev = vec![
+            AgentUsageQuota {
+                provider: "Claude".to_string(),
+                remaining_percent: 66.0,
+                resets_in: Some("2026-12-01T16:30".to_string()),
+            },
+            AgentUsageQuota {
+                provider: "Codex".to_string(),
+                remaining_percent: 72.5,
+                resets_in: Some("1h 00m".to_string()),
+            },
+        ];
+
+        let updated_codex = AgentUsageQuota {
+            provider: "Codex".to_string(),
+            remaining_percent: 70.0,
+            resets_in: Some("55m".to_string()),
+        };
+
+        // TransientError retains previous Claude, Updated replaces Codex
+        let merged = merge_agent_usage(
+            &prev,
+            &[
+                (
+                    "Claude",
+                    ProviderUsageOutcome::TransientError { rate_limited: true },
+                ),
+                (
+                    "Codex",
+                    ProviderUsageOutcome::Updated(updated_codex.clone()),
+                ),
+            ],
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0], prev[0]);
+        assert_eq!(merged[1], updated_codex);
+
+        // Unavailable drops provider from display list
+        let merged_unavail = merge_agent_usage(
+            &prev,
+            &[
+                ("Claude", ProviderUsageOutcome::Unavailable),
+                (
+                    "Codex",
+                    ProviderUsageOutcome::TransientError {
+                        rate_limited: false,
+                    },
+                ),
+            ],
+        );
+        assert_eq!(merged_unavail, vec![prev[1].clone()]);
+    }
+
+    #[test]
+    fn parse_claude_curl_output_handles_200_429_500_and_invalid_json() {
+        let ok_stdout =
+            "{\"five_hour\":{\"utilization\":25.0,\"resets_at\":\"2026-12-01T16:30:00Z\"}}\n200\n";
+        match parse_claude_curl_output(ok_stdout) {
+            ProviderUsageOutcome::Updated(q) => {
+                assert_eq!(q.provider, "Claude");
+                assert!((q.remaining_percent - 75.0).abs() < 1e-4);
+            }
+            other => panic!("expected Updated, got {other:?}"),
+        }
+
+        let rate_limited_stdout = "{\"error\":\"rate_limit\"}\n429\n";
+        assert_eq!(
+            parse_claude_curl_output(rate_limited_stdout),
+            ProviderUsageOutcome::TransientError { rate_limited: true }
+        );
+
+        let err_500_stdout = "Internal Server Error\n500\n";
+        assert_eq!(
+            parse_claude_curl_output(err_500_stdout),
+            ProviderUsageOutcome::TransientError {
+                rate_limited: false
+            }
+        );
+
+        let invalid_json_stdout = "not json\n200\n";
+        assert_eq!(
+            parse_claude_curl_output(invalid_json_stdout),
+            ProviderUsageOutcome::TransientError {
+                rate_limited: false
+            }
+        );
+
+        let auth_err_stdout = "{\"error\":\"unauthorized\"}\n401\n";
+        assert_eq!(
+            parse_claude_curl_output(auth_err_stdout),
+            ProviderUsageOutcome::Unavailable
+        );
+    }
+
+    #[test]
+    fn next_usage_fetch_delay_applies_backoff_and_cap() {
+        assert_eq!(
+            next_usage_fetch_delay(0, false),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            next_usage_fetch_delay(1, false),
+            std::time::Duration::from_secs(120)
+        );
+        assert_eq!(
+            next_usage_fetch_delay(2, false),
+            std::time::Duration::from_secs(240)
+        );
+        assert_eq!(
+            next_usage_fetch_delay(3, false),
+            std::time::Duration::from_secs(300)
+        );
+        assert_eq!(
+            next_usage_fetch_delay(10, false),
+            std::time::Duration::from_secs(300)
+        );
+
+        assert_eq!(
+            next_usage_fetch_delay(1, true),
+            std::time::Duration::from_secs(180)
+        );
+        assert_eq!(
+            next_usage_fetch_delay(2, true),
+            std::time::Duration::from_secs(300)
+        );
+        assert_eq!(
+            next_usage_fetch_delay(5, true),
+            std::time::Duration::from_secs(300)
+        );
     }
 }

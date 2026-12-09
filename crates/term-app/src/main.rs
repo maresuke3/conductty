@@ -15,7 +15,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use agent_usage::AgentUsageQuota;
+use agent_usage::{AgentUsageQuota, ProviderUsageOutcome};
 use browser::{BrowserBounds, EmbeddedBrowser};
 use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect, Stroke, Vec2};
 use global_hotkey::{
@@ -85,7 +85,7 @@ enum UserEvent {
     FloatingPluginUpdated(usize, DrawerSnapshot),
     ReviewDiffLoaded(review::ReviewSnapshot),
     ReviewAiDone(Result<(), String>),
-    AgentUsageUpdated(Vec<AgentUsageQuota>),
+    AgentUsageUpdated(Vec<(&'static str, ProviderUsageOutcome)>),
     MuxDelta(Option<WorkspaceManager>, Vec<(PaneId, GridSnapshot)>),
     IpcRequest(MuxRequest, tokio::sync::oneshot::Sender<MuxResponse>),
     GlobalHotKey(u32),
@@ -511,6 +511,8 @@ struct App {
     agent_states: HashMap<PaneId, PaneAgentState>,
     agent_usage: Vec<AgentUsageQuota>,
     last_usage_fetch: Option<std::time::Instant>,
+    usage_fetch_interval: std::time::Duration,
+    usage_consecutive_errors: u32,
     agent_scan_start: std::time::Instant,
     last_agent_scan: std::time::Instant,
     agent_scan_deferred: bool,
@@ -1886,8 +1888,8 @@ impl App {
         self.last_usage_fetch = Some(std::time::Instant::now());
         let proxy = self.proxy.clone();
         self.rt.spawn(async move {
-            let quotas = agent_usage::collect_5h_usage().await;
-            let _ = proxy.send_event(UserEvent::AgentUsageUpdated(quotas));
+            let outcomes = agent_usage::collect_5h_usage().await;
+            let _ = proxy.send_event(UserEvent::AgentUsageUpdated(outcomes));
         });
     }
 
@@ -4369,8 +4371,29 @@ impl ApplicationHandler<UserEvent> for App {
                     rw.window.request_redraw();
                 }
             }
-            UserEvent::AgentUsageUpdated(quotas) => {
-                self.agent_usage = quotas;
+            UserEvent::AgentUsageUpdated(outcomes) => {
+                let outcome_refs: Vec<(&str, ProviderUsageOutcome)> =
+                    outcomes.iter().map(|(p, o)| (*p, o.clone())).collect();
+                self.agent_usage = agent_usage::merge_agent_usage(&self.agent_usage, &outcome_refs);
+                let any_rate_limited = outcomes.iter().any(|(_, o)| {
+                    matches!(
+                        o,
+                        ProviderUsageOutcome::TransientError { rate_limited: true }
+                    )
+                });
+                let any_transient_error = outcomes
+                    .iter()
+                    .any(|(_, o)| matches!(o, ProviderUsageOutcome::TransientError { .. }));
+                if any_transient_error {
+                    self.usage_consecutive_errors = self.usage_consecutive_errors.saturating_add(1);
+                    self.usage_fetch_interval = agent_usage::next_usage_fetch_delay(
+                        self.usage_consecutive_errors,
+                        any_rate_limited,
+                    );
+                } else {
+                    self.usage_consecutive_errors = 0;
+                    self.usage_fetch_interval = agent_usage::next_usage_fetch_delay(0, false);
+                }
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -5676,7 +5699,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if left_drawer_mode == LeftDrawerMode::Always
                     && self
                         .last_usage_fetch
-                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60))
+                        .is_none_or(|t| t.elapsed() >= self.usage_fetch_interval)
                 {
                     self.trigger_agent_usage_refresh();
                 }
@@ -12108,6 +12131,8 @@ fn main() {
         agent_states: HashMap::new(),
         agent_usage: Vec::new(),
         last_usage_fetch: None,
+        usage_fetch_interval: agent_usage::next_usage_fetch_delay(0, false),
+        usage_consecutive_errors: 0,
         agent_scan_start: std::time::Instant::now(),
         last_agent_scan: std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(1))
