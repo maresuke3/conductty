@@ -76,3 +76,21 @@
 | `Cmd + クリック`（macOS） / `Ctrl + クリック`（Win/Linux） | `features.url_open_target`（既定 `"floating"` / `"drawer"` / `"external"`）に従い URL を開く | `embedded_browser = false` または Linux 等非対応 OS では OS デフォルトブラウザへフォールバック |
 | `Cmd + Shift + クリック`（macOS） / `Ctrl + Shift + クリック`（Win/Linux） | **OS のデフォルトブラウザ** で URL を開く | `url_open_target` の設定に関わらず一時的に外部ブラウザで開く |
 | `Option / Alt` 2回押し（`double+alt`） / コマンドパレット `Toggle Floating Browser` | **Floating Browser** の表示/非表示をトグル | 既定は `keybinds.floating_browser = "double+alt"`。閉じてもページ状態を保持。`Esc` / `×` ボタンでも非表示に戻せる |
+
+---
+
+## フローティングブラウザ操作モード（表示中）
+
+フローティングブラウザ表示中は背後のターミナル入力・コマンドから完全に分離され、以下のブラウザ専用ショートカットが有効になります。ページ（WebView）内をクリックしてフォーカスがある状態でも同じく動作します（IME 変換中のキーはページ側に渡します）。
+
+| キー | 動作 |
+| :--- | :--- |
+| `Cmd + /` / `Alt + /` / `Cmd + L` / `Ctrl + L` | URL バーへフォーカス（全選択して即入力可能） |
+| `Cmd + T` / `Ctrl + T` | 新しいタブを開く（URL バーへ自動フォーカス） |
+| `Cmd + W` / `Ctrl + W` | 現在のタブを閉じる（最後のタブを閉じるとブラウザも閉じる） |
+| `Ctrl + Tab` / `Ctrl + Shift + Tab` | 次 / 前のタブへ切り替え |
+| `Cmd + R` / `Ctrl + R` | 現在のページをリロード |
+| `Cmd + [` / `Alt + ←` | 戻る |
+| `Cmd + ]` / `Alt + →` | 進む |
+| `Esc` | URL バー編集中はフォーカス解除、非編集中はブラウザを閉じる（非表示・状態保持） |
+| `Option / Alt` 2回押し（`double+alt`） | ブラウザを閉じる（非表示・状態保持） |

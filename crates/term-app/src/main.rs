@@ -16,7 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use agent_usage::{AgentUsageQuota, ProviderUsageOutcome};
-use browser::{BrowserBounds, EmbeddedBrowser};
+use browser::{
+    BrowserBounds, BrowserCallbacks, BrowserShortcut, EmbeddedBrowser, FloatingBrowserManager,
+    floating_browser_shortcut, tab_display_title,
+};
 use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect, Stroke, Vec2};
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
@@ -91,6 +94,18 @@ enum UserEvent {
     GlobalHotKey(u32),
     #[cfg(target_os = "macos")]
     NotificationClicked(PaneId),
+    BrowserPageLoaded {
+        tab_id: u64,
+        url: String,
+    },
+    BrowserTitleChanged {
+        tab_id: u64,
+        title: String,
+    },
+    BrowserShortcut {
+        tab_id: u64,
+        shortcut: BrowserShortcut,
+    },
 }
 
 struct PaneRuntime {
@@ -589,13 +604,15 @@ struct App {
     pending_browser_url: Option<String>,
     pending_browser_html: Option<String>,
     browser_error: Option<String>,
-    floating_browser: Option<EmbeddedBrowser>,
+    floating_browser_mgr: FloatingBrowserManager,
     floating_browser_open: bool,
     floating_browser_url_input: String,
     floating_browser_last_url: String,
     floating_browser_url_focused: bool,
+    floating_browser_request_url_focus: bool,
+    floating_browser_clear_url_focus: bool,
     floating_browser_error: Option<String>,
-    pending_floating_browser_url: Option<String>,
+    pending_floating_browser_loads: Vec<(u64, String)>,
     kitty_textures: HashMap<(PaneId, u32), (egui::TextureHandle, u64)>,
     router: InputRouter,
     modifiers: ModifiersState,
@@ -1953,6 +1970,12 @@ impl App {
     }
 
     fn hit_test_cell(&self, pos: Pos2) -> Option<(PaneId, usize, usize)> {
+        if self.floating_browser_open {
+            let (frame, _) = self.floating_browser_bounds_for_window();
+            if rect_contains_pos(frame, pos) {
+                return None;
+            }
+        }
         let (char_w, row_h) = self.cell_size;
         let pad_x = self.config.appearance.window_padding_x;
         let pad_y = self.config.appearance.window_padding_y;
@@ -2128,17 +2151,137 @@ impl App {
         )
     }
 
+    fn browser_callbacks_for_tab(&self, tab_id: u64) -> BrowserCallbacks {
+        let proxy_load = self.proxy.clone();
+        let proxy_title = self.proxy.clone();
+        let proxy_shortcut = self.proxy.clone();
+        BrowserCallbacks {
+            on_page_load: Some(Box::new(move |_is_finished, url| {
+                let _ = proxy_load.send_event(UserEvent::BrowserPageLoaded { tab_id, url });
+            })),
+            on_title_changed: Some(Box::new(move |title| {
+                let _ = proxy_title.send_event(UserEvent::BrowserTitleChanged { tab_id, title });
+            })),
+            on_shortcut: Some(Box::new(move |shortcut| {
+                let _ = proxy_shortcut.send_event(UserEvent::BrowserShortcut { tab_id, shortcut });
+            })),
+        }
+    }
+
+    fn sync_floating_browser_visibility(&self) {
+        let active_idx = self.floating_browser_mgr.active_idx;
+        let bounds = self
+            .floating_browser_open
+            .then(|| self.floating_browser_bounds_for_window().1);
+        for (idx, tab) in self.floating_browser_mgr.tabs.iter().enumerate() {
+            if let Some(browser) = &tab.browser {
+                let visible = self.floating_browser_open && idx == active_idx;
+                browser.set_visible(visible);
+                if visible && let (Some(parent), Some(b)) = (&self.window, bounds) {
+                    browser.sync_to_parent(parent, b);
+                }
+            }
+        }
+    }
+
+    fn sync_floating_browser_url_bar(&mut self) {
+        if let Some(tab) = self.floating_browser_mgr.active_tab() {
+            let url = tab
+                .browser
+                .as_ref()
+                .and_then(|b| b.current_url())
+                .unwrap_or_else(|| tab.url.clone());
+            let display = if browser::is_blank_url(&url) {
+                String::new()
+            } else {
+                url
+            };
+            self.floating_browser_last_url = display.clone();
+            self.floating_browser_url_input = display;
+        } else {
+            self.floating_browser_last_url.clear();
+            self.floating_browser_url_input.clear();
+        }
+    }
+
     fn close_floating_browser(&mut self) {
         if self.floating_browser_open {
             self.floating_browser_open = false;
             self.floating_browser_url_focused = false;
-            if let Some(fb) = &self.floating_browser {
-                fb.set_visible(false);
-            }
+            self.floating_browser_request_url_focus = false;
+            self.floating_browser_clear_url_focus = false;
+            self.sync_floating_browser_visibility();
             if let Some(window) = &self.window {
                 window.focus_window();
                 window.request_redraw();
             }
+        }
+    }
+
+    fn open_new_floating_browser_tab(&mut self) {
+        if !self.config.features.embedded_browser
+            || !cfg!(any(target_os = "macos", target_os = "windows"))
+        {
+            return;
+        }
+        self.floating_browser_open = true;
+        self.floating_browser_error = None;
+        let tab_id = self
+            .floating_browser_mgr
+            .new_tab(browser::HTML_URL.to_string());
+        self.pending_floating_browser_loads
+            .push((tab_id, browser::HTML_URL.to_string()));
+        self.sync_floating_browser_visibility();
+        self.sync_floating_browser_url_bar();
+        self.floating_browser_request_url_focus = true;
+        if let Some(window) = &self.window {
+            window.focus_window();
+            window.request_redraw();
+        }
+    }
+
+    fn close_floating_browser_tab(&mut self, idx: usize) {
+        if let Some(mut removed) = self.floating_browser_mgr.close_tab(idx)
+            && let Some(b) = removed.browser.take()
+        {
+            b.set_visible(false);
+        }
+        if self.floating_browser_mgr.is_empty() {
+            self.close_floating_browser();
+        } else {
+            self.sync_floating_browser_visibility();
+            self.sync_floating_browser_url_bar();
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+    }
+
+    fn switch_floating_browser_tab(&mut self, idx: usize) {
+        if self.floating_browser_mgr.switch_to(idx) {
+            self.sync_floating_browser_visibility();
+            self.sync_floating_browser_url_bar();
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+    }
+
+    fn navigate_active_floating_browser_tab(&mut self, url: String) {
+        self.floating_browser_open = true;
+        self.floating_browser_error = None;
+        self.floating_browser_url_input = url.clone();
+        self.floating_browser_last_url = url.clone();
+        if let Some(tab) = self.floating_browser_mgr.active_tab_mut() {
+            tab.url = url.clone();
+            let tab_id = tab.id;
+            self.pending_floating_browser_loads.push((tab_id, url));
+        } else {
+            let tab_id = self.floating_browser_mgr.new_tab(url.clone());
+            self.pending_floating_browser_loads.push((tab_id, url));
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
         }
     }
 
@@ -2154,25 +2297,12 @@ impl App {
         }
         self.floating_browser_open = true;
         self.floating_browser_error = None;
-        if let Some(fb) = &self.floating_browser {
-            fb.set_visible(true);
-            if let Some(parent) = &self.window {
-                let (_, bounds) = self.floating_browser_bounds_for_window();
-                fb.sync_to_parent(parent, bounds);
-            }
-            if let Some(url) = fb.current_url() {
-                self.floating_browser_last_url = url.clone();
-                self.floating_browser_url_input = url;
-            }
-        } else {
-            let url = if self.floating_browser_url_input.trim().is_empty() {
-                FLOATING_BROWSER_DEFAULT_URL.to_string()
-            } else {
-                browser::resolve_browser_input(&self.floating_browser_url_input)
-                    .unwrap_or_else(|| FLOATING_BROWSER_DEFAULT_URL.to_string())
-            };
-            self.pending_floating_browser_url = Some(url);
+        if self.floating_browser_mgr.is_empty() {
+            self.open_new_floating_browser_tab();
+            return;
         }
+        self.sync_floating_browser_visibility();
+        self.sync_floating_browser_url_bar();
         if let Some(window) = &self.window {
             window.request_redraw();
         }
@@ -2181,11 +2311,89 @@ impl App {
     fn open_url_in_floating_browser(&mut self, url: String) {
         self.floating_browser_open = true;
         self.floating_browser_error = None;
-        self.floating_browser_url_input = url.clone();
-        self.floating_browser_last_url = url.clone();
-        self.pending_floating_browser_url = Some(url);
+        let (tab_id, _) = self
+            .floating_browser_mgr
+            .open_url_from_terminal(url.clone());
+        self.pending_floating_browser_loads.push((tab_id, url));
+        self.sync_floating_browser_visibility();
+        self.sync_floating_browser_url_bar();
         if let Some(window) = &self.window {
             window.request_redraw();
+        }
+    }
+
+    fn handle_floating_browser_shortcut(&mut self, shortcut: BrowserShortcut) {
+        match shortcut {
+            BrowserShortcut::Close => self.close_floating_browser(),
+            BrowserShortcut::UnfocusUrlBar => {
+                self.floating_browser_url_focused = false;
+                self.floating_browser_clear_url_focus = true;
+            }
+            BrowserShortcut::FocusUrlBar => {
+                self.floating_browser_request_url_focus = true;
+                if let Some(window) = &self.window {
+                    window.focus_window();
+                }
+            }
+            BrowserShortcut::NewTab => self.open_new_floating_browser_tab(),
+            BrowserShortcut::CloseTab => {
+                let idx = self.floating_browser_mgr.active_idx;
+                self.close_floating_browser_tab(idx);
+            }
+            BrowserShortcut::NextTab => {
+                if self.floating_browser_mgr.next_tab() {
+                    self.sync_floating_browser_visibility();
+                    self.sync_floating_browser_url_bar();
+                }
+            }
+            BrowserShortcut::PrevTab => {
+                if self.floating_browser_mgr.prev_tab() {
+                    self.sync_floating_browser_visibility();
+                    self.sync_floating_browser_url_bar();
+                }
+            }
+            BrowserShortcut::Reload => {
+                if let Some(tab) = self.floating_browser_mgr.active_tab()
+                    && let Some(fb) = &tab.browser
+                {
+                    fb.reload();
+                }
+            }
+            BrowserShortcut::Back => {
+                if let Some(tab) = self.floating_browser_mgr.active_tab()
+                    && let Some(fb) = &tab.browser
+                {
+                    fb.go_back();
+                }
+            }
+            BrowserShortcut::Forward => {
+                if let Some(tab) = self.floating_browser_mgr.active_tab()
+                    && let Some(fb) = &tab.browser
+                {
+                    fb.go_forward();
+                }
+            }
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    /// WebView フォーカス中に押されたショートカット。タブが切り替わったら新しいタブの WebView に
+    /// フォーカスを移し、隠れたウィンドウにキーが残って次の Ctrl+Tab 等が失われないようにする
+    fn handle_floating_browser_shortcut_from_webview(&mut self, shortcut: BrowserShortcut) {
+        self.handle_floating_browser_shortcut(shortcut);
+        if self.floating_browser_open
+            && matches!(
+                shortcut,
+                BrowserShortcut::NextTab | BrowserShortcut::PrevTab | BrowserShortcut::CloseTab
+            )
+            && let Some(fb) = self
+                .floating_browser_mgr
+                .active_tab()
+                .and_then(|t| t.browser.as_ref())
+        {
+            fb.focus();
         }
     }
 
@@ -2215,7 +2423,9 @@ impl App {
             browser.sync_to_parent(parent, self.right_browser_bounds());
         }
         if self.floating_browser_open
-            && let (Some(fb), Some(parent)) = (&self.floating_browser, &self.window)
+            && let (Some(tab), Some(parent)) =
+                (self.floating_browser_mgr.active_tab(), &self.window)
+            && let Some(fb) = &tab.browser
         {
             let (_, bounds) = self.floating_browser_bounds_for_window();
             fb.sync_to_parent(parent, bounds);
@@ -3607,9 +3817,11 @@ impl App {
                     self.browser = None;
                 }
                 if !new_cfg.features.embedded_browser {
-                    self.floating_browser = None;
+                    self.floating_browser_mgr = FloatingBrowserManager::new();
                     self.floating_browser_open = false;
                     self.floating_browser_url_focused = false;
+                    self.floating_browser_request_url_focus = false;
+                    self.floating_browser_clear_url_focus = false;
                 }
                 if !new_cfg.features.kitty_graphics {
                     self.kitty_textures.clear();
@@ -4441,6 +4653,47 @@ impl ApplicationHandler<UserEvent> for App {
                     window.request_redraw();
                 }
             }
+            UserEvent::BrowserPageLoaded { tab_id, url } => {
+                let is_active = self
+                    .floating_browser_mgr
+                    .active_tab()
+                    .is_some_and(|t| t.id == tab_id);
+                if let Some(tab) = self.floating_browser_mgr.tab_by_id_mut(tab_id) {
+                    if !url.is_empty() {
+                        tab.url = url.clone();
+                    }
+                    if let Some(fb) = &tab.browser {
+                        tab.can_go_back = fb.can_go_back();
+                        tab.can_go_forward = fb.can_go_forward();
+                        if let Some(live) = fb.current_url() {
+                            tab.url = live;
+                        }
+                    }
+                }
+                if is_active && self.floating_browser_open && !self.floating_browser_url_focused {
+                    self.sync_floating_browser_url_bar();
+                }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            UserEvent::BrowserTitleChanged { tab_id, title } => {
+                if let Some(tab) = self.floating_browser_mgr.tab_by_id_mut(tab_id) {
+                    tab.title = title;
+                }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            UserEvent::BrowserShortcut { tab_id, shortcut } => {
+                let is_active = self
+                    .floating_browser_mgr
+                    .active_tab()
+                    .is_some_and(|t| t.id == tab_id);
+                if self.floating_browser_open && is_active {
+                    self.handle_floating_browser_shortcut_from_webview(shortcut);
+                }
+            }
         }
     }
 
@@ -4498,23 +4751,49 @@ impl ApplicationHandler<UserEvent> for App {
                 window.request_redraw();
             }
         }
-        if let Some(url) = self.pending_floating_browser_url.take() {
-            self.floating_browser_open = true;
-            self.floating_browser_error = None;
-            self.floating_browser_url_input = url.clone();
-            self.floating_browser_last_url = url.clone();
+        if !self.pending_floating_browser_loads.is_empty() {
+            let pending = std::mem::take(&mut self.pending_floating_browser_loads);
             let (_, bounds) = self.floating_browser_bounds_for_window();
-            if let Some(fb) = &mut self.floating_browser {
-                fb.load_url(&url);
-                fb.set_visible(true);
-                if let Some(parent) = &self.window {
-                    fb.sync_to_parent(parent, bounds);
+            for (tab_id, url) in pending {
+                let callbacks = self.browser_callbacks_for_tab(tab_id);
+                let existing_browser = self
+                    .floating_browser_mgr
+                    .tab_by_id_mut(tab_id)
+                    .and_then(|t| t.browser.as_mut())
+                    .is_some();
+                if existing_browser {
+                    if let Some(tab) = self.floating_browser_mgr.tab_by_id_mut(tab_id)
+                        && let Some(fb) = &mut tab.browser
+                    {
+                        if browser::is_blank_url(&url) {
+                            fb.load_html("");
+                        } else {
+                            fb.load_url(&url);
+                        }
+                    }
+                } else if let Some(parent) = &self.window {
+                    let opened = if browser::is_blank_url(&url) {
+                        EmbeddedBrowser::open_html_with_callbacks(
+                            event_loop, parent, "", bounds, callbacks,
+                        )
+                    } else {
+                        EmbeddedBrowser::open_with_callbacks(
+                            event_loop, parent, &url, bounds, callbacks,
+                        )
+                    };
+                    match opened {
+                        Ok(fb) => {
+                            if let Some(tab) = self.floating_browser_mgr.tab_by_id_mut(tab_id) {
+                                tab.browser = Some(fb);
+                            }
+                        }
+                        Err(err) => self.floating_browser_error = Some(err),
+                    }
                 }
-            } else if let Some(parent) = &self.window {
-                match EmbeddedBrowser::open(event_loop, parent, &url, bounds) {
-                    Ok(fb) => self.floating_browser = Some(fb),
-                    Err(err) => self.floating_browser_error = Some(err),
-                }
+            }
+            self.sync_floating_browser_visibility();
+            if !self.floating_browser_url_focused {
+                self.sync_floating_browser_url_bar();
             }
             if let Some(window) = &self.window {
                 window.request_redraw();
@@ -4563,9 +4842,10 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         if self
-            .floating_browser
-            .as_ref()
-            .is_some_and(|b| b.window_id() == id)
+            .floating_browser_mgr
+            .tabs
+            .iter()
+            .any(|t| t.browser.as_ref().is_some_and(|b| b.window_id() == id))
         {
             match &event {
                 WindowEvent::CloseRequested => {
@@ -4620,16 +4900,18 @@ impl ApplicationHandler<UserEvent> for App {
                         DoubleTapOutcome::PassThrough => {}
                     }
                     if key_ev.state == ElementState::Pressed
-                        && (matches!(key_ev.logical_key, Key::Named(NamedKey::Escape))
-                            || to_core_key_event(key_ev, self.modifiers).is_some_and(|core_ev| {
-                                self.router.normal_bindings.iter().any(|b| {
-                                    b.action == Action::ToggleFloatingBrowser && b.matches(&core_ev)
-                                })
-                            }))
+                        && let Some(core_ev) = to_core_key_event(key_ev, self.modifiers)
                     {
-                        self.close_floating_browser();
-                        if let Some(window) = &self.window {
-                            window.request_redraw();
+                        let toggle_matched = self.router.normal_bindings.iter().any(|b| {
+                            b.action == Action::ToggleFloatingBrowser && b.matches(&core_ev)
+                        });
+                        if toggle_matched {
+                            self.close_floating_browser();
+                            if let Some(window) = &self.window {
+                                window.request_redraw();
+                            }
+                        } else if let Some(shortcut) = floating_browser_shortcut(&core_ev, false) {
+                            self.handle_floating_browser_shortcut_from_webview(shortcut);
                         }
                     }
                     return;
@@ -4662,10 +4944,12 @@ impl ApplicationHandler<UserEvent> for App {
                 .right_drawer_panes
                 .iter()
                 .any(|p| p.input_action.is_some());
+        let mut egui_consumed = false;
         if let (Some(window), Some(egui_state)) = (&self.window, &mut self.egui_state)
             && should_forward_event_to_egui(is_text_editing, &event)
         {
             let response = egui_state.on_window_event(window, &event);
+            egui_consumed = response.consumed;
             // egui_winit は RedrawRequested 自体にも repaint: true を返すため、ここで再要求すると
             // 描画ごとに次の描画が積まれ無限ループになる (表示中は 60fps、最小化中はビジーループ)
             if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
@@ -4750,6 +5034,14 @@ impl ApplicationHandler<UserEvent> for App {
                 if state == ElementState::Pressed {
                     self.double_ctrl_detector.on_other_input();
                     self.double_alt_detector.on_other_input();
+                }
+                let in_floating_browser = self.floating_browser_open
+                    && rect_contains_pos(
+                        self.floating_browser_bounds_for_window().0,
+                        self.cursor_pos,
+                    );
+                if should_block_terminal_mouse(egui_consumed, in_floating_browser, self.selecting) {
+                    return;
                 }
                 if state == ElementState::Pressed
                     && self.floating_terminal_open
@@ -5084,11 +5376,25 @@ impl ApplicationHandler<UserEvent> for App {
                     DoubleTapOutcome::Consumed => return,
                     DoubleTapOutcome::PassThrough => {}
                 }
-                if self.floating_browser_open
-                    && !self.palette_open
-                    && matches!(event.logical_key, Key::Named(NamedKey::Escape))
-                {
-                    self.close_floating_browser();
+                if self.floating_browser_open && !self.palette_open {
+                    if let Some(core_ev) = to_core_key_event(&event, self.modifiers) {
+                        let toggle_matched = self.router.normal_bindings.iter().any(|b| {
+                            b.action == Action::ToggleFloatingBrowser && b.matches(&core_ev)
+                        });
+                        if toggle_matched {
+                            self.close_floating_browser();
+                            return;
+                        }
+                        if let Some(shortcut) =
+                            floating_browser_shortcut(&core_ev, self.floating_browser_url_focused)
+                        {
+                            self.handle_floating_browser_shortcut(shortcut);
+                            return;
+                        }
+                    }
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
                     return;
                 }
                 // Workspace 名のリネームや右 Drawer / フローティングブラウザのテキスト入力中は egui TextEdit にキー入力を委ねる
@@ -5525,14 +5831,45 @@ impl ApplicationHandler<UserEvent> for App {
                 if floating_browser_open
                     && !self.floating_browser_url_focused
                     && let Some(live_url) = self
-                        .floating_browser
-                        .as_ref()
-                        .and_then(|fb| fb.current_url())
-                    && live_url != self.floating_browser_last_url
+                        .floating_browser_mgr
+                        .active_tab()
+                        .and_then(|t| t.browser.as_ref().and_then(|fb| fb.current_url()))
                 {
-                    self.floating_browser_last_url = live_url.clone();
-                    self.floating_browser_url_input = live_url;
+                    let display = if browser::is_blank_url(&live_url) {
+                        String::new()
+                    } else {
+                        live_url
+                    };
+                    if display != self.floating_browser_last_url {
+                        self.floating_browser_last_url = display.clone();
+                        self.floating_browser_url_input = display;
+                    }
                 }
+                let fb_tabs: Vec<(String, bool)> = self
+                    .floating_browser_mgr
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, t)| {
+                        (
+                            tab_display_title(&t.title, &t.url, 20),
+                            idx == self.floating_browser_mgr.active_idx,
+                        )
+                    })
+                    .collect();
+                let (fb_can_go_back, fb_can_go_forward) = self
+                    .floating_browser_mgr
+                    .active_tab()
+                    .map(|t| {
+                        t.browser
+                            .as_ref()
+                            .map(|b| (b.can_go_back(), b.can_go_forward()))
+                            .unwrap_or((t.can_go_back, t.can_go_forward))
+                    })
+                    .unwrap_or((false, false));
+                let fb_request_url_focus =
+                    std::mem::take(&mut self.floating_browser_request_url_focus);
+                let fb_clear_url_focus = std::mem::take(&mut self.floating_browser_clear_url_focus);
                 let mut fb_url_input = self.floating_browser_url_input.clone();
                 let mut fb_url_focused = false;
                 let mut fb_back = false;
@@ -5541,6 +5878,9 @@ impl ApplicationHandler<UserEvent> for App {
                 let mut fb_navigate_url: Option<String> = None;
                 let mut fb_open_external: Option<String> = None;
                 let mut fb_close_requested = false;
+                let mut fb_switch_tab: Option<usize> = None;
+                let mut fb_close_tab: Option<usize> = None;
+                let mut fb_new_tab = false;
                 let copy_toast = self.copy_toast.clone();
                 let mut hints_scroll_offset = self.keybind_hints_scroll_offset;
                 let mut hints_max_scroll = self.keybind_hints_max_scroll;
@@ -8312,61 +8652,192 @@ impl ApplicationHandler<UserEvent> for App {
                                                     frame_size.x,
                                                     FLOATING_BROWSER_TOOLBAR_HEIGHT,
                                                 ));
-                                            ui.add_space(5.0);
-                                            ui.horizontal(|ui| {
-                                                ui.add_space(8.0);
-                                                if ui.small_button("<").clicked() {
-                                                    fb_back = true;
-                                                }
-                                                if ui.small_button(">").clicked() {
-                                                    fb_forward = true;
-                                                }
-                                                if ui.small_button("↻").clicked() {
-                                                    fb_reload = true;
-                                                }
-                                                let right_controls_w = 140.0_f32;
-                                                let edit_w =
-                                                    (ui.available_width() - right_controls_w)
+                                                ui.add_space(4.0);
+                                                egui::ScrollArea::horizontal()
+                                                    .id_salt("fb_tabs_scroll")
+                                                    .max_height(FLOATING_BROWSER_TAB_BAR_HEIGHT - 4.0)
+                                                    .show(ui, |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.add_space(8.0);
+                                                            for (idx, (title, is_active)) in
+                                                                fb_tabs.iter().enumerate()
+                                                            {
+                                                                let tab_fill = if *is_active {
+                                                                    pal.card
+                                                                } else {
+                                                                    Color32::TRANSPARENT
+                                                                };
+                                                                let tab_stroke = if *is_active {
+                                                                    Stroke::new(1.0, pal.accent)
+                                                                } else {
+                                                                    Stroke::new(
+                                                                        1.0,
+                                                                        pal.dim.gamma_multiply(0.5),
+                                                                    )
+                                                                };
+                                                                egui::Frame::NONE
+                                                                    .fill(tab_fill)
+                                                                    .stroke(tab_stroke)
+                                                                    .corner_radius(5.0)
+                                                                    .inner_margin(egui::Margin::symmetric(
+                                                                        6, 2,
+                                                                    ))
+                                                                    .show(ui, |ui| {
+                                                                        ui.horizontal(|ui| {
+                                                                            ui.spacing_mut()
+                                                                                .item_spacing
+                                                                                .x = 4.0;
+                                                                            let label_color =
+                                                                                if *is_active {
+                                                                                    pal.fg
+                                                                                } else {
+                                                                                    pal.muted
+                                                                                };
+                                                                            if ui
+                                                                                .add(
+                                                                                    egui::Button::new(
+                                                                                        egui::RichText::new(
+                                                                                            title,
+                                                                                        )
+                                                                                        .size(11.5)
+                                                                                        .color(
+                                                                                            label_color,
+                                                                                        ),
+                                                                                    )
+                                                                                    .frame(false),
+                                                                                )
+                                                                                .clicked()
+                                                                            {
+                                                                                fb_switch_tab =
+                                                                                    Some(idx);
+                                                                            }
+                                                                            if ui
+                                                                                .add(
+                                                                                    egui::Button::new(
+                                                                                        egui::RichText::new(
+                                                                                            "×",
+                                                                                        )
+                                                                                        .size(11.5)
+                                                                                        .color(
+                                                                                            pal.muted,
+                                                                                        ),
+                                                                                    )
+                                                                                    .frame(false),
+                                                                                )
+                                                                                .clicked()
+                                                                            {
+                                                                                fb_close_tab =
+                                                                                    Some(idx);
+                                                                            }
+                                                                        });
+                                                                    });
+                                                            }
+                                                            if ui
+                                                                .small_button("+")
+                                                                .on_hover_text("New Tab")
+                                                                .clicked()
+                                                            {
+                                                                fb_new_tab = true;
+                                                            }
+                                                        });
+                                                    });
+                                                ui.add_space(2.0);
+                                                ui.horizontal(|ui| {
+                                                    ui.add_space(8.0);
+                                                    if ui
+                                                        .add_enabled(
+                                                            fb_can_go_back,
+                                                            egui::Button::new("<").small(),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        fb_back = true;
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            fb_can_go_forward,
+                                                            egui::Button::new(">").small(),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        fb_forward = true;
+                                                    }
+                                                    if ui.small_button("↻").clicked() {
+                                                        fb_reload = true;
+                                                    }
+                                                    let right_controls_w = 140.0_f32;
+                                                    let edit_w = (ui.available_width()
+                                                        - right_controls_w)
                                                         .max(120.0);
-                                                let edit_resp = ui.add_sized(
-                                                    Vec2::new(edit_w, 24.0),
-                                                    egui::TextEdit::singleline(&mut fb_url_input)
+                                                    let edit_resp = ui.add_sized(
+                                                        Vec2::new(edit_w, 24.0),
+                                                        egui::TextEdit::singleline(
+                                                            &mut fb_url_input,
+                                                        )
                                                         .hint_text("URL or search..."),
-                                                );
-                                                fb_url_focused = edit_resp.has_focus();
-                                                if edit_resp.lost_focus()
-                                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                                    && let Some(resolved) =
-                                                        browser::resolve_browser_input(&fb_url_input)
-                                                {
-                                                    fb_navigate_url = Some(resolved);
-                                                }
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        ui.add_space(8.0);
-                                                        if ui.small_button("×").clicked() {
-                                                            fb_close_requested = true;
-                                                        }
-                                                        if ui.small_button("External").clicked()
-                                                            && let Some(resolved) =
-                                                                browser::resolve_browser_input(
-                                                                    &fb_url_input,
-                                                                )
+                                                    );
+                                                    if fb_request_url_focus {
+                                                        edit_resp.request_focus();
+                                                        if let Some(mut state) =
+                                                            egui::TextEdit::load_state(
+                                                                ui.ctx(),
+                                                                edit_resp.id,
+                                                            )
                                                         {
-                                                            fb_open_external = Some(resolved);
-                                                        }
-                                                        if ui.small_button("Copy").clicked() {
-                                                            ui.ctx().copy_text(
-                                                                fb_url_input.clone(),
+                                                            let ccursor = egui::text::CCursor::new(
+                                                                fb_url_input.chars().count(),
                                                             );
+                                                            state.cursor.set_char_range(Some(
+                                                                egui::text::CCursorRange::two(
+                                                                    egui::text::CCursor::new(0),
+                                                                    ccursor,
+                                                                ),
+                                                            ));
+                                                            state.store(ui.ctx(), edit_resp.id);
                                                         }
-                                                    },
-                                                );
-                                            });
-                                        });
+                                                    }
+                                                    if fb_clear_url_focus {
+                                                        edit_resp.surrender_focus();
+                                                    }
+                                                    fb_url_focused = edit_resp.has_focus();
+                                                    if edit_resp.lost_focus()
+                                                        && ui.input(|i| {
+                                                            i.key_pressed(egui::Key::Enter)
+                                                        })
+                                                        && let Some(resolved) =
+                                                            browser::resolve_browser_input(
+                                                                &fb_url_input,
+                                                            )
+                                                    {
+                                                        fb_navigate_url = Some(resolved);
+                                                    }
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.add_space(8.0);
+                                                            if ui.small_button("×").clicked() {
+                                                                fb_close_requested = true;
+                                                            }
+                                                            if ui.small_button("External").clicked()
+                                                                && let Some(resolved) =
+                                                                    browser::resolve_browser_input(
+                                                                        &fb_url_input,
+                                                                    )
+                                                            {
+                                                                fb_open_external = Some(resolved);
+                                                            }
+                                                            if ui.small_button("Copy").clicked() {
+                                                                ui.ctx().copy_text(
+                                                                    fb_url_input.clone(),
+                                                                );
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            },
+                                        );
                                         let body_h = (frame_size.y
                                             - FLOATING_BROWSER_TOOLBAR_HEIGHT)
                                             .max(40.0);
@@ -8605,17 +9076,41 @@ impl ApplicationHandler<UserEvent> for App {
                     self.handle_action(Action::ToggleLeftDrawerCollapse);
                     need_redraw = true;
                 }
-                if fb_back && let Some(fb) = &self.floating_browser {
+                if fb_back
+                    && let Some(tab) = self.floating_browser_mgr.active_tab()
+                    && let Some(fb) = &tab.browser
+                {
                     fb.go_back();
+                    need_redraw = true;
                 }
-                if fb_forward && let Some(fb) = &self.floating_browser {
+                if fb_forward
+                    && let Some(tab) = self.floating_browser_mgr.active_tab()
+                    && let Some(fb) = &tab.browser
+                {
                     fb.go_forward();
+                    need_redraw = true;
                 }
-                if fb_reload && let Some(fb) = &self.floating_browser {
+                if fb_reload
+                    && let Some(tab) = self.floating_browser_mgr.active_tab()
+                    && let Some(fb) = &tab.browser
+                {
                     fb.reload();
+                    need_redraw = true;
                 }
                 if let Some(url) = fb_navigate_url {
-                    self.open_url_in_floating_browser(url);
+                    self.navigate_active_floating_browser_tab(url);
+                    need_redraw = true;
+                }
+                if fb_new_tab {
+                    self.open_new_floating_browser_tab();
+                    need_redraw = true;
+                }
+                if let Some(idx) = fb_switch_tab {
+                    self.switch_floating_browser_tab(idx);
+                    need_redraw = true;
+                }
+                if let Some(idx) = fb_close_tab {
+                    self.close_floating_browser_tab(idx);
                     need_redraw = true;
                 }
                 if let Some(url) = fb_open_external {
@@ -10489,8 +10984,10 @@ fn parse_global_hotkey(spec: &str) -> Option<HotKey> {
     Some(HotKey::new((!mods.is_empty()).then_some(mods), code))
 }
 
-const FLOATING_BROWSER_TOOLBAR_HEIGHT: f32 = 38.0;
-const FLOATING_BROWSER_DEFAULT_URL: &str = "https://www.google.com";
+const FLOATING_BROWSER_TAB_BAR_HEIGHT: f32 = 30.0;
+const FLOATING_BROWSER_NAV_HEIGHT: f32 = 38.0;
+const FLOATING_BROWSER_TOOLBAR_HEIGHT: f32 =
+    FLOATING_BROWSER_TAB_BAR_HEIGHT + FLOATING_BROWSER_NAV_HEIGHT;
 
 fn floating_browser_bounds(
     window_size: (f32, f32),
@@ -12194,13 +12691,15 @@ fn main() {
         pending_browser_url: None,
         pending_browser_html: None,
         browser_error: None,
-        floating_browser: None,
+        floating_browser_mgr: FloatingBrowserManager::new(),
         floating_browser_open: false,
         floating_browser_url_input: String::new(),
         floating_browser_last_url: String::new(),
         floating_browser_url_focused: false,
+        floating_browser_request_url_focus: false,
+        floating_browser_clear_url_focus: false,
         floating_browser_error: None,
-        pending_floating_browser_url: None,
+        pending_floating_browser_loads: Vec::new(),
         kitty_textures: HashMap::new(),
         router,
         modifiers: ModifiersState::empty(),
@@ -12225,6 +12724,21 @@ fn should_forward_event_to_egui(is_text_editing: bool, event: &WindowEvent) -> b
             event,
             WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
         )
+}
+
+fn rect_contains_pos(rect: CoreRect, pos: Pos2) -> bool {
+    pos.x >= rect.x
+        && pos.x <= rect.x + rect.width
+        && pos.y >= rect.y
+        && pos.y <= rect.y + rect.height
+}
+
+fn should_block_terminal_mouse(
+    egui_consumed: bool,
+    in_floating_browser: bool,
+    selecting: bool,
+) -> bool {
+    !selecting && (egui_consumed || in_floating_browser)
 }
 
 const AGENT_SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
@@ -13109,6 +13623,27 @@ mod tests {
             decide_link_open_target(UrlOpenTarget::Floating, false, true, false),
             LinkOpenTarget::ExternalBrowser
         );
+    }
+
+    #[test]
+    fn click_through_guard_blocks_when_egui_consumed_or_inside_floating_browser() {
+        assert!(should_block_terminal_mouse(true, false, false));
+        assert!(should_block_terminal_mouse(false, true, false));
+        assert!(should_block_terminal_mouse(true, true, false));
+        assert!(!should_block_terminal_mouse(false, false, false));
+        // ドラッグ選択中のリリースは終端処理を許可
+        assert!(!should_block_terminal_mouse(true, true, true));
+
+        let rect = CoreRect {
+            x: 100.0,
+            y: 80.0,
+            width: 500.0,
+            height: 400.0,
+        };
+        assert!(rect_contains_pos(rect, Pos2::new(100.0, 80.0)));
+        assert!(rect_contains_pos(rect, Pos2::new(350.0, 200.0)));
+        assert!(!rect_contains_pos(rect, Pos2::new(99.0, 200.0)));
+        assert!(!rect_contains_pos(rect, Pos2::new(350.0, 481.0)));
     }
 
     #[test]
