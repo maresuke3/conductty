@@ -42,12 +42,14 @@ impl PtySession {
     /// OS に応じたデフォルトシェル（Windows は powershell.exe 等）を PTY 上で起動する。
     /// cwd を渡すとそのディレクトリでシェルを起動する（無いディレクトリなら渡さなかったのと同じ）
     /// shell_integration が true なら、zsh にシェル連携のスクリプトを読ませる
+    /// extra_env はシェルに渡す追加の環境変数（`CONDUCTTY_PANE_ID` 等）
     pub fn spawn(
         cols: u16,
         rows: u16,
         windows_prog: &[String],
         cwd: Option<&Path>,
         shell_integration: bool,
+        extra_env: &[(&str, String)],
     ) -> Result<Self, PtyError> {
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -88,6 +90,9 @@ impl PtySession {
         cmd.env("TERM", "xterm-256color");
         cmd.env("TERM_PROGRAM", "conductty");
         cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
         if let Some(path) = std::env::current_exe()
             .ok()
             .and_then(|exe| path_with_dir(std::env::var_os("PATH"), exe.parent()?))
@@ -96,7 +101,8 @@ impl PtySession {
         }
         if cfg!(target_os = "windows") {
             let mut wslenv = std::env::var("WSLENV").unwrap_or_default();
-            for key in ["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION"] {
+            let keys = ["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION"];
+            for key in keys.into_iter().chain(extra_env.iter().map(|(k, _)| *k)) {
                 if !wslenv
                     .split(':')
                     .any(|item| item.split('/').next() == Some(key))

@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use term_core::agent::OscAgentState;
 use term_core::grid::GridSnapshot;
 use term_core::layout::{NavDirection, PaneId, SplitDirection, WorkspaceManager};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -324,6 +325,11 @@ pub enum MuxRequest {
     SetTheme {
         theme: String,
     },
+    /// Hook / 外部スクリプトからのエージェント状態の直接報告（None で解除）。画面解析より優先される
+    AgentReport {
+        pane_id: PaneId,
+        state: Option<OscAgentState>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -536,6 +542,24 @@ mod tests {
             },
             MuxRequest::ResetScroll { pane_id: 7 },
         ] {
+            let line = serde_json::to_string(&req).unwrap();
+            let decoded: MuxRequest = serde_json::from_str(&line).unwrap();
+            assert_eq!(serde_json::to_string(&decoded).unwrap(), line);
+        }
+    }
+
+    #[test]
+    fn roundtrips_agent_report_request_json() {
+        use term_core::agent::AgentStatus;
+        for state in [
+            Some(OscAgentState {
+                status: AgentStatus::Ask,
+                message: Some("承認待ち".to_string()),
+                kind_hint: Some("claude".to_string()),
+            }),
+            None,
+        ] {
+            let req = MuxRequest::AgentReport { pane_id: 3, state };
             let line = serde_json::to_string(&req).unwrap();
             let decoded: MuxRequest = serde_json::from_str(&line).unwrap();
             assert_eq!(serde_json::to_string(&decoded).unwrap(), line);

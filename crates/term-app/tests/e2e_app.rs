@@ -854,14 +854,14 @@ fn run_e2e_suite(
 
         let r_run = app.send_action(&MuxRequest::SendKeys {
             pane_id: Some(initial_pane),
-            text: "sh -c 'printf \"\\033[2J\\033[HClaude Code v1.0\\n✻ Working on task…\\n────────\\n❯ \\n────────\\nesc to interrupt · ? for shortcuts\\n\"; sleep 0.6; printf \"\\033[2J\\033[HClaude Code v1.0\\nRunning cargo build...\\n> Note: markdown quote\\n\"; sleep 2.8; printf \"\\033[2J\\033[HClaude Code v1.0\\n✻ Brewed for 5s\\n────────\\n❯ \\n────────\\n? for shortcuts\\n\"; sleep 5.0'\r".to_string(),
+            text: "sh -c 'printf \"\\033[2J\\033[HClaude Code v1.0\\n✻ Working on task…\\n────────\\n❯ \\n────────\\nesc to interrupt · ? for shortcuts\\n\"; sleep 0.6; printf \"\\033[2J\\033[HClaude Code v1.0\\nRunning cargo build...\\n> Note: markdown quote\\n\"; sleep 1.4; printf \"\\033[2J\\033[HClaude Code v1.0\\n✻ Working on task…\\n────────\\n❯ \\n────────\\nesc to interrupt · ? for shortcuts\\n\"; sleep 0.8; printf \"\\033[2J\\033[HClaude Code v1.0\\n✻ Brewed for 5s\\n────────\\n❯ \\n────────\\n? for shortcuts\\n\"; sleep 5.0'\r".to_string(),
             broadcast: false,
         })?;
         expect_ok_or_state(r_run, "SendKeys running agent while unfocused")?;
         wait_for_status(app, &["run"], Duration::from_secs(10))?;
 
-        // 2.5秒以上スピナー無しの停滞・Markdown引用出力が続いても誤って WAIT/DONE にならないこと
-        let run_check_until = Instant::now() + Duration::from_millis(2600);
+        // AGENT_RUNNING_GRACE 内のスピナー無し停滞・Markdown引用出力で誤って WAIT/DONE にならないこと
+        let run_check_until = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < run_check_until {
             match app.send_action(&MuxRequest::ListAgents)? {
                 MuxResponse::Agents { agents } => {
@@ -989,6 +989,152 @@ fn run_e2e_suite(
     results.push((
         "Ask ダイアログ検出 (下枠線/長Diff/選択肢移動維持)",
         case11_ask,
+    ));
+
+    // 指定ペインの AI Agent 状態が expected のいずれかになるまで待つ。forbidden に入ったら失敗
+    let wait_agent_status = |app: &mut E2eHarness,
+                             pane: u64,
+                             expected: &[&str],
+                             forbidden: &[&str],
+                             timeout: Duration|
+     -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match app.send_action(&MuxRequest::ListAgents)? {
+                MuxResponse::Agents { agents } => {
+                    if let Some(found) = agents.iter().find(|a| a.pane_id == pane) {
+                        let is = |list: &[&str]| {
+                            list.iter().any(|s| found.status.eq_ignore_ascii_case(s))
+                        };
+                        if is(expected) {
+                            return Ok(());
+                        }
+                        if is(forbidden) {
+                            return Err(format!(
+                                "pane {pane} went to {} while waiting for {expected:?}",
+                                found.status
+                            ));
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out waiting for {expected:?} on pane {pane}: {agents:?}"
+                        ));
+                    }
+                }
+                other => return Err(format!("unexpected ListAgents response: {other:?}")),
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    };
+
+    // Case 11.7: `conductty agent-report`（IPC 直接通知・CONDUCTTY_PANE_ID 経由）で RUN -> ASK -> DONE -> WAIT
+    println!(
+        "[e2e:{mode_label}] [11.7/15] verifying agent-report IPC (CONDUCTTY_PANE_ID) RUN -> ASK -> DONE -> WAIT..."
+    );
+    let case_report = (|| -> Result<(), String> {
+        if let Some(tp) = tab_pane_opt {
+            let r = app.send_action(&MuxRequest::FocusPane { pane_id: tp })?;
+            expect_ok_or_state(r, "FocusPane(tab_pane) before agent-report")?;
+        }
+        // --pane を付けずに実行し、ペインに渡された CONDUCTTY_PANE_ID と IPC 接続先が使われることを確かめる
+        let bin = env!("CARGO_BIN_EXE_conductty");
+        let script = format!(
+            "sh -c 'printf \"\\033[2J\\033[Hhook-driven agent session\\n\"; \"{bin}\" agent-report --status run --summary hook-run; sleep 2; \"{bin}\" agent-report --status ask --summary 承認待ち; sleep 2; \"{bin}\" agent-report --status done; sleep 8'\r"
+        );
+        let r = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: script,
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r, "SendKeys agent-report script")?;
+        wait_agent_status(app, initial_pane, &["run"], &[], Duration::from_secs(10))?;
+        wait_agent_status(
+            app,
+            initial_pane,
+            &["ask"],
+            &["wait", "done"],
+            Duration::from_secs(5),
+        )?;
+        if app.mux_addr.is_none() {
+            // 見ていないペインで報告された done は DONE になり、見に行くと WAIT へ戻る
+            wait_agent_status(
+                app,
+                initial_pane,
+                &["done"],
+                &["wait"],
+                Duration::from_secs(5),
+            )?;
+            let r = app.send_action(&MuxRequest::FocusPane {
+                pane_id: initial_pane,
+            })?;
+            expect_ok_or_state(r, "FocusPane(initial_pane) after agent-report done")?;
+            // バックグラウンド実行時は OS ウィンドウ非フォーカスの場合があるため WAIT/DONE いずれも許容
+            wait_agent_status(
+                app,
+                initial_pane,
+                &["wait", "done"],
+                &[],
+                Duration::from_secs(5),
+            )?;
+        } else {
+            wait_agent_status(
+                app,
+                initial_pane,
+                &["wait", "done"],
+                &["run"],
+                Duration::from_secs(5),
+            )?;
+            let r = app.send_action(&MuxRequest::FocusPane {
+                pane_id: initial_pane,
+            })?;
+            expect_ok_or_state(r, "FocusPane(initial_pane) in mux after agent-report")?;
+        }
+        let r = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: "\x03".to_string(),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r, "Ctrl+C agent-report script")?;
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(())
+    })();
+    results.push((
+        "agent-report IPC 直接通知 (RUN -> ASK -> DONE -> WAIT)",
+        case_report,
+    ));
+
+    // Case 11.8: キーワードを一切含まない未知の承認 UI で出力が止まったら汎用 ASK になる（WAIT/DONE を経由しない）
+    println!(
+        "[e2e:{mode_label}] [11.8/15] verifying generic ASK for keyword-free approval UI after output stops..."
+    );
+    let case_generic_ask = (|| -> Result<(), String> {
+        let r = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: "sh -c 'printf \"\\033[2J\\033[HAntigravity CLI\\n⠋ Working on task...\\n\"; sleep 0.8; printf \"\\033[2J\\033[HAntigravity CLI\\nbash の実行には承認が必要です\\n  ▸ 許可する\\n    拒否する\\n\"; sleep 10'\r".to_string(),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r, "SendKeys keyword-free approval UI")?;
+        wait_agent_status(app, initial_pane, &["run"], &[], Duration::from_secs(10))?;
+        wait_agent_status(
+            app,
+            initial_pane,
+            &["ask"],
+            &["wait", "done"],
+            Duration::from_secs(8),
+        )?;
+        let r = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: "\x03".to_string(),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r, "Ctrl+C keyword-free approval UI")?;
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(())
+    })();
+    results.push((
+        "未知の承認 UI（キーワードなし）静止で汎用 ASK",
+        case_generic_ask,
     ));
 
     // Case 12: Kitty インライン画像プロトコル送信 & 生存確認
