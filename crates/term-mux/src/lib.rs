@@ -30,7 +30,8 @@ pub fn mux_server_addr() -> String {
 /// conductty-server とアプリでやり取りするデータの版。GridSnapshot などの形を変えたら上げる
 /// 3: セルの色を番号・既定色のまま送るようにした
 /// 4: PollUpdates / Delta による差分ロングポーリングを追加
-pub const MUX_PROTOCOL_VERSION: u32 = 4;
+/// 5: GridSnapshot にシェルの PID を追加（プロセスツリーによるエージェント検出）
+pub const MUX_PROTOCOL_VERSION: u32 = 5;
 pub const MAX_IPC_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_IPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 

@@ -3,6 +3,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::grid::GridSnapshot;
+use crate::proc::ProcessInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentKind {
@@ -57,7 +58,7 @@ pub struct PaneAgentState {
     pub summary: String,
     pub last_hash: u64,
     pub last_changed_ms: u64,
-    /// 状態が構造化シグナル（OSC 7501 / `agent-report`）由来なら true、画面テキストからの推測なら false
+    /// 状態が構造化シグナル（OSC 7501 / `agent-report`）由来なら true、プロセスツリーと出力の変化からの判定なら false
     pub structured: bool,
 }
 
@@ -131,6 +132,7 @@ pub fn parse_agent_status_word(raw: &str) -> Option<Option<AgentStatus>> {
 pub const AGENT_RUNNING_GRACE: Duration = Duration::from_millis(2500);
 
 /// `GridSnapshot` から空行を除いたトリム済み行一覧と FNV-1a 64bit ハッシュを取り出す。
+/// ハッシュは出力が変わったか（Running 判定）にだけ使い、文言から種別・状態は推測しない
 pub fn snapshot_visible_lines(snap: &GridSnapshot) -> (Vec<String>, u64) {
     let mut lines = Vec::new();
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -163,319 +165,157 @@ pub fn snapshot_visible_lines(snap: &GridSnapshot) -> (Vec<String>, u64) {
     (lines, hash)
 }
 
-fn detect_explicit_agent_kind(lines: &[String]) -> Option<AgentKind> {
-    let joined = lines.join("\n").to_lowercase();
-    if joined.contains("antigravity") {
-        return Some(AgentKind::Antigravity);
-    }
-    if joined.contains("openai codex")
-        || joined.contains("codex>")
-        || joined.contains("codex cli")
-        || joined.contains("codex v")
-        || joined.contains("codex (")
-    {
-        return Some(AgentKind::Codex);
-    }
-    if joined.contains("gemini cli")
-        || joined.contains("gemini>")
-        || joined.contains("type your message or @path/to/file")
-    {
-        return Some(AgentKind::GeminiCli);
-    }
-    if joined.contains("opencode>") || joined.contains("opencode cli") {
-        return Some(AgentKind::OpenCode);
-    }
-    if joined.contains("aider>") || joined.contains("aider v") {
-        return Some(AgentKind::Aider);
-    }
-    if joined.contains("github copilot") || joined.contains("copilot>") {
-        return Some(AgentKind::Copilot);
-    }
-    if joined.contains("claude code") {
-        return Some(AgentKind::ClaudeCode);
-    }
-    None
-}
-
-fn detect_ui_hint_agent_kind(lines: &[String]) -> Option<AgentKind> {
-    let joined = lines.join("\n").to_lowercase();
-    if joined.contains("context left")
-        || joined.contains("tab to queue")
-        || joined.contains("reasoning effort")
-    {
-        return Some(AgentKind::Codex);
-    }
-    if joined.contains("bypass permissions")
-        || joined.contains("accept edits on")
-        || joined.contains("plan mode on")
-        || joined.contains("shift+tab to cycle")
-    {
-        return Some(AgentKind::ClaudeCode);
-    }
-    None
-}
-
-fn detect_agent_kind_from_title(title: &str) -> Option<AgentKind> {
-    let lower = title.trim().to_lowercase();
-    if lower.is_empty() {
-        return None;
-    }
-    let first_cmd = lower
-        .split_whitespace()
-        .next()
-        .and_then(|tok| tok.rsplit(['/', '\\']).next())
-        .unwrap_or("");
-
-    if first_cmd == "agy" || first_cmd == "antigravity" || lower.contains("antigravity") {
-        return Some(AgentKind::Antigravity);
-    }
-    if first_cmd == "codex" || lower.contains("openai codex") {
-        return Some(AgentKind::Codex);
-    }
-    if first_cmd == "gemini" || lower.contains("gemini cli") {
-        return Some(AgentKind::GeminiCli);
-    }
-    if first_cmd == "opencode" || lower.contains("opencode cli") {
-        return Some(AgentKind::OpenCode);
-    }
-    if first_cmd == "aider" {
-        return Some(AgentKind::Aider);
-    }
-    if first_cmd == "copilot" || lower.contains("github copilot") {
-        return Some(AgentKind::Copilot);
-    }
-    if first_cmd == "claude" || first_cmd == "claude-code" || lower.contains("claude code") {
-        return Some(AgentKind::ClaudeCode);
-    }
-    None
-}
-
-fn detect_fallback_agent_kind(lines: &[String]) -> Option<AgentKind> {
-    let joined = lines.join("\n").to_lowercase();
-    if joined.contains("allow for this session")
-        || joined.contains("? for shortcuts")
-        || joined.contains("esc to interrupt")
-        || joined.contains("ctrl+c to interrupt")
-        || joined.contains("ctrl+c to cancel")
-        || joined.contains("shift+tab to cycle")
-    {
-        return Some(AgentKind::Unknown);
-    }
-    None
-}
-
-fn contains_spinner(text: &str) -> bool {
-    let has_braille_or_circle = text.chars().any(|c| {
-        matches!(
-            c,
-            '⠋' | '⠙'
-                | '⠹'
-                | '⠸'
-                | '⠼'
-                | '⠴'
-                | '⠦'
-                | '⠧'
-                | '⠇'
-                | '⠏'
-                | '⣾'
-                | '⣽'
-                | '⣻'
-                | '⢿'
-                | '⡿'
-                | '⣟'
-                | '⣯'
-                | '⣷'
-                | '◐'
-                | '◓'
-                | '◑'
-                | '◒'
-        )
-    });
-    if has_braille_or_circle {
-        return true;
-    }
-    let trimmed = text.trim_start();
-    let is_sparkle = trimmed
-        .chars()
-        .next()
-        .is_some_and(|c| matches!(c, '✻' | '✽' | '✶' | '✳' | '✢' | '✦' | '✧'))
-        && trimmed.chars().nth(1) == Some(' ');
-    // Claude Code は完了サマリーにも `✻ Brewed for 12s` 等を残すため、進行中（… / ...）だけスピナー扱いする
-    is_sparkle && (trimmed.ends_with('…') || trimmed.ends_with("..."))
-}
-
-fn is_horizontal_rule(line: &str) -> bool {
-    let t = line.trim();
-    t.chars().count() >= 4 && t.chars().all(|c| matches!(c, '─' | '━' | '-' | '═'))
-}
-
-fn is_numbered_choice(s: &str) -> bool {
-    let t = s.trim_start();
-    let digits_len = t.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits_len == 0 {
-        return false;
-    }
-    t[digits_len..]
-        .strip_prefix(['.', ')'])
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-}
-
-fn is_numbered_ask_choice(raw: &str, lower: &str) -> bool {
-    let stripped = raw.trim().trim_start_matches(['│', '┃', ' ']);
-    if stripped
-        .strip_prefix(['❯', '›'])
-        .is_some_and(|rest| rest.starts_with(char::is_whitespace) && is_numbered_choice(rest))
-    {
-        return true;
-    }
-    let l_stripped = lower.trim().trim_start_matches(['│', '┃', '●', '•', ' ']);
-    let digits_len = l_stripped
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
-    if digits_len == 0 {
-        return false;
-    }
-    let Some(after_punct) = l_stripped[digits_len..].strip_prefix(['.', ')']) else {
-        return false;
-    };
-    let rest = after_punct.trim_start();
-    if rest.is_empty() {
-        return false;
-    }
-    [
-        "yes", "allow", "approve", "proceed", "confirm", "accept", "deny", "reject", "cancel",
-        "skip", "always", "once",
-    ]
-    .iter()
-    .any(|kw| rest.starts_with(kw))
-        || rest == "no"
-        || rest.starts_with("no,")
-        || rest.starts_with("no ")
-}
-
-fn is_ask_line(lower: &str) -> bool {
-    lower.contains("[y/n]")
-        || lower.contains("(y/n)")
-        || lower.contains("[y/n/a]")
-        || lower.contains("(yes/no)")
-        || lower.contains("[yes/no]")
-        || lower.contains("allow once")
-        || lower.contains("allow for this session")
-        || lower.contains("allow this tool")
-        || lower.contains("allow execution")
-        || lower.contains("do you want to ")
-        || lower.contains("would you like to ")
-        || lower.contains("press enter to continue")
-        || lower.contains("enter to confirm")
-        || lower.contains("enter to select")
-        || lower.contains("space to select")
-        || lower.contains("select an option")
-        || lower.contains("waiting for your")
-        || lower.contains("yes, allow")
-        || lower.contains("yes, proceed")
-        || lower.contains("yes, and don't ask")
-        || lower.contains("type your own")
-        || lower.contains("confirmation required")
-}
-
-fn is_running_line(raw: &str, lower: &str) -> bool {
-    contains_spinner(raw)
-        || lower.contains("esc to interrupt")
-        || lower.contains("esc to stop")
-        || lower.contains("ctrl+c to cancel")
-        || lower.contains("ctrl+c to interrupt")
-        || lower.contains("ctrl+c to stop")
-        || lower.contains("thinking...")
-        || lower.contains("thinking…")
-        || lower.contains("working...")
-        || lower.contains("working…")
-        || lower.contains("generating...")
-        || lower.contains("generating…")
-        || lower.contains("planning...")
-        || lower.contains("planning…")
-}
-
-fn is_done_line(lower: &str) -> bool {
-    lower.contains("task completed")
-        || lower.contains("completed successfully")
-        || lower.contains("all done")
-}
-
-fn contains_tui_box_char(line: &str) -> bool {
-    line.chars().any(|c| {
-        matches!(
-            c,
-            '│' | '┃' | '─' | '━' | '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘'
-        )
+/// 実行ファイル名・スクリプト名・npm パッケージ名 → エージェント種別
+fn agent_kind_from_exe(stem: &str) -> Option<AgentKind> {
+    Some(match stem {
+        "agy" | "antigravity" => AgentKind::Antigravity,
+        "claude" | "claude-code" => AgentKind::ClaudeCode,
+        "codex" => AgentKind::Codex,
+        "gemini" | "gemini-cli" => AgentKind::GeminiCli,
+        "opencode" | "opencode-ai" => AgentKind::OpenCode,
+        "aider" | "aider-chat" => AgentKind::Aider,
+        "copilot" => AgentKind::Copilot,
+        _ => return None,
     })
 }
 
-fn is_shell_prompt(line: &str) -> bool {
-    let t = line.trim();
-    if t.is_empty() || is_agent_prompt(t) || contains_tui_box_char(t) {
-        return false;
-    }
-    // `50%` や `100%` などのパーセンテージ表記を zsh プロンプトの `%` と誤認しない
-    if let Some(before) = t.strip_suffix('%') {
-        if before.chars().last().is_some_and(|c| c.is_ascii_digit()) {
-            return false;
+/// パスの末尾の名前を小文字にし、実行ファイル・スクリプトの拡張子を外す（`/x/Gemini.js` → `gemini`）
+fn exe_stem(path: &str) -> String {
+    let base = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    for ext in [".exe", ".js", ".mjs", ".cjs", ".py", ".cmd"] {
+        if let Some(stem) = base.strip_suffix(ext) {
+            return stem.to_string();
         }
-        return before.is_empty() || before.ends_with(' ');
     }
-    if let Some(before) = t.strip_suffix('$') {
-        return before.is_empty() || before.ends_with(' ') || before.ends_with(':');
+    base
+}
+
+/// スクリプトを動かすランタイム。エージェントがこれ経由で動くときは引数のスクリプトで判定し、
+/// エージェント配下では MCP サーバー等の常駐ヘルパーとみなす
+fn is_runtime(stem: &str) -> bool {
+    matches!(
+        stem,
+        "node" | "nodejs" | "bun" | "deno" | "npx" | "npm" | "pnpm" | "uv" | "uvx"
+    ) || stem.starts_with("python")
+}
+
+/// ランタイムに渡されたスクリプトのファイル名か、`node_modules/<pkg>`（`@scope/<pkg>`）のパッケージ名で判定する
+fn agent_kind_from_script(script: &str) -> Option<AgentKind> {
+    let parts: Vec<&str> = script.split(['/', '\\']).collect();
+    let package = parts
+        .iter()
+        .position(|c| *c == "node_modules")
+        .and_then(|i| {
+            let next = parts.get(i + 1)?;
+            if next.starts_with('@') {
+                parts.get(i + 2)
+            } else {
+                Some(next)
+            }
+        });
+    agent_kind_from_exe(&exe_stem(script))
+        .or_else(|| package.and_then(|p| agent_kind_from_exe(&p.to_ascii_lowercase())))
+}
+
+/// 1 プロセスがどのエージェントか。名前（`comm`）か argv[0] が一致するか、ランタイム経由ならそのスクリプトで判定する。
+/// それ以外の引数（`vim claude.md` 等）は見ない
+fn classify_process(p: &ProcessInfo) -> Option<AgentKind> {
+    let argv0 = p.cmdline.first().map(String::as_str).unwrap_or("");
+    let (name, arg0) = (exe_stem(&p.name), exe_stem(argv0));
+    if let Some(kind) = agent_kind_from_exe(&name).or_else(|| agent_kind_from_exe(&arg0)) {
+        return Some(kind);
     }
-    if let Some(before) = t.strip_suffix('#') {
-        return before.is_empty() || before.ends_with(' ');
+    if !is_runtime(&name) && !is_runtime(&arg0) {
+        return None;
     }
-    // Starship 等のプロンプト (`~/work $`, `at 10:08:11 AM ❯`, `user@host ❯ cmd`)
-    if let Some(idx) = t.find(" ❯") {
-        let prefix = &t[..idx];
-        return !prefix.is_empty() && (t.ends_with('❯') || t[idx..].starts_with(" ❯ "));
+    let script = p.cmdline.iter().skip(1).find(|a| !a.starts_with('-'))?;
+    agent_kind_from_script(script)
+}
+
+/// エージェント配下に常駐するヘルパー（MCP サーバー・ランタイム）。ツール実行中の判定から外す
+fn is_resident_helper(p: &ProcessInfo) -> bool {
+    let mentions_mcp = |s: &str| s.to_ascii_lowercase().contains("mcp");
+    is_runtime(&exe_stem(&p.name))
+        || p.cmdline.first().is_some_and(|a| is_runtime(&exe_stem(a)))
+        || mentions_mcp(&p.name)
+        || p.cmdline.iter().any(|a| mentions_mcp(a))
+}
+
+/// プロセスツリーで見つかったエージェント
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentProcess {
+    pub kind: AgentKind,
+    pub pid: u32,
+    /// ツール実行等の子プロセス（常駐ヘルパー・同種のラッパーを除く）が動いている
+    pub busy: bool,
+}
+
+/// シェル PID（`root`）配下で一番浅いエージェントのプロセスを探す（純粋関数）。
+/// `agy` が内部で `claude -p` を動かすような入れ子では、外側（ユーザーが起動した方）を採る
+pub fn detect_agent_from_processes(procs: &[ProcessInfo], root: u32) -> Option<AgentProcess> {
+    let children = |pid: u32| procs.iter().filter(move |p| p.ppid == pid && p.pid != pid);
+    let mut level: Vec<&ProcessInfo> = procs.iter().filter(|p| p.pid == root).collect();
+    let mut seen = std::collections::HashSet::new();
+    while !level.is_empty() {
+        if let Some((p, kind)) = level
+            .iter()
+            .find_map(|p| classify_process(p).map(|k| (*p, k)))
+        {
+            return Some(AgentProcess {
+                kind,
+                pid: p.pid,
+                busy: has_active_child(procs, p.pid, kind),
+            });
+        }
+        level = level
+            .iter()
+            .filter(|p| seen.insert(p.pid))
+            .flat_map(|p| children(p.pid))
+            .collect();
+    }
+    None
+}
+
+/// エージェント配下でツール実行等の子プロセスが動いているか。
+/// 同種のエージェント（node ラッパー → ネイティブ本体、再起動した自分）は中をたどり、常駐ヘルパーは配下ごと無視する
+fn has_active_child(procs: &[ProcessInfo], agent_pid: u32, kind: AgentKind) -> bool {
+    let mut stack = vec![agent_pid];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(pid) = stack.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        for child in procs.iter().filter(|p| p.ppid == pid && p.pid != pid) {
+            if classify_process(child) == Some(kind) {
+                stack.push(child.pid);
+            } else if !is_resident_helper(child) {
+                return true;
+            }
+        }
     }
     false
 }
 
-fn is_agent_prompt(line: &str) -> bool {
-    let t = line.trim();
-    let boxed = t.starts_with('│') || t.starts_with('┃');
-    let stripped = t.trim_start_matches(['│', '┃', ' ']);
-    if stripped == ">" {
-        return true;
-    }
-    if boxed
-        && stripped.strip_prefix('>').is_some_and(|rest| {
-            (rest.is_empty() || rest.starts_with(char::is_whitespace)) && !is_numbered_choice(rest)
-        })
-    {
-        return true;
-    }
-    stripped.strip_prefix(['❯', '›']).is_some_and(|rest| {
-        (rest.is_empty() || rest.starts_with(char::is_whitespace)) && !is_numbered_choice(rest)
-    }) || stripped.starts_with("codex>")
-        || stripped.starts_with("aider>")
-        || stripped.starts_with("gemini>")
-}
-
-/// 枠なし `> 入力テキスト`。通常出力の Markdown 引用・diff と区別できないため、枠線で区切られた入力欄でだけ使う
-fn is_unboxed_gt_input(line: &str) -> bool {
-    line.trim()
-        .strip_prefix('>')
-        .is_some_and(|rest| rest.starts_with(char::is_whitespace) && !is_numbered_choice(rest))
-}
-
-fn find_prompt_or_done(lines: &[String], input_area: bool) -> Option<AgentStatus> {
-    for line in lines.iter().rev() {
-        let lower = line.to_lowercase();
-        if is_done_line(&lower) {
-            return Some(AgentStatus::Done);
-        }
-        if is_agent_prompt(line) || (input_area && is_unboxed_gt_input(line)) {
-            return Some(AgentStatus::Waiting);
-        }
-    }
-    None
+/// 構造化シグナルの `agent=` / `--agent` の値 → 種別（`claude`, `Claude Code`, `agy` など）
+fn agent_kind_from_hint(hint: &str) -> Option<AgentKind> {
+    let lower = hint.trim().to_ascii_lowercase();
+    agent_kind_from_exe(&lower).or_else(|| {
+        [
+            ("antigravity", AgentKind::Antigravity),
+            ("claude", AgentKind::ClaudeCode),
+            ("codex", AgentKind::Codex),
+            ("gemini", AgentKind::GeminiCli),
+            ("opencode", AgentKind::OpenCode),
+            ("aider", AgentKind::Aider),
+            ("copilot", AgentKind::Copilot),
+        ]
+        .into_iter()
+        .find_map(|(key, kind)| lower.contains(key).then_some(kind))
+    })
 }
 
 fn truncate_summary(s: &str, max_chars: usize) -> String {
@@ -488,118 +328,48 @@ fn truncate_summary(s: &str, max_chars: usize) -> String {
     out
 }
 
-fn has_active_agent_ui(lines: &[String]) -> bool {
-    let tail_start = lines.len().saturating_sub(30);
-    lines[tail_start..].iter().any(|line| {
-        let lower = line.to_lowercase();
-        is_ask_line(&lower)
-            || is_numbered_ask_choice(line, &lower)
-            || is_running_line(line, &lower)
-            || is_agent_prompt(line)
-            || lower.contains("? for shortcuts")
-            || lower.contains("shift+tab to cycle")
-            || lower.contains("tab to queue")
-            || lower.contains("context left")
-            || lower.contains("accept edits on")
-            || lower.contains("bypass permissions")
-            || lower.contains("plan mode on")
-    })
-}
-
-/// ペインの表示行から、現在稼働中の AI Agent 種別とステータス（Ask / Running / Waiting / Done）を判定する。
-/// Agent が起動していない、または `/quit` 等でシェルプロンプトへ戻った場合は `None` を返す。
+/// ペインで稼働中の AI Agent の種別と状態を、プロセスツリーと構造化シグナルから判定する。
+///
+/// - 種別: プロセスツリーで見つかったエージェント → 構造化シグナルの `kind_hint` → `Unknown`
+///   （Hook を持つ `claude -p` を内部で動かす `agy` 等で、外側の種別を優先するためプロセスが先）
+/// - 状態: 構造化シグナル（Hook / `agent-report` / OSC 7501）があればそれ。無ければ子プロセスが動いている
+///   か、出力が `AGENT_RUNNING_GRACE` 以内に変わっていれば Running、それ以外は Waiting
+/// - エージェントのプロセスも構造化シグナルも無ければ `None`（シェルに戻った・終了した）
+///
+/// `summary_fallback`（画面の最終行等）は一覧の表示文にだけ使い、判定には使わない
 pub fn detect_pane_agent(
-    lines: &[String],
-    title: Option<&str>,
-    text_hash: u64,
-    now_ms: u64,
-    prev: Option<&PaneAgentState>,
-) -> Option<PaneAgentState> {
-    detect_pane_agent_with_osc(lines, title, text_hash, now_ms, prev, None)
-}
-
-/// ペインの表示行と OSC 7501 通知から、現在稼働中の AI Agent 種別とステータスを判定する。
-pub fn detect_pane_agent_with_osc(
-    lines: &[String],
-    title: Option<&str>,
-    text_hash: u64,
-    now_ms: u64,
-    prev: Option<&PaneAgentState>,
+    procs: &[ProcessInfo],
+    shell_pid: Option<u32>,
     osc_status: Option<&OscAgentState>,
+    text_hash: u64,
+    summary_fallback: Option<&str>,
+    now_ms: u64,
+    prev: Option<&PaneAgentState>,
 ) -> Option<PaneAgentState> {
-    if lines.is_empty() {
-        return None;
-    }
-
-    // 末尾がシェルプロンプトに戻っている（または直近で /quit / /exit 実行済み）なら停止扱いとして非表示にする。
-    // ただし直前までエージェントが稼働中で、末尾周辺にまだ TUI 要素が残っている場合は誤判定を防ぐ。
-    let tail_start = lines.len().saturating_sub(6);
-    let tail = &lines[tail_start..];
-    if let Some(last) = tail.last() {
-        let lower_last = last.to_lowercase();
-        let explicit_exit = tail
-            .iter()
-            .rev()
-            .take(3)
-            .any(|l| matches!(l.trim(), "/quit" | "/exit"))
-            || lower_last.contains("goodbye");
-        let returned_to_shell = is_shell_prompt(last)
-            && !has_active_agent_ui(tail)
-            && !tail.iter().any(|l| contains_tui_box_char(l));
-        if explicit_exit || returned_to_shell {
-            return None;
-        }
-    }
-
-    // 最後のシェルプロンプト行より後の範囲だけを見て過去の出力による誤検知を防ぐ。
-    // すでにエージェント稼働中 (prev.is_some()) の場合は、出力内の `$` 等で途中分断されないよう全体を維持する。
-    let active_start = if prev.is_some() {
-        0
-    } else {
-        lines
-            .iter()
-            .rposition(|l| is_shell_prompt(l))
-            .map(|i| i + 1)
-            .unwrap_or(0)
-    };
-    let active_lines = &lines[active_start..];
-    if active_lines.is_empty() {
-        return None;
-    }
-
-    let active_ui = has_active_agent_ui(active_lines);
-    let kind = osc_status
-        .and_then(|o| o.kind_hint.as_deref())
-        .and_then(detect_agent_kind_from_title)
-        .or_else(|| detect_explicit_agent_kind(active_lines))
-        .or_else(|| {
-            if active_ui || osc_status.is_some() {
-                title.and_then(detect_agent_kind_from_title)
-            } else {
-                None
-            }
-        })
-        .or_else(|| prev.map(|p| p.kind))
-        .or_else(|| detect_ui_hint_agent_kind(active_lines))
-        .or_else(|| detect_fallback_agent_kind(active_lines))
-        .or_else(|| osc_status.map(|_| AgentKind::Unknown))?;
+    let agent = shell_pid.and_then(|pid| detect_agent_from_processes(procs, pid));
+    let kind = agent.map(|a| a.kind).or_else(|| {
+        let osc = osc_status?;
+        Some(
+            osc.kind_hint
+                .as_deref()
+                .and_then(agent_kind_from_hint)
+                .unwrap_or(AgentKind::Unknown),
+        )
+    })?;
 
     let last_changed_ms = match prev {
         Some(p) if p.kind == kind && p.last_hash == text_hash => p.last_changed_ms,
         _ => now_ms,
     };
-
-    let active_tail_start = active_lines.len().saturating_sub(30);
-    let active_tail = &active_lines[active_tail_start..];
+    let summary = |preferred: Option<&str>| {
+        preferred
+            .filter(|m| !m.trim().is_empty())
+            .or(summary_fallback)
+            .map(|s| truncate_summary(s, 44))
+            .unwrap_or_default()
+    };
 
     if let Some(osc) = osc_status {
-        let summary = osc
-            .message
-            .as_deref()
-            .filter(|m| !m.trim().is_empty())
-            .or_else(|| active_tail.last().map(String::as_str))
-            .map(|s| truncate_summary(s, 44))
-            .unwrap_or_default();
         return Some(PaneAgentState {
             kind,
             // 報告された done は「終わって入力待ち」。DONE 表示は見ていないペインだけに付け、見たら WAIT に戻す（アプリ側）
@@ -607,122 +377,24 @@ pub fn detect_pane_agent_with_osc(
                 AgentStatus::Done => AgentStatus::Waiting,
                 s => s,
             },
-            summary,
+            summary: summary(osc.message.as_deref()),
             last_hash: text_hash,
             last_changed_ms,
             structured: true,
         });
     }
 
-    let mut status = None;
-    let mut summary_line: Option<&str> = None;
-
-    // 末尾の入力プロンプトボックス（Waiting / Done）が存在する場合は、その上枠より前の会話履歴から Ask を誤検知しない。
-    // 下枠線やフッター（`? for shortcuts` 等）付きの Ask ダイアログでは通常プロンプトが見つからないため、active_tail 全体から Ask を検出する。
-    let last_rule_idx = active_tail.iter().rposition(|l| is_horizontal_rule(l));
-    let below_last_rule = match last_rule_idx {
-        Some(r) => &active_tail[r + 1..],
-        None => active_tail,
-    };
-    let mut prompt_or_done = find_prompt_or_done(below_last_rule, last_rule_idx.is_some());
-    let mut prompt_region_start = last_rule_idx.map_or(0, |r| r + 1);
-
-    if prompt_or_done.is_none()
-        && let Some(r_tail) = last_rule_idx
-    {
-        let last_rule_in_active = active_tail_start + r_tail;
-        if let Some(prev_rule_in_active) = active_lines[..last_rule_in_active]
-            .iter()
-            .rposition(|l| is_horizontal_rule(l))
-        {
-            let between = find_prompt_or_done(
-                &active_lines[prev_rule_in_active + 1..last_rule_in_active],
-                true,
-            );
-            if between.is_some() {
-                prompt_or_done = between;
-                prompt_region_start = prev_rule_in_active.saturating_sub(active_tail_start) + 1;
-            }
-        }
-    }
-
-    let ask_search_start = if prompt_or_done.is_some() {
-        prompt_region_start
-    } else {
-        0
-    };
-    let mut last_running: Option<(usize, &str)> = None;
-    let mut last_ask: Option<(usize, &str)> = None;
-    let mut last_weak_ask: Option<(usize, &str)> = None;
-    for (idx, line) in active_tail.iter().enumerate().rev() {
-        let lower = line.to_lowercase();
-        if last_running.is_none() && is_running_line(line, &lower) {
-            last_running = Some((idx, line.as_str()));
-        }
-        if idx >= ask_search_start && !is_agent_prompt(line) {
-            if last_ask.is_none() && (is_ask_line(&lower) || is_numbered_ask_choice(line, &lower)) {
-                last_ask = Some((idx, line.as_str()));
-            } else if last_weak_ask.is_none() && lower.contains("esc to cancel") {
-                last_weak_ask = Some((idx, line.as_str()));
-            }
-        }
-        if last_running.is_some() && last_ask.is_some() {
-            break;
-        }
-    }
-    if last_ask.is_none() && last_running.is_none() && prompt_or_done.is_none() {
-        last_ask = last_weak_ask;
-    }
-
-    match (last_running, last_ask) {
-        (Some((r_idx, r_line)), Some((a_idx, a_line))) => {
-            if r_idx >= a_idx {
-                status = Some(AgentStatus::Running);
-                summary_line = Some(r_line);
-            } else {
-                status = Some(AgentStatus::Ask);
-                summary_line = Some(a_line);
-            }
-        }
-        (Some((_, r_line)), None) => {
-            status = Some(AgentStatus::Running);
-            summary_line = Some(r_line);
-        }
-        (None, Some((_, a_line))) => {
-            status = Some(AgentStatus::Ask);
-            summary_line = Some(a_line);
-        }
-        (None, None) => {}
-    }
-
-    if status.is_none() {
-        status = prompt_or_done;
-    }
-
-    if status.is_none() {
-        // 実行中表示もプロンプトもない: 画面が動いている間だけ Running。動いていた Agent が止まったまま
-        // 通常プロンプトに戻らないなら、文言に関係なく人の介入（承認・回答）待ちとして Ask にする。
-        // Ask からは実行中表示か構造化シグナルでしか Running に戻さない（点滅・経過時間・入力での Ask ↔ Running ループ防止）
-        let grace_ms = AGENT_RUNNING_GRACE.as_millis() as u64;
-        let recently_changed = now_ms.saturating_sub(last_changed_ms) < grace_ms;
-        status = Some(match prev.filter(|p| p.kind == kind) {
-            Some(p) if p.status == AgentStatus::Running && recently_changed => AgentStatus::Running,
-            Some(p) if matches!(p.status, AgentStatus::Running | AgentStatus::Ask) => {
-                AgentStatus::Ask
-            }
-            _ => AgentStatus::Waiting,
-        });
-    }
-
-    let summary = summary_line
-        .or_else(|| active_tail.last().map(String::as_str))
-        .map(|s| truncate_summary(s, 44))
-        .unwrap_or_default();
-
+    let busy = agent.is_some_and(|a| a.busy);
+    let recently_changed =
+        now_ms.saturating_sub(last_changed_ms) < AGENT_RUNNING_GRACE.as_millis() as u64;
     Some(PaneAgentState {
         kind,
-        status: status.unwrap_or(AgentStatus::Waiting),
-        summary,
+        status: if busy || recently_changed {
+            AgentStatus::Running
+        } else {
+            AgentStatus::Waiting
+        },
+        summary: summary(None),
         last_hash: text_hash,
         last_changed_ms,
         structured: false,
@@ -733,498 +405,373 @@ pub fn detect_pane_agent_with_osc(
 mod tests {
     use super::*;
 
-    #[test]
-    fn plain_shell_mentioning_agent_words_is_ignored() {
-        let lines = vec![
-            "~/work/claude-demo $ ls".to_string(),
-            "gemini.md  codex.txt".to_string(),
-            "~/work/claude-demo $".to_string(),
+    const SHELL: u32 = 100;
+
+    fn p(pid: u32, ppid: u32, name: &str, cmdline: &[&str]) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            ppid,
+            name: name.to_string(),
+            cmdline: cmdline.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// 端末 → zsh(100) → 与えたプロセス群
+    fn tree(rest: &[ProcessInfo]) -> Vec<ProcessInfo> {
+        let mut v = vec![
+            p(1, 0, "launchd", &["/sbin/launchd"]),
+            p(SHELL, 1, "zsh", &["-zsh"]),
+            // 別ペインのエージェントは拾わない
+            p(900, 1, "zsh", &["-zsh"]),
+            p(901, 900, "codex", &["codex"]),
         ];
-        assert_eq!(detect_pane_agent(&lines, None, 10, 1000, None), None);
+        v.extend_from_slice(rest);
+        v
+    }
+
+    fn kind_of(rest: &[ProcessInfo]) -> Option<AgentKind> {
+        detect_agent_from_processes(&tree(rest), SHELL).map(|a| a.kind)
+    }
+
+    fn detect(
+        procs: &[ProcessInfo],
+        osc: Option<&OscAgentState>,
+        hash: u64,
+        last_line: &str,
+        now_ms: u64,
+        prev: Option<&PaneAgentState>,
+    ) -> Option<PaneAgentState> {
+        detect_pane_agent(procs, Some(SHELL), osc, hash, Some(last_line), now_ms, prev)
     }
 
     #[test]
-    fn detects_claude_ask_status_with_priority() {
-        let lines = vec![
-            "Claude Code v1.0".to_string(),
-            "Allow once? [y/n]".to_string(),
+    fn detects_each_agent_from_process_name_or_runtime_script() {
+        let cases: Vec<(Vec<ProcessInfo>, AgentKind)> = vec![
+            (vec![p(200, SHELL, "agy", &["agy"])], AgentKind::Antigravity),
+            (
+                vec![p(
+                    200,
+                    SHELL,
+                    "antigravity",
+                    &["/Users/me/.local/share/mise/installs/antigravity-cli/latest/antigravity"],
+                )],
+                AgentKind::Antigravity,
+            ),
+            (
+                vec![p(200, SHELL, "claude", &["claude"])],
+                AgentKind::ClaudeCode,
+            ),
+            // ネイティブ版は実行ファイルが版番号の名前でも argv[0] は claude
+            (
+                vec![p(200, SHELL, "2.1.322", &["claude", "--resume"])],
+                AgentKind::ClaudeCode,
+            ),
+            (
+                vec![p(200, SHELL, "node", &["node", "/opt/homebrew/bin/claude"])],
+                AgentKind::ClaudeCode,
+            ),
+            (
+                vec![p(
+                    200,
+                    SHELL,
+                    "node",
+                    &[
+                        "node",
+                        "--no-warnings",
+                        "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+                    ],
+                )],
+                AgentKind::ClaudeCode,
+            ),
+            (vec![p(200, SHELL, "codex", &["codex"])], AgentKind::Codex),
+            (
+                vec![p(
+                    200,
+                    SHELL,
+                    "node",
+                    &["node", "/usr/lib/node_modules/@openai/codex/bin/codex.js"],
+                )],
+                AgentKind::Codex,
+            ),
+            (
+                vec![p(200, SHELL, "node", &["node", "/opt/homebrew/bin/gemini"])],
+                AgentKind::GeminiCli,
+            ),
+            (
+                vec![p(
+                    200,
+                    SHELL,
+                    "node",
+                    &[
+                        "node",
+                        "/n/lib/node_modules/@google/gemini-cli/bundle/gemini.js",
+                    ],
+                )],
+                AgentKind::GeminiCli,
+            ),
+            (
+                vec![p(200, SHELL, "opencode", &["opencode"])],
+                AgentKind::OpenCode,
+            ),
+            (
+                vec![p(200, SHELL, "python3.12", &["python3", "-m", "aider"])],
+                AgentKind::Aider,
+            ),
+            (
+                vec![p(200, SHELL, "copilot", &["copilot"])],
+                AgentKind::Copilot,
+            ),
+            (
+                vec![p(200, SHELL, "claude.exe", &[])],
+                AgentKind::ClaudeCode,
+            ),
         ];
-        let state = detect_pane_agent(&lines, None, 100, 1000, None).unwrap();
-        assert_eq!(state.kind, AgentKind::ClaudeCode);
-        assert_eq!(state.status, AgentStatus::Ask);
-        assert_eq!(state.summary, "Allow once? [y/n]");
-    }
-
-    #[test]
-    fn removes_agent_when_stopped_and_returned_to_shell() {
-        let running_lines = vec![
-            "OpenAI Codex".to_string(),
-            "⠋ Thinking about layout...".to_string(),
-        ];
-        let running = detect_pane_agent(&running_lines, None, 200, 1000, None).unwrap();
-        assert_eq!(running.kind, AgentKind::Codex);
-        assert_eq!(running.status, AgentStatus::Running);
-
-        // /quit 等でシェルプロンプトへ戻ったら None になりリストから消える
-        let exited_lines = vec![
-            "OpenAI Codex".to_string(),
-            "/quit".to_string(),
-            "~/work $".to_string(),
-        ];
-        assert_eq!(
-            detect_pane_agent(&exited_lines, None, 201, 5000, Some(&running)),
-            None
-        );
-    }
-
-    #[test]
-    fn detects_gemini_waiting_prompt() {
-        let lines = vec!["Gemini CLI".to_string(), "> ".to_string()];
-        let state = detect_pane_agent(&lines, None, 300, 1000, None).unwrap();
-        assert_eq!(state.kind, AgentKind::GeminiCli);
-        assert_eq!(state.status, AgentStatus::Waiting);
-    }
-
-    #[test]
-    fn tui_percent_and_box_prompt_do_not_drop_active_agent() {
-        let lines = vec![
-            "Claude Code v1.0".to_string(),
-            "│ ❯ fix the bug".to_string(),
-            "? for shortcuts   context 45%".to_string(),
-        ];
-        let state = detect_pane_agent(&lines, None, 400, 1000, None).unwrap();
-        assert_eq!(state.kind, AgentKind::ClaudeCode);
-        assert_eq!(state.status, AgentStatus::Waiting);
-    }
-
-    #[test]
-    fn detects_antigravity_even_with_shared_shortcuts_footer() {
-        let lines = vec![
-            "Antigravity CLI".to_string(),
-            "⠋ Thinking...".to_string(),
-            "? for shortcuts".to_string(),
-        ];
-        let state = detect_pane_agent(&lines, None, 500, 1000, None).unwrap();
-        assert_eq!(state.kind, AgentKind::Antigravity);
-        assert_eq!(state.status, AgentStatus::Running);
-    }
-
-    #[test]
-    fn detects_antigravity_from_title_when_banner_scrolled_out() {
-        let lines = vec![
-            "Updated src/main.rs".to_string(),
-            "⠋ Thinking...".to_string(),
-            "? for shortcuts".to_string(),
-        ];
-        let state = detect_pane_agent(&lines, Some("agy"), 550, 1000, None).unwrap();
-        assert_eq!(state.kind, AgentKind::Antigravity);
-        assert_eq!(state.status, AgentStatus::Running);
-    }
-
-    #[test]
-    fn shared_footer_without_explicit_kind_or_title_uses_unknown_instead_of_claude() {
-        let lines = vec!["⠋ Thinking...".to_string(), "? for shortcuts".to_string()];
-        let state = detect_pane_agent(&lines, None, 560, 1000, None).unwrap();
-        assert_eq!(state.kind, AgentKind::Unknown);
-        assert_eq!(state.kind.label(), "AI Agent");
-        assert_eq!(state.status, AgentStatus::Running);
-    }
-
-    #[test]
-    fn plain_shell_with_claude_directory_title_is_not_detected_as_agent() {
-        let lines = vec!["ls -la".to_string(), "README.md".to_string()];
-        assert_eq!(
-            detect_pane_agent(&lines, Some("~/work/claude-demo"), 570, 1000, None),
-            None
-        );
-    }
-
-    #[test]
-    fn detects_codex_tui_and_preserves_kind_when_banner_scrolls() {
-        let lines = vec![
-            "╭─ codex (gpt-5)".to_string(),
-            "100% context left · tab to queue".to_string(),
-        ];
-        let initial = detect_pane_agent(&lines, None, 600, 1000, None).unwrap();
-        assert_eq!(initial.kind, AgentKind::Codex);
-
-        // バナーがスクロールアウトしても、UI フッターがアクティブなら Codex のまま維持する
-        let scrolled = vec![
-            "Updated src/main.rs".to_string(),
-            "› ".to_string(),
-            "esc to interrupt".to_string(),
-        ];
-        let continued = detect_pane_agent(&scrolled, None, 601, 2000, Some(&initial)).unwrap();
-        assert_eq!(continued.kind, AgentKind::Codex);
-        assert_eq!(continued.status, AgentStatus::Running);
-    }
-
-    #[test]
-    fn keeps_active_agent_across_ask_and_scrolled_output_until_shell_exit() {
-        let initial = detect_pane_agent(
-            &["Claude Code v1.0".to_string(), "⠋ Thinking...".to_string()],
-            None,
-            700,
-            1000,
-            None,
-        )
-        .unwrap();
-
-        // バナーがスクロールアウトし、Ask の選択肢や出力だけでもリストから消えないこと
-        let ask_lines = vec![
-            "Run command: ls -la".to_string(),
-            "Enter to confirm · Esc to cancel".to_string(),
-            "1. Yes".to_string(),
-            "2. No".to_string(),
-        ];
-        let ask = detect_pane_agent(&ask_lines, None, 701, 2000, Some(&initial)).unwrap();
-        assert_eq!(ask.kind, AgentKind::ClaudeCode);
-        assert_eq!(ask.status, AgentStatus::Ask);
-
-        // 出力だけでは Ask から戻らない（明示的な実行中表示が要る）が、リストからも消えないこと
-        let output_lines = vec![
-            "Compiling crate v0.1.0".to_string(),
-            "Finished dev target".to_string(),
-        ];
-        let still_ask = detect_pane_agent(&output_lines, None, 702, 2500, Some(&ask)).unwrap();
-        assert_eq!(still_ask.kind, AgentKind::ClaudeCode);
-        assert_eq!(still_ask.status, AgentStatus::Ask);
-    }
-
-    #[test]
-    fn detects_claude_and_codex_from_modern_tui_prompts_without_banner() {
-        let claude_lines = vec![
-            "Updated src/main.rs".to_string(),
-            "❯ ".to_string(),
-            "shift+tab to cycle".to_string(),
-        ];
-        let claude = detect_pane_agent(&claude_lines, None, 800, 1000, None).unwrap();
-        assert_eq!(claude.kind, AgentKind::ClaudeCode);
-        assert_eq!(claude.status, AgentStatus::Waiting);
-
-        let codex_lines = vec!["Done.".to_string(), "› ".to_string()];
-        let codex = detect_pane_agent(&codex_lines, Some("codex"), 801, 1000, None).unwrap();
-        assert_eq!(codex.kind, AgentKind::Codex);
-        assert_eq!(codex.status, AgentStatus::Waiting);
-    }
-
-    #[test]
-    fn running_below_older_ask_prompt_prefers_running() {
-        let lines = vec![
-            "Claude Code v1.0".to_string(),
-            "Allow once? [y/n]".to_string(),
-            "Yes".to_string(),
-            "Thinking…".to_string(),
-            "────────".to_string(),
-            "❯ ".to_string(),
-            "shift+tab to cycle".to_string(),
-            "? for shortcuts".to_string(),
-        ];
-        let state = detect_pane_agent(&lines, None, 900, 1000, None).unwrap();
-        assert_eq!(state.kind, AgentKind::ClaudeCode);
-        assert_eq!(state.status, AgentStatus::Running);
-    }
-
-    #[test]
-    fn antigravity_with_shared_ui_hints_is_not_overridden_by_codex() {
-        let lines = vec![
-            "Thinking…".to_string(),
-            "100% context left · tab to queue".to_string(),
-        ];
-        let from_title = detect_pane_agent(&lines, Some("agy"), 901, 1000, None).unwrap();
-        assert_eq!(from_title.kind, AgentKind::Antigravity);
-
-        let continued = detect_pane_agent(&lines, None, 902, 1500, Some(&from_title)).unwrap();
-        assert_eq!(continued.kind, AgentKind::Antigravity);
-    }
-
-    #[test]
-    fn running_with_esc_to_cancel_footer_prefers_running() {
-        let lines = vec![
-            "Claude Code v1.0".to_string(),
-            "✻ 今日の予定を立てています…".to_string(),
-            "────────".to_string(),
-            "❯ ".to_string(),
-            "esc to cancel · ? for shortcuts".to_string(),
-        ];
-        let state = detect_pane_agent(&lines, None, 903, 1000, None).unwrap();
-        assert_eq!(state.kind, AgentKind::ClaudeCode);
-        assert_eq!(state.status, AgentStatus::Running);
-    }
-
-    #[test]
-    fn ask_keywords_above_horizontal_rule_do_not_trigger_ask_while_waiting() {
-        let lines = vec![
-            "Claude Code v1.0".to_string(),
-            "Select an option [y/n]".to_string(),
-            "────────".to_string(),
-            "❯ ".to_string(),
-            "? for shortcuts".to_string(),
-        ];
-        let state = detect_pane_agent(&lines, None, 904, 1000, None).unwrap();
-        assert_eq!(state.kind, AgentKind::ClaudeCode);
-        assert_eq!(state.status, AgentStatus::Waiting);
-    }
-
-    #[test]
-    fn osc_7501_overrides_screen_heuristics() {
-        let lines = vec![
-            "Claude Code v1.0".to_string(),
-            "Allow once? [y/n]".to_string(),
-        ];
-        let osc = OscAgentState {
-            status: AgentStatus::Running,
-            message: Some("今日の予定を立てています".to_string()),
-            kind_hint: None,
-        };
-        let state = detect_pane_agent_with_osc(&lines, None, 905, 1000, None, Some(&osc)).unwrap();
-        assert_eq!(state.kind, AgentKind::ClaudeCode);
-        assert_eq!(state.status, AgentStatus::Running);
-        assert_eq!(state.summary, "今日の予定を立てています");
-    }
-
-    #[test]
-    fn claude_completed_summary_with_sparkle_transitions_from_running_to_waiting() {
-        let running_lines = vec![
-            "Claude Code v1.0".to_string(),
-            "✻ 今日の予定を立てています…".to_string(),
-            "────────".to_string(),
-            "❯ ".to_string(),
-            "esc to cancel · ? for shortcuts".to_string(),
-        ];
-        let running = detect_pane_agent(&running_lines, None, 906, 1000, None).unwrap();
-        assert_eq!(running.status, AgentStatus::Running);
-
-        let done_lines = vec![
-            "Claude Code v1.0".to_string(),
-            "✻ Brewed for 12s".to_string(),
-            "────────".to_string(),
-            "❯ ".to_string(),
-            "? for shortcuts".to_string(),
-        ];
-        let waiting = detect_pane_agent(&done_lines, None, 907, 2000, Some(&running)).unwrap();
-        assert_eq!(waiting.kind, AgentKind::ClaudeCode);
-        assert_eq!(waiting.status, AgentStatus::Waiting);
-    }
-
-    #[test]
-    fn waiting_prompt_between_horizontal_rules_stays_waiting_while_typing() {
-        let initial_lines = vec![
-            "Claude Code v1.0".to_string(),
-            "✻ Brewed for 12s".to_string(),
-            "────────".to_string(),
-            "❯ ".to_string(),
-            "────────".to_string(),
-            "? for shortcuts".to_string(),
-        ];
-        let initial = detect_pane_agent(&initial_lines, None, 1000, 1000, None).unwrap();
-        assert_eq!(initial.kind, AgentKind::ClaudeCode);
-        assert_eq!(initial.status, AgentStatus::Waiting);
-
-        let typing_lines = vec![
-            "Claude Code v1.0".to_string(),
-            "✻ Brewed for 12s".to_string(),
-            "────────".to_string(),
-            "❯ fix".to_string(),
-            "────────".to_string(),
-            "? for shortcuts".to_string(),
-        ];
-        let typing = detect_pane_agent(&typing_lines, None, 1001, 1200, Some(&initial)).unwrap();
-        assert_eq!(typing.status, AgentStatus::Waiting);
-
-        let more_typing_lines = vec![
-            "Claude Code v1.0".to_string(),
-            "✻ Brewed for 12s".to_string(),
-            "────────".to_string(),
-            "❯ fix the bug".to_string(),
-            "────────".to_string(),
-            "? for shortcuts".to_string(),
-        ];
-        let more_typing =
-            detect_pane_agent(&more_typing_lines, None, 1002, 1500, Some(&typing)).unwrap();
-        assert_eq!(more_typing.status, AgentStatus::Waiting);
-    }
-
-    #[test]
-    fn waiting_agent_does_not_become_running_on_hash_change_without_running_signal() {
-        let initial_lines = vec![
-            "Claude Code v1.0".to_string(),
-            "────────".to_string(),
-            "❯ ".to_string(),
-            "────────".to_string(),
-            "? for shortcuts".to_string(),
-        ];
-        let initial = detect_pane_agent(&initial_lines, None, 1100, 1000, None).unwrap();
-        assert_eq!(initial.status, AgentStatus::Waiting);
-
-        // 例えばフォーカス喪失や複数行入力でプロンプト行が見えなくなりハッシュが変わっても、
-        // 実行シグナルがなければ Waiting のまま維持する
-        let redrawn_lines = vec![
-            "Claude Code v1.0".to_string(),
-            "────────".to_string(),
-            "wrapped input line".to_string(),
-            "────────".to_string(),
-            "? for shortcuts (dimmed)".to_string(),
-        ];
-        let redrawn = detect_pane_agent(&redrawn_lines, None, 1101, 1200, Some(&initial)).unwrap();
-        assert_eq!(redrawn.status, AgentStatus::Waiting);
-    }
-
-    #[test]
-    fn prompt_between_horizontal_rules_ignores_history_above_top_rule() {
-        let lines = vec![
-            "Claude Code v1.0".to_string(),
-            "Select an option [y/n]".to_string(),
-            "> old markdown quote".to_string(),
-            "────────".to_string(),
-            "❯ hello".to_string(),
-            "────────".to_string(),
-            "? for shortcuts".to_string(),
-        ];
-        let state = detect_pane_agent(&lines, None, 1200, 1000, None).unwrap();
-        assert_eq!(state.kind, AgentKind::ClaudeCode);
-        assert_eq!(state.status, AgentStatus::Waiting);
-    }
-
-    #[test]
-    fn running_agent_without_spinner_becomes_ask_not_done_after_grace() {
-        let initial_lines = vec!["Claude Code v1.0".to_string(), "⠋ Thinking...".to_string()];
-        let initial = detect_pane_agent(&initial_lines, None, 1300, 1000, None).unwrap();
-        assert_eq!(initial.status, AgentStatus::Running);
-
-        let stalled_lines = vec![
-            "Claude Code v1.0".to_string(),
-            "Running cargo build...".to_string(),
-        ];
-        let stalled = detect_pane_agent(&stalled_lines, None, 1301, 1100, Some(&initial)).unwrap();
-        assert_eq!(stalled.status, AgentStatus::Running);
-
-        // グレース内は画面が止まっていても Running
-        let within_grace =
-            detect_pane_agent(&stalled_lines, None, 1301, 3000, Some(&stalled)).unwrap();
-        assert_eq!(within_grace.status, AgentStatus::Running);
-
-        // スピナーが消えて 3 秒止まり、通常プロンプトにも戻らないなら Done ではなく Ask（介入待ち）
-        let after_grace =
-            detect_pane_agent(&stalled_lines, None, 1301, 4100, Some(&within_grace)).unwrap();
-        assert_eq!(after_grace.status, AgentStatus::Ask);
-        assert_eq!(after_grace.kind, AgentKind::ClaudeCode);
-    }
-
-    #[test]
-    fn unknown_approval_ui_without_keywords_becomes_ask_after_output_stops() {
-        let running = detect_pane_agent(
-            &["Antigravity CLI".to_string(), "⠋ Working...".to_string()],
-            None,
-            1310,
-            1000,
-            None,
-        )
-        .unwrap();
-        assert_eq!(running.status, AgentStatus::Running);
-
-        for dialog in [
-            vec![
-                "Antigravity CLI".to_string(),
-                "needs approval for bash".to_string(),
-                "  ▸ rm -rf build".to_string(),
-            ],
-            vec![
-                "Antigravity CLI".to_string(),
-                "bash の実行には承認が必要です".to_string(),
-                "  ▸ 許可する".to_string(),
-                "    拒否する".to_string(),
-            ],
-        ] {
-            let shown = detect_pane_agent(&dialog, None, 1311, 1200, Some(&running)).unwrap();
-            assert_eq!(shown.status, AgentStatus::Running, "{dialog:?}");
-            let stopped = detect_pane_agent(&dialog, None, 1311, 4000, Some(&shown)).unwrap();
-            assert_eq!(stopped.status, AgentStatus::Ask, "{dialog:?}");
-            assert_eq!(stopped.kind, AgentKind::Antigravity);
-            // 静止したままなら Ask を維持する
-            let still = detect_pane_agent(&dialog, None, 1311, 9000, Some(&stopped)).unwrap();
-            assert_eq!(still.status, AgentStatus::Ask);
+        for (rest, expected) in cases {
+            assert_eq!(kind_of(&rest), Some(expected), "{rest:?}");
         }
     }
 
     #[test]
-    fn generic_ask_resumes_running_only_on_running_signal_and_waits_on_prompt() {
-        let ask = PaneAgentState {
-            kind: AgentKind::Antigravity,
-            status: AgentStatus::Ask,
-            summary: String::new(),
-            last_hash: 1320,
-            last_changed_ms: 1000,
-            structured: false,
-        };
-        // カーソル点滅・経過時間・入力文字などでハッシュが変わっただけでは Ask を維持する（Ask ↔ Running のバタつき防止）
-        for changed in [
-            vec![
-                "Antigravity CLI".to_string(),
-                "Compiling crate v0.1.0".to_string(),
-            ],
-            vec![
-                "Antigravity CLI".to_string(),
-                "bash の実行には承認が必要です (12s)".to_string(),
-                "  ▸ 許可する".to_string(),
-            ],
+    fn plain_shell_commands_mentioning_agent_names_are_not_agents() {
+        for rest in [
+            vec![],
+            vec![p(200, SHELL, "vim", &["vim", "claude.md"])],
+            vec![p(200, SHELL, "cat", &["cat", "/work/codex/gemini.txt"])],
+            vec![p(200, SHELL, "node", &["node", "/work/claude/server.js"])],
+            vec![p(
+                200,
+                SHELL,
+                "git",
+                &["git", "commit", "-m", "antigravity"],
+            )],
         ] {
-            let still = detect_pane_agent(&changed, None, 1321, 5000, Some(&ask)).unwrap();
-            assert_eq!(still.status, AgentStatus::Ask, "{changed:?}");
-            // 時間が経って再判定しても Ask のまま
-            let later = detect_pane_agent(&changed, None, 1322, 9000, Some(&still)).unwrap();
-            assert_eq!(later.status, AgentStatus::Ask, "{changed:?}");
+            assert_eq!(kind_of(&rest), None, "{rest:?}");
         }
+    }
 
-        // 明示的な実行中表示（スピナー）が出たら Running へ戻る
-        let resumed = vec!["Antigravity CLI".to_string(), "⠋ Working...".to_string()];
-        let running = detect_pane_agent(&resumed, None, 1323, 5000, Some(&ask)).unwrap();
-        assert_eq!(running.status, AgentStatus::Running);
+    #[test]
+    fn outermost_agent_wins_when_antigravity_runs_claude_internally() {
+        let procs = tree(&[
+            p(200, SHELL, "agy", &["agy"]),
+            p(
+                300,
+                200,
+                "claude",
+                &["claude", "-p", "--permission-mode", "acceptEdits"],
+            ),
+        ]);
+        let agent = detect_agent_from_processes(&procs, SHELL).unwrap();
+        assert_eq!(agent.kind, AgentKind::Antigravity);
+        assert_eq!(agent.pid, 200);
+        // 中で別のエージェントが動いている = agy は作業中
+        assert!(agent.busy);
 
-        // 構造化シグナル（OSC 7501 / agent-report の run）でも Running へ戻る
-        let run = OscAgentState {
+        // 中の claude の Hook が `--agent claude` で報告してきても、ペインの種別は agy のまま
+        let hook = OscAgentState {
             status: AgentStatus::Running,
-            message: None,
-            kind_hint: None,
-        };
-        let changed = vec!["Antigravity CLI".to_string(), "output".to_string()];
-        let reported =
-            detect_pane_agent_with_osc(&changed, None, 1324, 5000, Some(&ask), Some(&run)).unwrap();
-        assert_eq!(reported.status, AgentStatus::Running);
-
-        // 通常入力プロンプトに戻ったら Waiting
-        let prompt = vec!["Antigravity CLI".to_string(), "> ".to_string()];
-        let waiting = detect_pane_agent(&prompt, None, 1322, 6000, Some(&ask)).unwrap();
-        assert_eq!(waiting.status, AgentStatus::Waiting);
-    }
-
-    #[test]
-    fn idle_waiting_agent_does_not_become_ask_when_screen_is_static() {
-        let lines = vec!["Claude Code v1.0".to_string(), "some output".to_string()];
-        let waiting = PaneAgentState {
-            kind: AgentKind::ClaudeCode,
-            status: AgentStatus::Waiting,
-            summary: String::new(),
-            last_hash: 1330,
-            last_changed_ms: 1000,
-            structured: false,
-        };
-        let later = detect_pane_agent(&lines, None, 1330, 60_000, Some(&waiting)).unwrap();
-        assert_eq!(later.status, AgentStatus::Waiting);
-    }
-
-    #[test]
-    fn reported_done_is_exposed_as_waiting_so_shell_can_mark_unseen_done() {
-        let lines = vec!["hook-driven agent".to_string()];
-        let done = OscAgentState {
-            status: AgentStatus::Done,
             message: None,
             kind_hint: Some("claude".to_string()),
         };
-        let state =
-            detect_pane_agent_with_osc(&lines, None, 1340, 1000, None, Some(&done)).unwrap();
+        let state = detect(&procs, Some(&hook), 1, "Claude Code v2", 1000, None).unwrap();
+        assert_eq!(state.kind, AgentKind::Antigravity);
+        assert_eq!(state.status, AgentStatus::Running);
+        assert!(state.structured);
+    }
+
+    #[test]
+    fn screen_text_never_changes_detected_kind() {
+        let procs = tree(&[p(200, SHELL, "agy", &["agy"])]);
+        for line in [
+            "shift+tab to cycle",
+            "Claude Code v1.0",
+            "OpenAI Codex",
+            "100% context left · tab to queue",
+            "Gemini CLI",
+        ] {
+            let state = detect(&procs, None, 2, line, 1000, None).unwrap();
+            assert_eq!(state.kind, AgentKind::Antigravity, "{line}");
+        }
+        // エージェントのプロセスが無ければ、画面にエージェントらしい文言があっても検出しない
+        let shell_only = tree(&[]);
+        for line in ["shift+tab to cycle", "Claude Code v1.0", "⠋ Thinking..."] {
+            assert_eq!(
+                detect(&shell_only, None, 3, line, 1000, None),
+                None,
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_disappears_when_process_exits_even_if_screen_keeps_old_text() {
+        let running = tree(&[p(200, SHELL, "claude", &["claude"])]);
+        let state = detect(&running, None, 10, "✻ Brewing…", 1000, None).unwrap();
         assert_eq!(state.kind, AgentKind::ClaudeCode);
-        assert_eq!(state.status, AgentStatus::Waiting);
+
+        // /quit 後: zsh だけが残る。画面には Claude の文字が残っていても消える
+        let exited = tree(&[]);
+        assert_eq!(
+            detect(&exited, None, 10, "Claude Code v1.0", 5000, Some(&state)),
+            None
+        );
+        // PID が分からないペイン（古い server 等）も、構造化シグナルが無ければ出さない
+        assert_eq!(
+            detect_pane_agent(&running, None, None, 10, None, 1000, None),
+            None
+        );
+    }
+
+    #[test]
+    fn exec_replaced_shell_is_itself_detected() {
+        let procs = vec![p(SHELL, 1, "claude", &["claude"])];
+        assert_eq!(
+            detect_agent_from_processes(&procs, SHELL).map(|a| a.kind),
+            Some(AgentKind::ClaudeCode)
+        );
+    }
+
+    #[test]
+    fn child_tool_process_under_agent_means_running_even_without_output() {
+        for tool in [
+            vec![p(300, 200, "cargo", &["cargo", "test"])],
+            vec![p(300, 200, "git", &["git", "status"])],
+            vec![
+                p(
+                    300,
+                    200,
+                    "zsh",
+                    &["/bin/zsh", "-c", "-l", "eval 'cargo build'"],
+                ),
+                p(301, 300, "cargo", &["cargo", "build"]),
+            ],
+        ] {
+            let mut rest = vec![p(200, SHELL, "claude", &["claude"])];
+            rest.extend(tool.clone());
+            let procs = tree(&rest);
+            let first = detect(&procs, None, 20, "x", 1000, None).unwrap();
+            // 出力が止まって AGENT_RUNNING_GRACE を過ぎても、子プロセスがいる間は Running
+            let later = detect(&procs, None, 20, "x", 60_000, Some(&first)).unwrap();
+            assert_eq!(later.status, AgentStatus::Running, "{tool:?}");
+            assert!(!later.structured);
+        }
+    }
+
+    #[test]
+    fn resident_helpers_and_same_kind_wrappers_do_not_count_as_busy() {
+        let procs = tree(&[
+            // node ラッパー → ネイティブ本体
+            p(200, SHELL, "node", &["node", "/opt/homebrew/bin/codex"]),
+            p(201, 200, "codex", &["/opt/homebrew/lib/codex/codex"]),
+            // MCP サーバー群（配下の子も含めて常駐）
+            p(210, 201, "node", &["npm exec @playwright/mcp@latest"]),
+            p(211, 210, "chrome-devtools-mcp", &["chrome-devtools-mcp"]),
+            p(
+                212,
+                201,
+                "python3.12",
+                &["/x/bin/python", "/x/bin/serena", "start-mcp-server"],
+            ),
+            p(213, 201, "node", &["node", "/work/tools/server.js"]),
+        ]);
+        let agent = detect_agent_from_processes(&procs, SHELL).unwrap();
+        assert_eq!(agent.kind, AgentKind::Codex);
+        assert_eq!(agent.pid, 200);
+        assert!(!agent.busy);
+    }
+
+    #[test]
+    fn output_change_keeps_running_within_grace_then_waits() {
+        let procs = tree(&[p(200, SHELL, "gemini", &["gemini"])]);
+        let started = detect(&procs, None, 30, "a", 1000, None).unwrap();
+        assert_eq!(started.status, AgentStatus::Running);
+
+        let within = detect(&procs, None, 30, "a", 3000, Some(&started)).unwrap();
+        assert_eq!(within.status, AgentStatus::Running);
+
+        let idle = detect(&procs, None, 30, "a", 4000, Some(&within)).unwrap();
+        assert_eq!(idle.status, AgentStatus::Waiting);
+        assert!(!idle.structured);
+        // 静止したままなら Waiting を維持（Ask には推測しない）
+        let still = detect(&procs, None, 30, "a", 60_000, Some(&idle)).unwrap();
+        assert_eq!(still.status, AgentStatus::Waiting);
+
+        // 出力が変わったら再び Running
+        let changed = detect(&procs, None, 31, "b", 61_000, Some(&still)).unwrap();
+        assert_eq!(changed.status, AgentStatus::Running);
+    }
+
+    #[test]
+    fn structured_signal_overrides_process_state_and_sets_structured_flag() {
+        let busy = tree(&[
+            p(200, SHELL, "claude", &["claude"]),
+            p(300, 200, "cargo", &["cargo", "test"]),
+        ]);
+        for status in [
+            AgentStatus::Running,
+            AgentStatus::Ask,
+            AgentStatus::Waiting,
+            AgentStatus::Done,
+        ] {
+            let osc = OscAgentState {
+                status,
+                message: Some("今日の予定を立てています".to_string()),
+                kind_hint: None,
+            };
+            let state = detect(&busy, Some(&osc), 40, "last", 1000, None).unwrap();
+            assert!(state.structured, "{status:?}");
+            assert_eq!(state.kind, AgentKind::ClaudeCode);
+            assert_eq!(state.summary, "今日の予定を立てています");
+            // 報告された done は「終わって入力待ち」として Waiting で返す（DONE 表示はアプリ側）
+            let expected = if status == AgentStatus::Done {
+                AgentStatus::Waiting
+            } else {
+                status
+            };
+            assert_eq!(state.status, expected);
+
+            // 報告が解除されたらプロセス判定に戻り structured も外れる
+            let fallback = detect(&busy, None, 40, "last", 1500, Some(&state)).unwrap();
+            assert!(!fallback.structured);
+            assert_eq!(fallback.status, AgentStatus::Running);
+            assert_eq!(fallback.summary, "last");
+        }
+    }
+
+    #[test]
+    fn structured_signal_without_agent_process_uses_kind_hint_or_unknown() {
+        let shell_only = tree(&[]);
+        let hinted = OscAgentState {
+            status: AgentStatus::Ask,
+            message: None,
+            kind_hint: Some("Claude Code".to_string()),
+        };
+        let state = detect(&shell_only, Some(&hinted), 50, "ssh host", 1000, None).unwrap();
+        assert_eq!(state.kind, AgentKind::ClaudeCode);
+        assert_eq!(state.status, AgentStatus::Ask);
+        assert_eq!(state.summary, "ssh host");
+
+        let bare = OscAgentState {
+            status: AgentStatus::Running,
+            message: None,
+            kind_hint: None,
+        };
+        let state = detect(&shell_only, Some(&bare), 51, "", 1000, None).unwrap();
+        assert_eq!(state.kind, AgentKind::Unknown);
+        assert_eq!(state.kind.label(), "AI Agent");
+    }
+
+    #[test]
+    fn agent_kind_hints_from_hooks_and_osc() {
+        for (hint, expected) in [
+            ("claude", Some(AgentKind::ClaudeCode)),
+            ("Claude Code", Some(AgentKind::ClaudeCode)),
+            ("agy", Some(AgentKind::Antigravity)),
+            ("OpenAI Codex", Some(AgentKind::Codex)),
+            ("gemini-cli", Some(AgentKind::GeminiCli)),
+            ("my-bot", None),
+        ] {
+            assert_eq!(agent_kind_from_hint(hint), expected, "{hint}");
+        }
     }
 
     #[test]
@@ -1250,233 +797,5 @@ mod tests {
                 kind_hint: None,
             }))
         );
-    }
-
-    #[test]
-    fn markdown_blockquote_or_diff_gt_in_output_does_not_end_running_state() {
-        let initial_lines = vec!["Claude Code v1.0".to_string(), "⠋ Thinking...".to_string()];
-        let initial = detect_pane_agent(&initial_lines, None, 1400, 1000, None).unwrap();
-        assert_eq!(initial.status, AgentStatus::Running);
-
-        let quote_lines = vec![
-            "Claude Code v1.0".to_string(),
-            "Here is the diff:".to_string(),
-            "> Note: markdown quote".to_string(),
-        ];
-        let continued = detect_pane_agent(&quote_lines, None, 1401, 1500, Some(&initial)).unwrap();
-        assert_eq!(continued.status, AgentStatus::Running);
-    }
-
-    #[test]
-    fn unboxed_gt_input_in_bottom_input_area_is_waiting() {
-        let running = detect_pane_agent(
-            &["Antigravity CLI".to_string(), "⠋ Working...".to_string()],
-            None,
-            1410,
-            1000,
-            None,
-        )
-        .unwrap();
-        let ask = PaneAgentState {
-            status: AgentStatus::Ask,
-            ..running.clone()
-        };
-        // 枠線に挟まれた入力欄 / 最後の枠線の下の入力欄で、枠なし `> 入力テキスト` を打っている
-        for lines in [
-            vec![
-                "Antigravity CLI".to_string(),
-                "Updated src/main.rs".to_string(),
-                "────────".to_string(),
-                "> hello".to_string(),
-                "────────".to_string(),
-                "? for shortcuts".to_string(),
-            ],
-            vec![
-                "Antigravity CLI".to_string(),
-                "Updated src/main.rs".to_string(),
-                "────────".to_string(),
-                "> 今日の予定を立てて".to_string(),
-            ],
-        ] {
-            for prev in [&running, &ask] {
-                let state = detect_pane_agent(&lines, None, 1411, 1200, Some(prev)).unwrap();
-                assert_eq!(
-                    state.status,
-                    AgentStatus::Waiting,
-                    "{lines:?} from {prev:?}"
-                );
-            }
-        }
-
-        // 枠線で区切られた入力欄の外（通常出力中）の `> Note:` は入力欄扱いしない
-        let quote_above_rule = vec![
-            "Antigravity CLI".to_string(),
-            "> Note: markdown quote".to_string(),
-            "⠋ Working...".to_string(),
-            "────────".to_string(),
-            "? for shortcuts".to_string(),
-        ];
-        let state = detect_pane_agent(&quote_above_rule, None, 1412, 1200, Some(&running)).unwrap();
-        assert_eq!(state.status, AgentStatus::Running);
-    }
-
-    #[test]
-    fn structured_flag_is_set_only_for_osc_or_agent_report_status() {
-        let lines = vec![
-            "Claude Code v1.0".to_string(),
-            "Allow once? [y/n]".to_string(),
-        ];
-        let guessed = detect_pane_agent(&lines, None, 1420, 1000, None).unwrap();
-        assert_eq!(guessed.status, AgentStatus::Ask);
-        assert!(!guessed.structured);
-
-        for status in [
-            AgentStatus::Running,
-            AgentStatus::Ask,
-            AgentStatus::Waiting,
-            AgentStatus::Done,
-        ] {
-            let osc = OscAgentState {
-                status,
-                message: None,
-                kind_hint: None,
-            };
-            let reported =
-                detect_pane_agent_with_osc(&lines, None, 1421, 1000, Some(&guessed), Some(&osc))
-                    .unwrap();
-            assert!(reported.structured, "{status:?}");
-
-            // 報告が解除され画面推測に戻ったら structured も外れる
-            let fallback = detect_pane_agent(&lines, None, 1422, 1500, Some(&reported)).unwrap();
-            assert!(!fallback.structured, "{status:?}");
-        }
-
-        // 画面推測だけの遷移（Running → 静止 → Ask, Running → プロンプト → Waiting）も structured ではない
-        let running = detect_pane_agent(
-            &["Claude Code v1.0".to_string(), "⠋ Thinking...".to_string()],
-            None,
-            1430,
-            1000,
-            None,
-        )
-        .unwrap();
-        assert!(!running.structured);
-        let stalled = vec!["Claude Code v1.0".to_string(), "output".to_string()];
-        let s1 = detect_pane_agent(&stalled, None, 1431, 1100, Some(&running)).unwrap();
-        let stalled_ask = detect_pane_agent(&stalled, None, 1431, 9000, Some(&s1)).unwrap();
-        assert_eq!(stalled_ask.status, AgentStatus::Ask);
-        assert!(!stalled_ask.structured);
-        let prompt = vec![
-            "Claude Code v1.0".to_string(),
-            "────────".to_string(),
-            "❯ ".to_string(),
-        ];
-        let waiting = detect_pane_agent(&prompt, None, 1432, 9500, Some(&running)).unwrap();
-        assert_eq!(waiting.status, AgentStatus::Waiting);
-        assert!(!waiting.structured);
-    }
-
-    #[test]
-    fn ask_dialog_with_bottom_rule_and_footer_is_detected_over_spinner() {
-        let lines = vec![
-            "Claude Code v1.0".to_string(),
-            "✻ Editing src/main.rs…".to_string(),
-            "────────".to_string(),
-            "Do you want to edit src/main.rs?".to_string(),
-            "❯ 1. Yes".to_string(),
-            "  2. Yes, allow all edits during this session".to_string(),
-            "  3. No".to_string(),
-            "────────".to_string(),
-            "Esc to cancel · ? for shortcuts".to_string(),
-        ];
-        let state = detect_pane_agent(&lines, None, 1500, 1000, None).unwrap();
-        assert_eq!(state.kind, AgentKind::ClaudeCode);
-        assert_eq!(state.status, AgentStatus::Ask);
-    }
-
-    #[test]
-    fn ask_dialog_with_long_diff_and_choices_within_30_lines_is_detected() {
-        let mut lines = vec![
-            "Claude Code v1.0".to_string(),
-            "✻ Planning changes…".to_string(),
-            "────────".to_string(),
-            "Do you want to make this edit to crates/term-app/src/main.rs?".to_string(),
-        ];
-        for i in 1..=18 {
-            lines.push(format!("+    let line_{i} = {i};"));
-        }
-        lines.extend([
-            "❯ 1. Yes".to_string(),
-            "  2. Yes, allow all edits during this session".to_string(),
-            "  3. No".to_string(),
-            "────────".to_string(),
-            "Esc to cancel · ? for shortcuts".to_string(),
-        ]);
-        let state = detect_pane_agent(&lines, None, 1600, 1000, None).unwrap();
-        assert_eq!(state.kind, AgentKind::ClaudeCode);
-        assert_eq!(state.status, AgentStatus::Ask);
-    }
-
-    #[test]
-    fn ask_dialog_stays_ask_when_arrow_keys_move_selection() {
-        let choice1 = vec![
-            "Claude Code v1.0".to_string(),
-            "────────".to_string(),
-            "Do you want to edit src/main.rs?".to_string(),
-            "❯ 1. Yes".to_string(),
-            "  2. Yes, allow all edits during this session".to_string(),
-            "  3. No, and tell Claude what to do differently".to_string(),
-            "────────".to_string(),
-            "Esc to cancel · ? for shortcuts".to_string(),
-        ];
-        let s1 = detect_pane_agent(&choice1, None, 1700, 1000, None).unwrap();
-        assert_eq!(s1.status, AgentStatus::Ask);
-
-        let choice2 = vec![
-            "Claude Code v1.0".to_string(),
-            "────────".to_string(),
-            "Do you want to edit src/main.rs?".to_string(),
-            "  1. Yes".to_string(),
-            "❯ 2. Yes, allow all edits during this session".to_string(),
-            "  3. No, and tell Claude what to do differently".to_string(),
-            "────────".to_string(),
-            "Esc to cancel · ? for shortcuts".to_string(),
-        ];
-        let s2 = detect_pane_agent(&choice2, None, 1701, 1200, Some(&s1)).unwrap();
-        assert_eq!(s2.status, AgentStatus::Ask);
-
-        let choice3 = vec![
-            "Claude Code v1.0".to_string(),
-            "────────".to_string(),
-            "Do you want to edit src/main.rs?".to_string(),
-            "  1. Yes".to_string(),
-            "  2. Yes, allow all edits during this session".to_string(),
-            "❯ 3. No, and tell Claude what to do differently".to_string(),
-            "────────".to_string(),
-            "Esc to cancel · ? for shortcuts".to_string(),
-        ];
-        let s3 = detect_pane_agent(&choice3, None, 1702, 1400, Some(&s2)).unwrap();
-        assert_eq!(s3.status, AgentStatus::Ask);
-    }
-
-    #[test]
-    fn ask_patterns_cover_codex_and_gemini_prompts() {
-        let codex_lines = vec![
-            "OpenAI Codex".to_string(),
-            "Would you like to run the following command?".to_string(),
-            "› 1. Yes, proceed (y)".to_string(),
-            "  2. No".to_string(),
-        ];
-        let codex = detect_pane_agent(&codex_lines, None, 1800, 1000, None).unwrap();
-        assert_eq!(codex.kind, AgentKind::Codex);
-        assert_eq!(codex.status, AgentStatus::Ask);
-
-        let gemini_lines = vec![
-            "Gemini CLI".to_string(),
-            "Allow execution of shell tool? (yes/no)".to_string(),
-        ];
-        let gemini = detect_pane_agent(&gemini_lines, None, 1801, 1000, None).unwrap();
-        assert_eq!(gemini.kind, AgentKind::GeminiCli);
-        assert_eq!(gemini.status, AgentStatus::Ask);
     }
 }

@@ -5,5 +5,6 @@ pub mod input;
 pub mod kitty;
 pub mod layout;
 pub mod mouse;
+pub mod proc;
 pub mod pty;
 pub mod url;

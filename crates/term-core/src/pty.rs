@@ -24,6 +24,7 @@ pub struct PtySession {
     writer: Box<dyn Write + Send>,
     killer: Option<Box<dyn ChildKiller + Send + Sync>>,
     exited: Arc<AtomicBool>,
+    pid: Option<u32>,
     pub output_rx: mpsc::Receiver<Vec<u8>>,
     pub exit_rx: mpsc::Receiver<()>,
 }
@@ -145,6 +146,7 @@ impl PtySession {
         });
 
         let killer = child.clone_killer();
+        let pid = child.process_id();
         let exited = Arc::new(AtomicBool::new(false));
         let exited_clone = Arc::clone(&exited);
 
@@ -161,9 +163,29 @@ impl PtySession {
             writer,
             killer: Some(killer),
             exited,
+            pid,
             output_rx: rx,
             exit_rx,
         })
+    }
+
+    /// PTY 上で起動したシェルの PID（プロセスツリー走査の根）
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// PTY の前面プロセスグループのリーダー PID（シェルがプロンプト待ちならシェル自身）。Windows には無い
+    pub fn foreground_process_group(&self) -> Option<u32> {
+        #[cfg(unix)]
+        {
+            self.master
+                .process_group_leader()
+                .and_then(|pgid| u32::try_from(pgid).ok())
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 
     pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), PtyError> {
@@ -309,6 +331,7 @@ mod tests {
         cmd.arg("60");
         let mut child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
+        let pid = child.process_id();
 
         let killer = child.clone_killer();
         let exited = Arc::new(AtomicBool::new(false));
@@ -327,9 +350,19 @@ mod tests {
             writer,
             killer: Some(killer),
             exited,
+            pid,
             output_rx: rx,
             exit_rx,
         };
+        assert!(session.pid().is_some());
+        // setsid された子は PTY の前面プロセスグループのリーダーになる
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while session.foreground_process_group() != session.pid()
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(session.foreground_process_group(), session.pid());
         let (_dummy_tx, dummy_rx) = mpsc::channel();
         let exit_rx = std::mem::replace(&mut session.exit_rx, dummy_rx);
         drop(session);

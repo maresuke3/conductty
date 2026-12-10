@@ -1,11 +1,13 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod agent_alert;
 mod agent_integration;
 mod agent_usage;
 mod browser;
 mod markdown_html;
 mod notify;
 mod review;
+mod terminal_mouse;
 mod theme_picker;
 mod updater;
 mod win_backdrop;
@@ -16,6 +18,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use agent_alert::{AgentAlerts, AgentNotice, PaneView, scan_agents_without_redraw};
 use agent_usage::{AgentUsageQuota, ProviderUsageOutcome};
 use browser::{
     BrowserBounds, BrowserCallbacks, BrowserShortcut, EmbeddedBrowser, FloatingBrowserManager,
@@ -27,9 +30,7 @@ use global_hotkey::{
     hotkey::{Code as HotKeyCode, HotKey, Modifiers as HotKeyModifiers},
 };
 use markdown_html::{markdown_contains_mermaid, render_markdown_to_html};
-use term_core::agent::{
-    AgentStatus, PaneAgentState, detect_pane_agent_with_osc, snapshot_visible_lines,
-};
+use term_core::agent::{AgentStatus, PaneAgentState, detect_pane_agent, snapshot_visible_lines};
 use term_core::config::{
     AppConfig, FloatingTerminalPosition, LeftDrawerMode, ResolvedTheme, THEME_PRESETS,
     UrlOpenTarget, find_theme,
@@ -57,6 +58,9 @@ use term_mux::{
     read_bounded_line, read_or_create_ipc_token, send_request, split_dir_for_spawn,
 };
 use term_render::{DrawGlyphCell, GlyphStr, TermTextRenderer, bg_from_rgb};
+use terminal_mouse::{
+    MouseSelection, PaneSelection, SelectionRelease, cell_in_rects, rect_contains_pos,
+};
 use winit::application::ApplicationHandler;
 use winit::event::{
     ElementState, Ime, KeyEvent as WinitKeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
@@ -429,8 +433,6 @@ impl PerformableContext for TabNavCtx<'_> {
     }
 }
 
-type PaneSelection = (PaneId, (usize, usize), (usize, usize));
-
 #[derive(Debug, Clone, Default)]
 struct RightDrawerPane {
     plugin_idx: usize,
@@ -564,8 +566,7 @@ struct App {
     drawer_preview_item: Option<DrawerItem>,
     cursor_pos: Pos2,
     cell_size: (f32, f32),
-    selection: Option<PaneSelection>,
-    selecting: bool,
+    mouse_sel: MouseSelection,
     wheel_pixel_acc: f64,
     wheel_line_acc: f64,
     /// 画面の下に少しだけ出す知らせ（コピー・長いコマンドの終わり）と、出した時刻
@@ -840,6 +841,7 @@ impl App {
 
                 let mut grid = TerminalGrid::new(cols, rows);
                 grid.set_theme(&self.theme);
+                grid.shell_pid = pty.pid();
                 let grid = Arc::new(Mutex::new(grid));
                 let grid_clone = Arc::clone(&grid);
                 let proxy_out = self.proxy.clone();
@@ -918,9 +920,12 @@ impl App {
     }
 
     fn clear_pane_interaction_state(&mut self, pane_id: PaneId) {
-        if self.selection.is_some_and(|(pid, _, _)| pid == pane_id) {
-            self.selection = None;
-            self.selecting = false;
+        if self
+            .mouse_sel
+            .selection
+            .is_some_and(|(pid, _, _)| pid == pane_id)
+        {
+            self.mouse_sel = MouseSelection::default();
         }
         if self
             .mouse_last_cell
@@ -1992,42 +1997,28 @@ impl App {
                 return None;
             }
         }
-        let (char_w, row_h) = self.cell_size;
-        let pad_x = self.config.appearance.window_padding_x;
-        let pad_y = self.config.appearance.window_padding_y;
+        let pad = (
+            self.config.appearance.window_padding_x,
+            self.config.appearance.window_padding_y,
+        );
         if self.floating_terminal_open {
-            if let Some(rect) = self.floating_terminal_terminal_rect
-                && pos.x >= rect.x
-                && pos.x <= rect.x + rect.width
-                && pos.y >= rect.y
-                && pos.y <= rect.y + rect.height
-            {
-                let col = ((pos.x - rect.x - pad_x).max(0.0) / char_w).floor() as usize;
-                let row = ((pos.y - rect.y - pad_y).max(0.0) / row_h).floor() as usize;
-                return Some((FLOATING_PANE_ID, col, row));
-            }
-            return None;
+            let rect = self.floating_terminal_terminal_rect?;
+            return cell_in_rects([(FLOATING_PANE_ID, rect)], pos, self.cell_size, pad);
         }
         let area = self.terminal_area();
         if pos.x < area.x || pos.x >= area.x + area.width {
             return None;
         }
-        for (pane_id, rect) in self.manager.active_tab().visible_rects(area) {
-            if pos.x >= rect.x
-                && pos.x <= rect.x + rect.width
-                && pos.y >= rect.y
-                && pos.y <= rect.y + rect.height
-            {
-                let col = ((pos.x - rect.x - pad_x).max(0.0) / char_w).floor() as usize;
-                let row = ((pos.y - rect.y - pad_y).max(0.0) / row_h).floor() as usize;
-                return Some((pane_id, col, row));
-            }
-        }
-        None
+        cell_in_rects(
+            self.manager.active_tab().visible_rects(area),
+            pos,
+            self.cell_size,
+            pad,
+        )
     }
 
     fn copy_selection(&mut self) {
-        let Some((pane_id, start, end)) = self.selection else {
+        let Some((pane_id, start, end)) = self.mouse_sel.selection else {
             return;
         };
         if start == end {
@@ -3246,9 +3237,17 @@ impl App {
         let active_ws = self.manager.active_workspace;
         let mut next_states = HashMap::new();
         let mut next_gens = HashMap::new();
-        let mut should_ring = false;
-        let mut request_attention = false;
-        let mut notify_msgs: Vec<(PaneId, String, String)> = Vec::new();
+        let mut alerts = AgentAlerts::default();
+        // プロセスツリーは判定し直すペインが出たときに全ペイン分を 1 回だけ取る
+        let shell_pids: Vec<u32> = if self.config.features.multiplexer_mode {
+            self.mux_snapshots
+                .values()
+                .filter_map(|s| s.shell_pid)
+                .collect()
+        } else {
+            self.panes.values().filter_map(|rt| rt.pty.pid()).collect()
+        };
+        let mut procs: Option<Vec<term_core::proc::ProcessInfo>> = None;
 
         for (ws_idx, ws) in self.manager.workspaces.iter().enumerate() {
             for (tab_idx, tab) in ws.tabs.iter().enumerate() {
@@ -3314,58 +3313,36 @@ impl App {
                         continue;
                     };
                     let (lines, hash) = snapshot_visible_lines(&snap);
-                    if let Some(mut detected) = detect_pane_agent_with_osc(
-                        &lines,
-                        snap.title.as_deref(),
+                    let pane_procs: &[term_core::proc::ProcessInfo] = if snap.shell_pid.is_some() {
+                        procs.get_or_insert_with(|| term_core::proc::scan_descendants(&shell_pids))
+                    } else {
+                        &[]
+                    };
+                    if let Some(mut detected) = detect_pane_agent(
+                        pane_procs,
+                        snap.shell_pid,
+                        snap.agent_status.as_ref(),
                         hash,
+                        lines.last().map(String::as_str),
                         now_ms,
                         prev,
-                        snap.agent_status.as_ref(),
                     ) {
-                        let notice = agent_notice(prev.map(|p| p.status), detected.status);
-
-                        // DONE バッジは画面推測でも付ける（バッジ表示の補助。音・通知は agent_alert で構造化シグナル限定）
-                        if watching
-                            || matches!(detected.status, AgentStatus::Running | AgentStatus::Ask)
-                        {
-                            self.agent_unseen_done.remove(&pane_id);
-                        } else if notice == Some(AgentNotice::Done) {
-                            self.agent_unseen_done.insert(pane_id);
-                        }
-                        if self.agent_unseen_done.contains(&pane_id) {
-                            detected.status = AgentStatus::Done;
-                        }
-
-                        if watching {
-                            // 見に来たら抑止を解き、次の Ask はすぐ知らせる
-                            self.agent_notified_at.retain(|(pid, _), _| *pid != pane_id);
-                        }
-                        let now = std::time::Instant::now();
-                        let last =
-                            notice.and_then(|k| self.agent_notified_at.get(&(pane_id, k)).copied());
-                        if let Some(kind) =
-                            agent_alert(notice, detected.structured, watching, last, now)
-                        {
-                            self.agent_notified_at.insert((pane_id, kind), now);
-                            should_ring = true;
-                            request_attention = true;
-                            if self.config.features.bell {
-                                self.bell_pending.insert(pane_id);
-                            }
-                            // OS 通知は見えていないペイン（裏のタブ・ワークスペース）か、ウィンドウを見ていないときだけ
-                            let in_view = self.window_focused
+                        let view = PaneView {
+                            watching,
+                            in_view: self.window_focused
                                 && ws_idx == active_ws
-                                && tab_idx == ws.active_tab;
-                            if !in_view {
-                                let title = format!("{} - {kind:?}", detected.kind.label());
-                                let body = if detected.summary.is_empty() {
-                                    ws.name.clone()
-                                } else {
-                                    format!("{}: {}", ws.name, detected.summary)
-                                };
-                                notify_msgs.push((pane_id, title, body));
-                            }
-                        }
+                                && tab_idx == ws.active_tab,
+                        };
+                        alerts.observe(
+                            pane_id,
+                            prev.map(|p| p.status),
+                            &mut detected,
+                            view,
+                            &ws.name,
+                            &mut self.agent_unseen_done,
+                            &mut self.agent_notified_at,
+                            std::time::Instant::now(),
+                        );
                         next_states.insert(pane_id, detected);
                     } else {
                         self.agent_unseen_done.remove(&pane_id);
@@ -3375,20 +3352,17 @@ impl App {
         }
         self.agent_states = next_states;
         self.last_agent_grid_gen = next_gens;
-        if should_ring && self.config.features.bell_sound {
+        let effects = alerts.effects(&self.config.features, self.window_focused);
+        self.bell_pending.extend(effects.bell_panes);
+        if effects.bell_sound {
             self.play_bell_sound();
         }
-        if request_attention
-            && !self.window_focused
-            && self.config.features.bell
+        if effects.request_attention
             && let Some(window) = &self.window
         {
             window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
         }
-        if self.config.features.desktop_notifications
-            && self.config.features.agent_desktop_notifications
-            && let Some((pane_id, title, body)) = coalesce_agent_notifications(&notify_msgs)
-        {
+        if let Some((pane_id, title, body)) = effects.notification {
             self.show_notification(&title, &body, pane_id);
         }
     }
@@ -3775,7 +3749,7 @@ impl App {
             }
             Action::Copy => {
                 self.copy_selection();
-                self.selection = None;
+                self.mouse_sel.selection = None;
             }
             Action::Paste => {
                 self.paste_clipboard();
@@ -4427,7 +4401,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if let Some(window) = &self.window {
                     let is_minimized = window.is_minimized().unwrap_or(false);
-                    if self.window_occluded || is_minimized {
+                    if scan_agents_without_redraw(self.window_occluded, is_minimized) {
                         self.pending_occluded_redraw = true;
                         self.handle_pane_signals();
                         self.refresh_agent_states();
@@ -5021,19 +4995,15 @@ impl ApplicationHandler<UserEvent> for App {
                         Pos2::new(position.x as f32 / scale, position.y as f32 / scale);
                 }
                 self.update_hovered_link();
-                if !self.selecting {
+                if !self.mouse_sel.selecting {
                     let button = self.mouse_button_down.unwrap_or(CoreMouseButton::None);
                     self.report_mouse(MouseAction::Motion, button);
                 }
-                if self.selecting
-                    && let Some((pane_id, col, row)) = self.hit_test_cell(self.cursor_pos)
-                    && let Some((sel_pane, start, _)) = self.selection
-                    && sel_pane == pane_id
+                if self.mouse_sel.selecting
+                    && self.mouse_sel.drag(self.hit_test_cell(self.cursor_pos))
+                    && let Some(window) = &self.window
                 {
-                    self.selection = Some((sel_pane, start, (col, row)));
-                    if let Some(window) = &self.window {
-                        window.request_redraw();
-                    }
+                    window.request_redraw();
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -5051,7 +5021,7 @@ impl ApplicationHandler<UserEvent> for App {
                     || self.keybind_hints_open
                     || self.floating_plugin_idx.is_some()
                     || self.rename_modal.is_some();
-                if should_block_terminal_mouse(in_floating_browser, modal_open, self.selecting) {
+                if self.mouse_sel.blocks(in_floating_browser, modal_open) {
                     return;
                 }
                 if state == ElementState::Pressed
@@ -5088,7 +5058,7 @@ impl ApplicationHandler<UserEvent> for App {
                     ElementState::Released => MouseAction::Release,
                 };
                 // ドラッグで選択している途中に報告が始まっても、選択は最後まで続ける
-                if !self.selecting
+                if !self.mouse_sel.selecting
                     && let Some(core_button) = core_button
                     && self.report_mouse(action, core_button)
                 {
@@ -5099,10 +5069,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) => {
-                        if let Some((pane_id, col, row)) = self.hit_test_cell(self.cursor_pos) {
+                        let hit = self.hit_test_cell(self.cursor_pos);
+                        if let Some(pane_id) = self.mouse_sel.press(hit) {
                             self.focus_pane(pane_id);
-                            self.selection = Some((pane_id, (col, row), (col, row)));
-                            self.selecting = true;
                             if let Some(window) = &self.window {
                                 // WebView2 子ウィンドウにフォーカスが移っていた場合に親端末へ戻す
                                 window.focus_window();
@@ -5110,19 +5079,19 @@ impl ApplicationHandler<UserEvent> for App {
                             }
                         }
                     }
-                    (MouseButton::Left, ElementState::Released) if self.selecting => {
-                        self.selecting = false;
-                        if let Some((_, start, end)) = self.selection
-                            && start == end
-                        {
-                            self.selection = None;
+                    (MouseButton::Left, ElementState::Released) => match self.mouse_sel.release() {
+                        SelectionRelease::Idle => {}
+                        SelectionRelease::Cleared => {
                             if let Some(window) = &self.window {
                                 window.request_redraw();
                             }
-                        } else if self.config.features.copy_on_select {
-                            self.copy_selection();
                         }
-                    }
+                        SelectionRelease::Finished(_) => {
+                            if self.config.features.copy_on_select {
+                                self.copy_selection();
+                            }
+                        }
+                    },
                     _ => {}
                 }
             }
@@ -6148,7 +6117,7 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 let mut pending_resizes: Vec<(PaneId, usize, usize)> = Vec::new();
 
-                let selection = self.selection;
+                let selection = self.mouse_sel.selection;
                 let ui_opacity = self.config.appearance.background_opacity;
                 let mut computed_cell_size = self.cell_size;
                 let mut computed_terminal_area: Option<CoreRect> = None;
@@ -10661,13 +10630,6 @@ fn tab_agent_badge(statuses: impl Iterator<Item = AgentStatus>) -> Option<AgentS
         })
 }
 
-/// OS 通知の対象になるエージェントの状態遷移
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum AgentNotice {
-    Ask,
-    Done,
-}
-
 fn clear_unseen_done_if_watching(
     watching: bool,
     pane_id: PaneId,
@@ -10685,44 +10647,13 @@ fn clear_unseen_done_if_watching(
     st
 }
 
-/// 画面が止まった Running はグレース切れで Ask へ移るため、grid が変わっていなくても判定し直す
+/// 出力が止まった Running はグレース切れで Waiting へ移る（子プロセスが動いていれば Running のまま）ため、
+/// grid が変わっていなくても判定し直す
 fn agent_needs_time_rescan(prev: Option<&PaneAgentState>, now_ms: u64) -> bool {
     let grace_ms = term_core::agent::AGENT_RUNNING_GRACE.as_millis() as u64;
     prev.is_some_and(|st| {
         st.status == AgentStatus::Running && now_ms >= st.last_changed_ms.saturating_add(grace_ms)
     })
-}
-
-/// 前回 → 今回の状態から、知らせるべき遷移を返す（Ask に入った / Running・Ask から終わった）
-fn agent_notice(prev: Option<AgentStatus>, next: AgentStatus) -> Option<AgentNotice> {
-    match (prev, next) {
-        (Some(AgentStatus::Ask), AgentStatus::Ask) => None,
-        (_, AgentStatus::Ask) => Some(AgentNotice::Ask),
-        (
-            Some(AgentStatus::Running | AgentStatus::Ask),
-            AgentStatus::Done | AgentStatus::Waiting,
-        ) => Some(AgentNotice::Done),
-        _ => None,
-    }
-}
-
-/// 同じペインの同じ種類の通知は、検出が揺れても AGENT_NOTICE_COOLDOWN の間は出さない
-const AGENT_NOTICE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
-
-fn agent_notice_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
-    last.is_none_or(|t| now.duration_since(t) >= AGENT_NOTICE_COOLDOWN)
-}
-
-/// ベル音・注意喚起・OS 通知を出す遷移を返す。構造化シグナル（OSC 7501 / agent-report）由来で、
-/// 見ていないペインの、クールダウン明けの遷移だけ（画面推測の誤発火と Ask ↔ Running の連続鳴動を防ぐ）
-fn agent_alert(
-    notice: Option<AgentNotice>,
-    structured: bool,
-    watching: bool,
-    last: Option<std::time::Instant>,
-    now: std::time::Instant,
-) -> Option<AgentNotice> {
-    notice.filter(|_| structured && !watching && agent_notice_due(last, now))
 }
 
 /// コマンドパレットで選んだときにすること
@@ -12799,8 +12730,7 @@ fn main() {
         drawer_preview_item: None,
         cursor_pos: Pos2::ZERO,
         cell_size: (10.0, 22.0),
-        selection: None,
-        selecting: false,
+        mouse_sel: MouseSelection::default(),
         wheel_pixel_acc: 0.0,
         wheel_line_acc: 0.0,
         copy_toast: None,
@@ -12858,22 +12788,6 @@ fn should_forward_event_to_egui(is_text_editing: bool, event: &WindowEvent) -> b
         )
 }
 
-fn rect_contains_pos(rect: CoreRect, pos: Pos2) -> bool {
-    pos.x >= rect.x
-        && pos.x <= rect.x + rect.width
-        && pos.y >= rect.y
-        && pos.y <= rect.y + rect.height
-}
-
-/// egui の `consumed` は全画面 CentralPanel のせいで常に true になるため判定に使わない
-fn should_block_terminal_mouse(
-    in_floating_browser: bool,
-    modal_open: bool,
-    selecting: bool,
-) -> bool {
-    !selecting && (in_floating_browser || modal_open)
-}
-
 const AGENT_SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
 fn should_throttle_agent_scan(elapsed: std::time::Duration) -> bool {
@@ -12901,29 +12815,15 @@ fn notification_due_for_pane(
         .is_none_or(|t| now.duration_since(*t) >= std::time::Duration::from_secs(1))
 }
 
-fn coalesce_agent_notifications(
-    msgs: &[(PaneId, String, String)],
-) -> Option<(Option<PaneId>, String, String)> {
-    match msgs {
-        [] => None,
-        [(pane_id, title, body)] => Some((Some(*pane_id), title.clone(), body.clone())),
-        many => {
-            let first_pane = many[0].0;
-            let title = format!("{} AI Agents need attention", many.len());
-            let body = many
-                .iter()
-                .map(|(_, t, b)| format!("{t} ({b})"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            Some((Some(first_pane), title, body))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_alert::{
+        AGENT_NOTICE_COOLDOWN, agent_alert, agent_notice, agent_notice_due,
+        coalesce_agent_notifications,
+    };
     use term_core::config::{THEME_PRESETS, resolve_theme_preset};
+    use terminal_mouse::should_block_terminal_mouse;
 
     #[test]
     fn agent_notice_detects_ask_and_finish_transitions() {
@@ -12997,7 +12897,7 @@ mod tests {
     fn agent_alert_ignores_screen_guessed_transitions() {
         let now = std::time::Instant::now();
         for notice in [AgentNotice::Ask, AgentNotice::Done] {
-            // 画面推測のみ（structured == false）の Running -> Ask / Waiting では通知もベルも出さない
+            // 構造化シグナルなし（structured == false）の Running -> Ask / Waiting では通知もベルも出さない
             assert_eq!(agent_alert(Some(notice), false, false, None, now), None);
             assert_eq!(
                 agent_alert(Some(notice), true, false, None, now),

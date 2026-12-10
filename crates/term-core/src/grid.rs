@@ -166,6 +166,9 @@ pub struct GridSnapshot {
     /// OSC 7501 (Program Status Protocol) で通知されたエージェント状態
     #[serde(default)]
     pub agent_status: Option<crate::agent::OscAgentState>,
+    /// PTY で動くシェルの PID（エージェント検出のプロセスツリー走査の根）
+    #[serde(default)]
+    pub shell_pid: Option<u32>,
 }
 
 impl GridSnapshot {
@@ -565,6 +568,8 @@ pub struct TerminalGrid {
     pub command_finished: Option<(u64, Option<i32>, Duration)>,
     /// OSC 7501 (Program Status Protocol) で通知されたエージェント状態
     pub agent_status: Option<crate::agent::OscAgentState>,
+    /// PTY で動くシェルの PID（ペイン生成時に設定する）
+    pub shell_pid: Option<u32>,
     /// OSC 133 ; C でコマンドが動き出した時刻
     command_started: Option<Instant>,
     /// これから書く文字の色と属性（SGR で変わる）。ch は使わない
@@ -627,6 +632,7 @@ impl TerminalGrid {
             notification: None,
             command_finished: None,
             agent_status: None,
+            shell_pid: None,
             command_started: None,
             pen: Cell::default(),
             pending_wrap: false,
@@ -751,6 +757,7 @@ impl TerminalGrid {
             notification: self.notification.clone(),
             command_finished: self.command_finished,
             agent_status: self.agent_status.clone(),
+            shell_pid: self.shell_pid,
         }
     }
 
