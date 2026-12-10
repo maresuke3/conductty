@@ -11473,7 +11473,6 @@ fn format_duration(d: std::time::Duration) -> String {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn find_pane_location(manager: &WorkspaceManager, pane_id: PaneId) -> Option<(usize, usize)> {
     for (ws_idx, ws) in manager.workspaces.iter().enumerate() {
         for (tab_idx, tab) in ws.tabs.iter().enumerate() {
