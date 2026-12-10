@@ -5657,20 +5657,21 @@ impl ApplicationHandler<UserEvent> for App {
                 }
 
                 if self.pane_mode_active {
+                    // 入力した数字はバッジと同じワークスペース内の表示番号
                     if let Key::Character(s) = &event.logical_key
-                        && let Ok(num) = s.parse::<PaneId>()
+                        && let Ok(num) = s.parse::<usize>()
+                        && let Some(pane_id) = num.checked_sub(1).and_then(|i| {
+                            self.manager.active_workspace().all_panes().get(i).copied()
+                        })
+                        && let Some((ws_idx, tab_idx)) = find_pane_location(&self.manager, pane_id)
                     {
                         let exists = if self.config.features.multiplexer_mode {
-                            self.mux_snapshots.contains_key(&num)
+                            self.mux_snapshots.contains_key(&pane_id)
                         } else {
-                            self.panes.contains_key(&num)
+                            self.panes.contains_key(&pane_id)
                         };
                         if exists {
-                            if self.config.features.multiplexer_mode {
-                                self.send_mux_action(MuxRequest::FocusPane { pane_id: num });
-                            } else {
-                                self.manager.active_tab_mut().focused_pane = num;
-                            }
+                            self.jump_to_pane(ws_idx, tab_idx, pane_id);
                             self.pane_mode_active = false;
                             if let Some(window) = &self.window {
                                 window.request_redraw();
@@ -7673,7 +7674,9 @@ impl ApplicationHandler<UserEvent> for App {
                                     painter.text(
                                         badge_rect.center(),
                                         egui::Align2::CENTER_CENTER,
-                                        format!("{pane_id}"),
+                                        self.manager
+                                            .pane_number(*pane_id)
+                                            .map_or_else(String::new, |n| n.to_string()),
                                         FontId::new(16.0, FontFamily::Monospace),
                                         Color32::from_rgb(0x1e, 0x20, 0x30),
                                     );
@@ -7776,7 +7779,10 @@ impl ApplicationHandler<UserEvent> for App {
                             RenameTarget::Tab { tab_idx, .. } => {
                                 format!("Rename Tab {}", tab_idx + 1)
                             }
-                            RenameTarget::Pane(pid) => format!("Rename Pane {pid}"),
+                            RenameTarget::Pane(pid) => format!(
+                                "Rename Pane {}",
+                                self.manager.pane_number(pid).unwrap_or_default()
+                            ),
                         };
                         let mut keep_open = true;
                         egui::Window::new("rename_modal")
@@ -7954,9 +7960,11 @@ impl ApplicationHandler<UserEvent> for App {
                                                         let pane_label = match &item.pane_name {
                                                             Some(name) => format!(
                                                                 "{name} (Pane {})",
-                                                                item.pane_id
+                                                                item.pane_number
                                                             ),
-                                                            None => format!("Pane {}", item.pane_id),
+                                                            None => {
+                                                                format!("Pane {}", item.pane_number)
+                                                            }
                                                         };
                                                         ui.label(
                                                             egui::RichText::new(format!(
@@ -10706,9 +10714,12 @@ fn palette_items(manager: &WorkspaceManager) -> Vec<PaletteItem> {
                 continue;
             }
             for pane_id in panes {
+                let num = manager
+                    .workspace_pane_number(ws_idx, pane_id)
+                    .unwrap_or_default();
                 let pane_label = match manager.pane_name(pane_id) {
-                    Some(name) => format!("{name} (Pane {pane_id})"),
-                    None => format!("Pane {pane_id}"),
+                    Some(name) => format!("{name} (Pane {num})"),
+                    None => format!("Pane {num}"),
                 };
                 items.push(item(
                     format!("Pane: {} / {tab_label} / {pane_label}", ws.name),
@@ -10764,6 +10775,8 @@ struct GoToItem {
     tab_idx: usize,
     tab_name: Option<String>,
     pane_id: PaneId,
+    /// ワークスペース内の表示番号（`Pane N` の N）
+    pane_number: usize,
     pane_name: Option<String>,
     is_focused: bool,
 }
@@ -10772,8 +10785,11 @@ fn filtered_go_to_items(manager: &WorkspaceManager, query: &str) -> Vec<GoToItem
     let q = query.trim().to_lowercase();
     let mut items = Vec::new();
     for (ws_idx, ws) in manager.workspaces.iter().enumerate() {
+        let mut pane_number = 0;
         for (tab_idx, tab) in ws.tabs.iter().enumerate() {
             for pane_id in tab.all_panes() {
+                // Workspace::all_panes と同じタブ順・ペイン順の連番
+                pane_number += 1;
                 let pane_name = manager.pane_name(pane_id).map(str::to_string);
                 if !q.is_empty() {
                     let hay = format!(
@@ -10781,7 +10797,7 @@ fn filtered_go_to_items(manager: &WorkspaceManager, query: &str) -> Vec<GoToItem
                         ws.name,
                         tab_idx + 1,
                         tab.name.as_deref().unwrap_or(""),
-                        pane_id,
+                        pane_number,
                         pane_name.as_deref().unwrap_or(""),
                     )
                     .to_lowercase();
@@ -10795,6 +10811,7 @@ fn filtered_go_to_items(manager: &WorkspaceManager, query: &str) -> Vec<GoToItem
                     tab_idx,
                     tab_name: tab.name.clone(),
                     pane_id,
+                    pane_number,
                     pane_name,
                     is_focused: ws_idx == manager.active_workspace
                         && tab_idx == ws.active_tab
@@ -13631,6 +13648,36 @@ mod tests {
         assert_eq!(visible_after.len(), 1);
         assert_eq!(visible_after[0].0, p1);
         assert_eq!(visible_after[0].1.width, area.width);
+    }
+
+    #[test]
+    fn go_to_and_palette_use_workspace_local_pane_numbers() {
+        let mut manager = WorkspaceManager::new(1);
+        let ws_b = manager.add_workspace("Dev".to_string(), 100);
+        manager
+            .active_tab_mut()
+            .split_focused(150, SplitDirection::Horizontal);
+        manager.rename_pane(150, "Logs".to_string());
+
+        let items = filtered_go_to_items(&manager, "pane 2");
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            (items[0].ws_idx, items[0].pane_id, items[0].pane_number),
+            (ws_b, 150, 2)
+        );
+        // 内部 PaneId では検索にヒットしない
+        assert!(filtered_go_to_items(&manager, "pane 100").is_empty());
+        let master = filtered_go_to_items(&manager, "master space");
+        assert_eq!(master.len(), 1);
+        assert_eq!(master[0].pane_number, 1);
+
+        let labels: Vec<String> = palette_items(&manager)
+            .into_iter()
+            .map(|it| it.label)
+            .collect();
+        assert!(labels.contains(&"Pane: Dev / Tab 1 / Pane 1".to_string()));
+        assert!(labels.contains(&"Pane: Dev / Tab 1 / Logs (Pane 2)".to_string()));
+        assert!(!labels.iter().any(|l| l.contains("Pane 100")));
     }
 
     #[test]
