@@ -140,6 +140,15 @@ impl Workspace {
     pub fn pane_count(&self) -> usize {
         self.tabs.iter().map(|t| t.all_panes().len()).sum()
     }
+
+    /// タブ順・ペイン順に並べた全ペイン。`index + 1` がユーザー向けの表示番号になる。
+    pub fn all_panes(&self) -> Vec<PaneId> {
+        let mut out = Vec::new();
+        for tab in &self.tabs {
+            tab.layout.collect_panes(&mut out);
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,6 +315,18 @@ impl WorkspaceManager {
 
     pub fn pane_name(&self, pane_id: PaneId) -> Option<&str> {
         self.pane_names.get(&pane_id).map(String::as_str)
+    }
+
+    /// ワークスペース内の表示番号（タブ順・ペイン順の 1 始まり連番）。
+    /// 内部 `PaneId` はプロセス全体で単調増加するため、ユーザー向け表示にはこちらを使う。
+    pub fn workspace_pane_number(&self, ws_idx: usize, pane_id: PaneId) -> Option<usize> {
+        let panes = self.workspaces.get(ws_idx)?.all_panes();
+        panes.iter().position(|&p| p == pane_id).map(|i| i + 1)
+    }
+
+    /// ペインが属するワークスペース内での表示番号。
+    pub fn pane_number(&self, pane_id: PaneId) -> Option<usize> {
+        (0..self.workspaces.len()).find_map(|ws_idx| self.workspace_pane_number(ws_idx, pane_id))
     }
 
     /// 指定 Workspace を閉じて配下の全 PaneId を返す（index 0 の Master Space は保護する）。
@@ -667,6 +688,53 @@ mod tests {
         assert_eq!(closed, vec![2]);
         assert_eq!(mgr.workspaces.len(), 1);
         assert_eq!(mgr.active_workspace, 0);
+    }
+
+    #[test]
+    fn pane_numbers_are_independent_per_workspace() {
+        let mut mgr = WorkspaceManager::new(1);
+        let mut next: PaneId = 2;
+        // Workspace A で 5 回分割・削除を繰り返して PaneId を消費する
+        for _ in 0..5 {
+            mgr.active_tab_mut()
+                .split_focused(next, SplitDirection::Horizontal);
+            assert!(mgr.close_pane(next));
+            next += 1;
+        }
+        let b = mgr.add_workspace("B".to_string(), next);
+        assert!(next > 1);
+        assert_eq!(mgr.workspace_pane_number(b, next), Some(1));
+        assert_eq!(mgr.pane_number(next), Some(1));
+        assert_eq!(mgr.workspace_pane_number(0, 1), Some(1));
+        // 他ワークスペースのペインは番号を持たない
+        assert_eq!(mgr.workspace_pane_number(b, 1), None);
+        assert_eq!(mgr.workspace_pane_number(9, 1), None);
+    }
+
+    #[test]
+    fn pane_numbers_stay_sequential_after_split_and_close() {
+        let mut mgr = WorkspaceManager::new(1);
+        for id in 2..=100 {
+            mgr.active_tab_mut()
+                .split_focused(id, SplitDirection::Vertical);
+            assert!(mgr.close_pane(id - 1));
+        }
+        // 残存ペインは 100 だが表示番号は 1
+        assert_eq!(mgr.pane_number(100), Some(1));
+
+        mgr.active_tab_mut()
+            .split_focused(101, SplitDirection::Horizontal);
+        mgr.add_tab(102);
+        assert_eq!(mgr.pane_number(100), Some(1));
+        assert_eq!(mgr.pane_number(101), Some(2));
+        assert_eq!(mgr.pane_number(102), Some(3));
+        assert_eq!(mgr.active_workspace().all_panes(), vec![100, 101, 102]);
+
+        // 中間のペインを閉じると後続が詰まる
+        assert!(mgr.close_pane(101));
+        assert_eq!(mgr.pane_number(100), Some(1));
+        assert_eq!(mgr.pane_number(102), Some(2));
+        assert_eq!(mgr.pane_number(101), None);
     }
 
     #[test]
