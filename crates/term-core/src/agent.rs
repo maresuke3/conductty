@@ -57,6 +57,8 @@ pub struct PaneAgentState {
     pub summary: String,
     pub last_hash: u64,
     pub last_changed_ms: u64,
+    /// 状態が構造化シグナル（OSC 7501 / `agent-report`）由来なら true、画面テキストからの推測なら false
+    pub structured: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -456,13 +458,20 @@ fn is_agent_prompt(line: &str) -> bool {
         || stripped.starts_with("gemini>")
 }
 
-fn find_prompt_or_done(lines: &[String]) -> Option<AgentStatus> {
+/// 枠なし `> 入力テキスト`。通常出力の Markdown 引用・diff と区別できないため、枠線で区切られた入力欄でだけ使う
+fn is_unboxed_gt_input(line: &str) -> bool {
+    line.trim()
+        .strip_prefix('>')
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace) && !is_numbered_choice(rest))
+}
+
+fn find_prompt_or_done(lines: &[String], input_area: bool) -> Option<AgentStatus> {
     for line in lines.iter().rev() {
         let lower = line.to_lowercase();
         if is_done_line(&lower) {
             return Some(AgentStatus::Done);
         }
-        if is_agent_prompt(line) {
+        if is_agent_prompt(line) || (input_area && is_unboxed_gt_input(line)) {
             return Some(AgentStatus::Waiting);
         }
     }
@@ -601,6 +610,7 @@ pub fn detect_pane_agent_with_osc(
             summary,
             last_hash: text_hash,
             last_changed_ms,
+            structured: true,
         });
     }
 
@@ -614,7 +624,7 @@ pub fn detect_pane_agent_with_osc(
         Some(r) => &active_tail[r + 1..],
         None => active_tail,
     };
-    let mut prompt_or_done = find_prompt_or_done(below_last_rule);
+    let mut prompt_or_done = find_prompt_or_done(below_last_rule, last_rule_idx.is_some());
     let mut prompt_region_start = last_rule_idx.map_or(0, |r| r + 1);
 
     if prompt_or_done.is_none()
@@ -625,8 +635,10 @@ pub fn detect_pane_agent_with_osc(
             .iter()
             .rposition(|l| is_horizontal_rule(l))
         {
-            let between =
-                find_prompt_or_done(&active_lines[prev_rule_in_active + 1..last_rule_in_active]);
+            let between = find_prompt_or_done(
+                &active_lines[prev_rule_in_active + 1..last_rule_in_active],
+                true,
+            );
             if between.is_some() {
                 prompt_or_done = between;
                 prompt_region_start = prev_rule_in_active.saturating_sub(active_tail_start) + 1;
@@ -689,16 +701,15 @@ pub fn detect_pane_agent_with_osc(
 
     if status.is_none() {
         // 実行中表示もプロンプトもない: 画面が動いている間だけ Running。動いていた Agent が止まったまま
-        // 通常プロンプトに戻らないなら、文言に関係なく人の介入（承認・回答）待ちとして Ask にする
+        // 通常プロンプトに戻らないなら、文言に関係なく人の介入（承認・回答）待ちとして Ask にする。
+        // Ask からは実行中表示か構造化シグナルでしか Running に戻さない（点滅・経過時間・入力での Ask ↔ Running ループ防止）
         let grace_ms = AGENT_RUNNING_GRACE.as_millis() as u64;
         let recently_changed = now_ms.saturating_sub(last_changed_ms) < grace_ms;
         status = Some(match prev.filter(|p| p.kind == kind) {
             Some(p) if p.status == AgentStatus::Running && recently_changed => AgentStatus::Running,
-            Some(p) if p.status == AgentStatus::Running => AgentStatus::Ask,
-            Some(p) if p.status == AgentStatus::Ask && text_hash != p.last_hash => {
-                AgentStatus::Running
+            Some(p) if matches!(p.status, AgentStatus::Running | AgentStatus::Ask) => {
+                AgentStatus::Ask
             }
-            Some(p) if p.status == AgentStatus::Ask => AgentStatus::Ask,
             _ => AgentStatus::Waiting,
         });
     }
@@ -714,6 +725,7 @@ pub fn detect_pane_agent_with_osc(
         summary,
         last_hash: text_hash,
         last_changed_ms,
+        structured: false,
     })
 }
 
@@ -869,14 +881,14 @@ mod tests {
         assert_eq!(ask.kind, AgentKind::ClaudeCode);
         assert_eq!(ask.status, AgentStatus::Ask);
 
-        // 大量出力中に一時的にスピナー等が見えなくても稼働中として維持されること
+        // 出力だけでは Ask から戻らない（明示的な実行中表示が要る）が、リストからも消えないこと
         let output_lines = vec![
             "Compiling crate v0.1.0".to_string(),
             "Finished dev target".to_string(),
         ];
-        let running = detect_pane_agent(&output_lines, None, 702, 2500, Some(&ask)).unwrap();
-        assert_eq!(running.kind, AgentKind::ClaudeCode);
-        assert_eq!(running.status, AgentStatus::Running);
+        let still_ask = detect_pane_agent(&output_lines, None, 702, 2500, Some(&ask)).unwrap();
+        assert_eq!(still_ask.kind, AgentKind::ClaudeCode);
+        assert_eq!(still_ask.status, AgentStatus::Ask);
     }
 
     #[test]
@@ -1136,21 +1148,49 @@ mod tests {
     }
 
     #[test]
-    fn generic_ask_resumes_running_on_screen_change_and_waits_on_prompt() {
+    fn generic_ask_resumes_running_only_on_running_signal_and_waits_on_prompt() {
         let ask = PaneAgentState {
             kind: AgentKind::Antigravity,
             status: AgentStatus::Ask,
             summary: String::new(),
             last_hash: 1320,
             last_changed_ms: 1000,
+            structured: false,
         };
-        // 承認後に出力が流れ始めたら Running へ戻る
-        let resumed = vec![
-            "Antigravity CLI".to_string(),
-            "Compiling crate v0.1.0".to_string(),
-        ];
-        let running = detect_pane_agent(&resumed, None, 1321, 5000, Some(&ask)).unwrap();
+        // カーソル点滅・経過時間・入力文字などでハッシュが変わっただけでは Ask を維持する（Ask ↔ Running のバタつき防止）
+        for changed in [
+            vec![
+                "Antigravity CLI".to_string(),
+                "Compiling crate v0.1.0".to_string(),
+            ],
+            vec![
+                "Antigravity CLI".to_string(),
+                "bash の実行には承認が必要です (12s)".to_string(),
+                "  ▸ 許可する".to_string(),
+            ],
+        ] {
+            let still = detect_pane_agent(&changed, None, 1321, 5000, Some(&ask)).unwrap();
+            assert_eq!(still.status, AgentStatus::Ask, "{changed:?}");
+            // 時間が経って再判定しても Ask のまま
+            let later = detect_pane_agent(&changed, None, 1322, 9000, Some(&still)).unwrap();
+            assert_eq!(later.status, AgentStatus::Ask, "{changed:?}");
+        }
+
+        // 明示的な実行中表示（スピナー）が出たら Running へ戻る
+        let resumed = vec!["Antigravity CLI".to_string(), "⠋ Working...".to_string()];
+        let running = detect_pane_agent(&resumed, None, 1323, 5000, Some(&ask)).unwrap();
         assert_eq!(running.status, AgentStatus::Running);
+
+        // 構造化シグナル（OSC 7501 / agent-report の run）でも Running へ戻る
+        let run = OscAgentState {
+            status: AgentStatus::Running,
+            message: None,
+            kind_hint: None,
+        };
+        let changed = vec!["Antigravity CLI".to_string(), "output".to_string()];
+        let reported =
+            detect_pane_agent_with_osc(&changed, None, 1324, 5000, Some(&ask), Some(&run)).unwrap();
+        assert_eq!(reported.status, AgentStatus::Running);
 
         // 通常入力プロンプトに戻ったら Waiting
         let prompt = vec!["Antigravity CLI".to_string(), "> ".to_string()];
@@ -1167,6 +1207,7 @@ mod tests {
             summary: String::new(),
             last_hash: 1330,
             last_changed_ms: 1000,
+            structured: false,
         };
         let later = detect_pane_agent(&lines, None, 1330, 60_000, Some(&waiting)).unwrap();
         assert_eq!(later.status, AgentStatus::Waiting);
@@ -1224,6 +1265,115 @@ mod tests {
         ];
         let continued = detect_pane_agent(&quote_lines, None, 1401, 1500, Some(&initial)).unwrap();
         assert_eq!(continued.status, AgentStatus::Running);
+    }
+
+    #[test]
+    fn unboxed_gt_input_in_bottom_input_area_is_waiting() {
+        let running = detect_pane_agent(
+            &["Antigravity CLI".to_string(), "⠋ Working...".to_string()],
+            None,
+            1410,
+            1000,
+            None,
+        )
+        .unwrap();
+        let ask = PaneAgentState {
+            status: AgentStatus::Ask,
+            ..running.clone()
+        };
+        // 枠線に挟まれた入力欄 / 最後の枠線の下の入力欄で、枠なし `> 入力テキスト` を打っている
+        for lines in [
+            vec![
+                "Antigravity CLI".to_string(),
+                "Updated src/main.rs".to_string(),
+                "────────".to_string(),
+                "> hello".to_string(),
+                "────────".to_string(),
+                "? for shortcuts".to_string(),
+            ],
+            vec![
+                "Antigravity CLI".to_string(),
+                "Updated src/main.rs".to_string(),
+                "────────".to_string(),
+                "> 今日の予定を立てて".to_string(),
+            ],
+        ] {
+            for prev in [&running, &ask] {
+                let state = detect_pane_agent(&lines, None, 1411, 1200, Some(prev)).unwrap();
+                assert_eq!(
+                    state.status,
+                    AgentStatus::Waiting,
+                    "{lines:?} from {prev:?}"
+                );
+            }
+        }
+
+        // 枠線で区切られた入力欄の外（通常出力中）の `> Note:` は入力欄扱いしない
+        let quote_above_rule = vec![
+            "Antigravity CLI".to_string(),
+            "> Note: markdown quote".to_string(),
+            "⠋ Working...".to_string(),
+            "────────".to_string(),
+            "? for shortcuts".to_string(),
+        ];
+        let state = detect_pane_agent(&quote_above_rule, None, 1412, 1200, Some(&running)).unwrap();
+        assert_eq!(state.status, AgentStatus::Running);
+    }
+
+    #[test]
+    fn structured_flag_is_set_only_for_osc_or_agent_report_status() {
+        let lines = vec![
+            "Claude Code v1.0".to_string(),
+            "Allow once? [y/n]".to_string(),
+        ];
+        let guessed = detect_pane_agent(&lines, None, 1420, 1000, None).unwrap();
+        assert_eq!(guessed.status, AgentStatus::Ask);
+        assert!(!guessed.structured);
+
+        for status in [
+            AgentStatus::Running,
+            AgentStatus::Ask,
+            AgentStatus::Waiting,
+            AgentStatus::Done,
+        ] {
+            let osc = OscAgentState {
+                status,
+                message: None,
+                kind_hint: None,
+            };
+            let reported =
+                detect_pane_agent_with_osc(&lines, None, 1421, 1000, Some(&guessed), Some(&osc))
+                    .unwrap();
+            assert!(reported.structured, "{status:?}");
+
+            // 報告が解除され画面推測に戻ったら structured も外れる
+            let fallback = detect_pane_agent(&lines, None, 1422, 1500, Some(&reported)).unwrap();
+            assert!(!fallback.structured, "{status:?}");
+        }
+
+        // 画面推測だけの遷移（Running → 静止 → Ask, Running → プロンプト → Waiting）も structured ではない
+        let running = detect_pane_agent(
+            &["Claude Code v1.0".to_string(), "⠋ Thinking...".to_string()],
+            None,
+            1430,
+            1000,
+            None,
+        )
+        .unwrap();
+        assert!(!running.structured);
+        let stalled = vec!["Claude Code v1.0".to_string(), "output".to_string()];
+        let s1 = detect_pane_agent(&stalled, None, 1431, 1100, Some(&running)).unwrap();
+        let stalled_ask = detect_pane_agent(&stalled, None, 1431, 9000, Some(&s1)).unwrap();
+        assert_eq!(stalled_ask.status, AgentStatus::Ask);
+        assert!(!stalled_ask.structured);
+        let prompt = vec![
+            "Claude Code v1.0".to_string(),
+            "────────".to_string(),
+            "❯ ".to_string(),
+        ];
+        let waiting = detect_pane_agent(&prompt, None, 1432, 9500, Some(&running)).unwrap();
+        assert_eq!(waiting.status, AgentStatus::Waiting);
+        assert!(!waiting.structured);
     }
 
     #[test]

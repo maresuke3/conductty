@@ -596,8 +596,6 @@ struct App {
     last_sound_at: Option<std::time::Instant>,
     /// ペインごとに最後に出したエージェント通知の種類と時刻（状態が揺れても同じ通知を連発しない）
     agent_notified_at: HashMap<(PaneId, AgentNotice), std::time::Instant>,
-    /// ペインごとにユーザーが最後にキー入力を送った時刻（入力直後の誤鳴動を防ぐ）
-    last_user_input_at: HashMap<PaneId, std::time::Instant>,
     /// タスク完了後にまだ人間がフォーカスを当てていないペイン（フォーカスするまで DONE を維持）
     agent_unseen_done: std::collections::HashSet<PaneId>,
     clipboard: Option<arboard::Clipboard>,
@@ -3217,7 +3215,6 @@ impl App {
         self.panes.remove(&pane_id);
         self.agent_states.remove(&pane_id);
         self.last_agent_grid_gen.remove(&pane_id);
-        self.last_user_input_at.remove(&pane_id);
         self.agent_unseen_done.remove(&pane_id);
         self.agent_notified_at.retain(|(pid, _), _| *pid != pane_id);
         self.mux_last_sizes.remove(&pane_id);
@@ -3326,56 +3323,48 @@ impl App {
                         snap.agent_status.as_ref(),
                     ) {
                         let notice = agent_notice(prev.map(|p| p.status), detected.status);
-                        let became_ask = notice == Some(AgentNotice::Ask);
-                        let became_finished = notice == Some(AgentNotice::Done);
 
+                        // DONE バッジは画面推測でも付ける（バッジ表示の補助。音・通知は agent_alert で構造化シグナル限定）
                         if watching
                             || matches!(detected.status, AgentStatus::Running | AgentStatus::Ask)
                         {
                             self.agent_unseen_done.remove(&pane_id);
-                        } else if became_finished {
+                        } else if notice == Some(AgentNotice::Done) {
                             self.agent_unseen_done.insert(pane_id);
                         }
                         if self.agent_unseen_done.contains(&pane_id) {
                             detected.status = AgentStatus::Done;
                         }
 
-                        let just_interacted = watching
-                            && self.last_user_input_at.get(&pane_id).is_some_and(|t| {
-                                t.elapsed() < std::time::Duration::from_millis(1500)
-                            });
-                        if (became_ask && !just_interacted) || (!watching && became_finished) {
-                            should_ring = true;
-                        }
-                        if !watching && (became_ask || became_finished) {
-                            if self.config.features.bell {
-                                self.bell_pending.insert(pane_id);
-                            }
-                            request_attention = true;
-                        }
-                        // OS 通知は見えていないペイン（裏のタブ・ワークスペース）か、ウィンドウを見ていないときだけ
-                        let in_view =
-                            self.window_focused && ws_idx == active_ws && tab_idx == ws.active_tab;
                         if watching {
                             // 見に来たら抑止を解き、次の Ask はすぐ知らせる
                             self.agent_notified_at.retain(|(pid, _), _| *pid != pane_id);
                         }
                         let now = std::time::Instant::now();
-                        if let Some(kind) = notice
-                            && !in_view
-                            && agent_notice_due(
-                                self.agent_notified_at.get(&(pane_id, kind)).copied(),
-                                now,
-                            )
+                        let last =
+                            notice.and_then(|k| self.agent_notified_at.get(&(pane_id, k)).copied());
+                        if let Some(kind) =
+                            agent_alert(notice, detected.structured, watching, last, now)
                         {
                             self.agent_notified_at.insert((pane_id, kind), now);
-                            let title = format!("{} - {kind:?}", detected.kind.label());
-                            let body = if detected.summary.is_empty() {
-                                ws.name.clone()
-                            } else {
-                                format!("{}: {}", ws.name, detected.summary)
-                            };
-                            notify_msgs.push((pane_id, title, body));
+                            should_ring = true;
+                            request_attention = true;
+                            if self.config.features.bell {
+                                self.bell_pending.insert(pane_id);
+                            }
+                            // OS 通知は見えていないペイン（裏のタブ・ワークスペース）か、ウィンドウを見ていないときだけ
+                            let in_view = self.window_focused
+                                && ws_idx == active_ws
+                                && tab_idx == ws.active_tab;
+                            if !in_view {
+                                let title = format!("{} - {kind:?}", detected.kind.label());
+                                let body = if detected.summary.is_empty() {
+                                    ws.name.clone()
+                                } else {
+                                    format!("{}: {}", ws.name, detected.summary)
+                                };
+                                notify_msgs.push((pane_id, title, body));
+                            }
                         }
                         next_states.insert(pane_id, detected);
                     } else {
@@ -5749,8 +5738,6 @@ impl ApplicationHandler<UserEvent> for App {
                             self.keys_sent_to_pty.insert(event.physical_key);
                             self.suppress_next_ime_commit = false;
                             let focused = target_pane;
-                            self.last_user_input_at
-                                .insert(focused, std::time::Instant::now());
                             if let Some(pane) = self.overlay_runtime_mut(focused) {
                                 if let Ok(mut g) = pane.grid.lock() {
                                     g.reset_scroll();
@@ -10726,6 +10713,18 @@ fn agent_notice_due(last: Option<std::time::Instant>, now: std::time::Instant) -
     last.is_none_or(|t| now.duration_since(t) >= AGENT_NOTICE_COOLDOWN)
 }
 
+/// ベル音・注意喚起・OS 通知を出す遷移を返す。構造化シグナル（OSC 7501 / agent-report）由来で、
+/// 見ていないペインの、クールダウン明けの遷移だけ（画面推測の誤発火と Ask ↔ Running の連続鳴動を防ぐ）
+fn agent_alert(
+    notice: Option<AgentNotice>,
+    structured: bool,
+    watching: bool,
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<AgentNotice> {
+    notice.filter(|_| structured && !watching && agent_notice_due(last, now))
+}
+
 /// コマンドパレットで選んだときにすること
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PaletteCommand {
@@ -12818,7 +12817,6 @@ fn main() {
         last_notification_at: HashMap::new(),
         agent_notified_at: HashMap::new(),
         last_sound_at: None,
-        last_user_input_at: HashMap::new(),
         agent_unseen_done: std::collections::HashSet::new(),
         clipboard: arboard::Clipboard::new().ok(),
         browser: None,
@@ -12996,6 +12994,54 @@ mod tests {
     }
 
     #[test]
+    fn agent_alert_ignores_screen_guessed_transitions() {
+        let now = std::time::Instant::now();
+        for notice in [AgentNotice::Ask, AgentNotice::Done] {
+            // 画面推測のみ（structured == false）の Running -> Ask / Waiting では通知もベルも出さない
+            assert_eq!(agent_alert(Some(notice), false, false, None, now), None);
+            assert_eq!(
+                agent_alert(Some(notice), true, false, None, now),
+                Some(notice)
+            );
+        }
+        assert_eq!(agent_alert(None, true, false, None, now), None);
+    }
+
+    #[test]
+    fn agent_alert_never_rings_for_watched_pane_even_on_ask() {
+        let now = std::time::Instant::now();
+        assert_eq!(
+            agent_alert(Some(AgentNotice::Ask), true, true, None, now),
+            None
+        );
+        assert_eq!(
+            agent_alert(Some(AgentNotice::Done), true, true, None, now),
+            None
+        );
+    }
+
+    #[test]
+    fn agent_alert_applies_cooldown_to_bell_as_well() {
+        let t0 = std::time::Instant::now();
+        let ask = Some(AgentNotice::Ask);
+        assert_eq!(agent_alert(ask, true, false, None, t0), ask);
+        assert_eq!(
+            agent_alert(
+                ask,
+                true,
+                false,
+                Some(t0),
+                t0 + std::time::Duration::from_secs(1)
+            ),
+            None
+        );
+        assert_eq!(
+            agent_alert(ask, true, false, Some(t0), t0 + AGENT_NOTICE_COOLDOWN),
+            ask
+        );
+    }
+
+    #[test]
     fn tab_agent_badge_picks_most_urgent_status() {
         use AgentStatus::*;
         assert_eq!(tab_agent_badge([Running, Ask, Done].into_iter()), Some(Ask));
@@ -13016,6 +13062,7 @@ mod tests {
             summary: String::new(),
             last_hash: 1,
             last_changed_ms: 1000,
+            structured: false,
         };
         assert!(!agent_needs_time_rescan(Some(&st), 2000));
         assert!(agent_needs_time_rescan(Some(&st), 3500));
@@ -13034,6 +13081,7 @@ mod tests {
             summary: "❯ ".to_string(),
             last_hash: 42,
             last_changed_ms: 1000,
+            structured: false,
         };
 
         let still_unseen =
