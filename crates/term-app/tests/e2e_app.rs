@@ -4,8 +4,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use term_mux::{
-    AuthEnvelope, MAX_IPC_RESPONSE_BYTES, MUX_PROTOCOL_VERSION, MuxRequest, MuxResponse, SpawnKind,
-    read_bounded_line, read_or_create_ipc_token_at,
+    AgentInfo, AuthEnvelope, MAX_IPC_RESPONSE_BYTES, MUX_PROTOCOL_VERSION, MuxRequest, MuxResponse,
+    SpawnKind, read_bounded_line, read_or_create_ipc_token_at,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -149,7 +149,10 @@ impl E2eHarness {
             .env("CONDUCTTY_IPC_ADDR", &ipc_addr);
         if let Some(ref m_addr) = mux_addr {
             cmd.env("CONDUCTTY_MUX_ADDR", m_addr);
+        } else {
+            cmd.env_remove("CONDUCTTY_MUX_ADDR");
         }
+        cmd.env_remove("CONDUCTTY_PANE_ID");
         let child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -202,7 +205,10 @@ impl E2eHarness {
             .env("CONDUCTTY_IPC_ADDR", &new_ipc);
         if let Some(ref m_addr) = self.mux_addr {
             cmd.env("CONDUCTTY_MUX_ADDR", m_addr);
+        } else {
+            cmd.env_remove("CONDUCTTY_MUX_ADDR");
         }
+        cmd.env_remove("CONDUCTTY_PANE_ID");
         self.child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -258,6 +264,73 @@ fn expect_ok_or_state(resp: MuxResponse, ctx: &str) -> Result<(), String> {
         MuxResponse::Ok { .. } | MuxResponse::State { .. } => Ok(()),
         other => Err(format!("unexpected {ctx} response: {other:?}")),
     }
+}
+
+/// ダミーのエージェント（`bash` へのシンボリックリンク）を作る。argv[0] が `<dir>/<name>` になり、
+/// conductty のプロセスツリー検出からは本物の `agy` / `claude` と同じに見える
+#[cfg(unix)]
+fn fake_agent_bin(home: &Path, name: &str) -> Result<String, String> {
+    let dir = home.join("fake-agents");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let path = dir.join(name);
+    let _ = std::fs::remove_file(&path);
+    std::os::unix::fs::symlink("/bin/bash", &path)
+        .map_err(|e| format!("symlink {}: {e}", path.display()))?;
+    Ok(path.display().to_string())
+}
+
+#[cfg(not(unix))]
+fn fake_agent_bin(_home: &Path, _name: &str) -> Result<String, String> {
+    Err("fake agent binaries need unix symlinks".to_string())
+}
+
+fn pane_agent(app: &mut E2eHarness, pane: u64) -> Result<Option<AgentInfo>, String> {
+    match app.send_action(&MuxRequest::ListAgents)? {
+        MuxResponse::Agents { agents } => Ok(agents.into_iter().find(|a| a.pane_id == pane)),
+        other => Err(format!("unexpected ListAgents response: {other:?}")),
+    }
+}
+
+/// ペインのエージェント状態が `done` を満たすまで待つ（`done` の Err は即失敗）
+fn wait_pane_agent(
+    app: &mut E2eHarness,
+    pane: u64,
+    timeout: Duration,
+    done: impl Fn(Option<&AgentInfo>) -> Result<bool, String>,
+    what: &str,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let agent = pane_agent(app, pane)?;
+        if done(agent.as_ref())? {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for {what} on pane {pane}: {agent:?}"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// `duration` の間ずっとペインのエージェント状態が `ok` を満たすこと
+fn hold_pane_agent(
+    app: &mut E2eHarness,
+    pane: u64,
+    duration: Duration,
+    ok: impl Fn(Option<&AgentInfo>) -> bool,
+    what: &str,
+) -> Result<(), String> {
+    let until = Instant::now() + duration;
+    while Instant::now() < until {
+        let agent = pane_agent(app, pane)?;
+        if !ok(agent.as_ref()) {
+            return Err(format!("{what} (pane {pane}): {agent:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
 }
 
 fn run_e2e_suite(
@@ -615,98 +688,100 @@ fn run_e2e_suite(
     })();
     results.push(("長時間コマンド完了通知経路 (OSC 133;C/D)", case9));
 
-    // Case 11: AI Agent 状態検出 & タブ間フォーカス切替
+    // Case 11: AI Agent 検出（プロセスツリー・構造化シグナル）& タブ間フォーカス切替
     println!(
-        "[e2e:{mode_label}] [11/15] verifying real AI Agent detection (ListAgents) & cross-tab FocusPane..."
+        "[e2e:{mode_label}] [11/15] verifying process-based AI Agent detection (ListAgents) & cross-tab FocusPane..."
     );
     let case11 = (|| -> Result<(), String> {
+        let agy = fake_agent_bin(&app.temp_home, "agy")?;
+
+        // 1. 画面にエージェントらしい文言を出すだけ（エージェントのプロセス無し）では検出しない
         let r = app.send_action(&MuxRequest::SendKeys {
             pane_id: Some(initial_pane),
-            text: "printf 'Claude Code v1.0\\nAllow once? [y/n]\\n'; sleep 0.6\r".to_string(),
+            text:
+                "printf 'Claude Code v1.0\\nshift+tab to cycle\\nAllow once? [y/n]\\n'; sleep 1.5\r"
+                    .to_string(),
             broadcast: false,
         })?;
-        expect_ok_or_state(r, "SendKeys agent prompt")?;
+        expect_ok_or_state(r, "SendKeys agent-like text")?;
+        hold_pane_agent(
+            app,
+            initial_pane,
+            Duration::from_millis(1200),
+            |a| a.is_none(),
+            "screen text alone must not be detected as an agent",
+        )?;
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match app.send_action(&MuxRequest::ListAgents)? {
-                MuxResponse::Agents { agents } => {
-                    if agents
-                        .iter()
-                        .any(|a| a.pane_id == initial_pane && a.status.eq_ignore_ascii_case("ask"))
-                    {
-                        break;
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(format!(
-                            "timed out waiting for Ask agent on pane {initial_pane}: {agents:?}"
-                        ));
-                    }
+        // 2. agy のプロセスが動けば、画面に Claude の文言があっても Antigravity。子プロセス (sleep) 実行中は RUN
+        let r = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: format!(
+                "'{agy}' -c 'printf \"Claude Code v1.0\\nshift+tab to cycle\\n\"; sleep 30; :'\r"
+            ),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r, "SendKeys fake agy")?;
+        wait_pane_agent(
+            app,
+            initial_pane,
+            Duration::from_secs(10),
+            |a| {
+                if a.is_some_and(|a| a.kind == "Claude Code") {
+                    return Err("agy process was misdetected as Claude Code".to_string());
                 }
-                other => return Err(format!("unexpected ListAgents response: {other:?}")),
-            }
-            std::thread::sleep(Duration::from_millis(150));
-        }
+                Ok(a.is_some_and(|a| {
+                    a.kind == "Antigravity" && a.status.eq_ignore_ascii_case("run")
+                }))
+            },
+            "Antigravity RUN",
+        )?;
 
-        // OSC 7501 (working) が画面の Ask 文言より優先して RUN になること
+        // 3. プロセスが終了したら、画面に文字が残っていても一覧から消える
+        let r = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: "\x03".to_string(),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r, "Ctrl+C fake agy")?;
+        wait_pane_agent(
+            app,
+            initial_pane,
+            Duration::from_secs(10),
+            |a| Ok(a.is_none()),
+            "agent removal after process exit",
+        )?;
+
+        // 4. OSC 7501 (構造化シグナル) はプロセスが無くても採用され、clear で消える
         let r_osc = app.send_action(&MuxRequest::SendKeys {
             pane_id: Some(initial_pane),
             text: "printf '\\033]7501;working;planning\\007'; sleep 0.6\r".to_string(),
             broadcast: false,
         })?;
         expect_ok_or_state(r_osc, "SendKeys OSC 7501 working")?;
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match app.send_action(&MuxRequest::ListAgents)? {
-                MuxResponse::Agents { agents } => {
-                    if agents.iter().any(|a| {
-                        a.pane_id == initial_pane
-                            && a.status.eq_ignore_ascii_case("run")
-                            && a.summary.contains("planning")
-                    }) {
-                        break;
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(format!(
-                            "timed out waiting for OSC 7501 RUN agent on pane {initial_pane}: {agents:?}"
-                        ));
-                    }
-                }
-                other => return Err(format!("unexpected ListAgents response: {other:?}")),
-            }
-            std::thread::sleep(Duration::from_millis(150));
-        }
-
-        // 完了メッセージ (✻ Brewed for 12s) + プロンプトに戻ったときに RUN に張り付かず WAIT/DONE へ遷移すること
-        let r_done = app.send_action(&MuxRequest::SendKeys {
+        wait_pane_agent(
+            app,
+            initial_pane,
+            Duration::from_secs(10),
+            |a| {
+                Ok(a.is_some_and(|a| {
+                    a.status.eq_ignore_ascii_case("run") && a.summary.contains("planning")
+                }))
+            },
+            "OSC 7501 RUN",
+        )?;
+        let r_clear = app.send_action(&MuxRequest::SendKeys {
             pane_id: Some(initial_pane),
-            text: "printf '\\033]7501;clear\\007Claude Code v1.0\\n✻ Brewed for 12s\\n────────\\n❯ \\n? for shortcuts\\n'; sleep 1.2\r".to_string(),
+            text: "printf '\\033]7501;clear\\007'\r".to_string(),
             broadcast: false,
         })?;
-        expect_ok_or_state(r_done, "SendKeys agent finished")?;
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match app.send_action(&MuxRequest::ListAgents)? {
-                MuxResponse::Agents { agents } => {
-                    if agents.iter().any(|a| {
-                        a.pane_id == initial_pane
-                            && (a.status.eq_ignore_ascii_case("wait")
-                                || a.status.eq_ignore_ascii_case("done"))
-                    }) {
-                        break;
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(format!(
-                            "timed out waiting for WAIT/DONE agent after completion on pane {initial_pane}: {agents:?}"
-                        ));
-                    }
-                }
-                other => return Err(format!("unexpected ListAgents response: {other:?}")),
-            }
-            std::thread::sleep(Duration::from_millis(150));
-        }
+        expect_ok_or_state(r_clear, "SendKeys OSC 7501 clear")?;
+        wait_pane_agent(
+            app,
+            initial_pane,
+            Duration::from_secs(10),
+            |a| Ok(a.is_none()),
+            "agent removal after OSC 7501 clear",
+        )?;
 
         if let Some(tab_pid) = tab_pane_opt {
             let r1 = app.send_action(&MuxRequest::FocusPane { pane_id: tab_pid })?;
@@ -730,75 +805,42 @@ fn run_e2e_suite(
             other => Err(format!("unexpected ListPanes response: {other:?}")),
         }
     })();
-    results.push(("AI Agent 状態検出 & タブ間フォーカス切替", case11));
+    results.push((
+        "AI Agent 検出 (プロセスツリー/OSC 7501) & タブ間フォーカス切替",
+        case11,
+    ));
 
-    // Case 11.5: AI Agent 入力中・フォーカス移動時の WAIT 維持 & 非視聴 RUN->DONE->WAIT 遷移
+    // Case 11.5: 静止したエージェントは WAIT（Ask らしい文言でも ASK にしない）& 非視聴 RUN->DONE->WAIT 遷移
     println!(
-        "[e2e:{mode_label}] [11.5/15] verifying AI Agent WAIT stability across input/focus changes and DONE->WAIT on refocus..."
+        "[e2e:{mode_label}] [11.5/15] verifying idle agent WAIT stability across focus changes and child-process RUN -> DONE -> WAIT..."
     );
     let case11_focus = (|| -> Result<(), String> {
-        let wait_for_status = |app: &mut E2eHarness,
-                               expected: &[&str],
-                               timeout: Duration|
-         -> Result<String, String> {
-            let deadline = Instant::now() + timeout;
-            loop {
-                match app.send_action(&MuxRequest::ListAgents)? {
-                    MuxResponse::Agents { agents } => {
-                        if let Some(found) = agents.iter().find(|a| a.pane_id == initial_pane)
-                            && expected
-                                .iter()
-                                .any(|s| found.status.eq_ignore_ascii_case(s))
-                        {
-                            return Ok(found.status.clone());
-                        }
-                        if Instant::now() >= deadline {
-                            return Err(format!(
-                                "timed out waiting for status {:?} on pane {initial_pane}: {agents:?}",
-                                expected
-                            ));
-                        }
-                    }
-                    other => return Err(format!("unexpected ListAgents response: {other:?}")),
-                }
-                std::thread::sleep(Duration::from_millis(150));
+        let claude = fake_agent_bin(&app.temp_home, "claude")?;
+        let status_is = |expected: &'static [&'static str]| {
+            move |a: Option<&term_mux::AgentInfo>| {
+                Ok(a.is_some_and(|a| expected.iter().any(|s| a.status.eq_ignore_ascii_case(s))))
             }
         };
 
-        // 前ケースの残存 TUI 表示をクリアしてクリーンなシェル状態から開始する
-        let r_reset = app.send_action(&MuxRequest::SendKeys {
-            pane_id: Some(initial_pane),
-            text: "printf '\\033[2J\\033[H'; echo __CASE11_5_READY__\r".to_string(),
-            broadcast: false,
-        })?;
-        expect_ok_or_state(r_reset, "SendKeys reset before case11_focus")?;
-        let reset_deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let MuxResponse::Captured { text, .. } =
-                app.send_action(&MuxRequest::CapturePane {
-                    pane_id: initial_pane,
-                })?
-                && text.contains("__CASE11_5_READY__")
-            {
-                let _ = app.send_action(&MuxRequest::ListAgents)?;
-                break;
-            }
-            if Instant::now() >= reset_deadline {
-                return Err("timed out waiting for __CASE11_5_READY__".to_string());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-
-        // 1. 上下水平線に挟まれたプロンプトで入力中・他ペイン/タブ/ワークスペース移動しても WAIT のまま維持されること
+        // 1. 子プロセス無しで入力待ちのエージェントは、Ask らしい文言を出していても WAIT（Hook が無ければ推測しない）
         let r_wait = app.send_action(&MuxRequest::SendKeys {
             pane_id: Some(initial_pane),
-            text: "sh -c 'printf \"\\033[2J\\033[HClaude Code v1.0\\n✻ Brewed for 12s\\n────────\\n❯ \\n────────\\n? for shortcuts\\n\"; sleep 0.6; printf \"\\033[4;1H❯ typing a message\\n\"; sleep 4.0'\r".to_string(),
+            text: format!(
+                "'{claude}' -c 'printf \"\\033[2J\\033[HClaude Code v1.0\\nDo you want to edit src/main.rs?\\n❯ 1. Yes\\n  2. No\\n? for shortcuts\\n\"; read x'\r"
+            ),
             broadcast: false,
         })?;
-        expect_ok_or_state(r_wait, "SendKeys boxed waiting prompt")?;
-        wait_for_status(app, &["wait"], Duration::from_secs(10))?;
+        expect_ok_or_state(r_wait, "SendKeys idle fake claude")?;
+        // バックグラウンド実行時は OS ウィンドウ非フォーカスの場合があるため WAIT/DONE いずれも許容
+        wait_pane_agent(
+            app,
+            initial_pane,
+            Duration::from_secs(10),
+            status_is(&["wait", "done"]),
+            "idle agent WAIT",
+        )?;
 
-        // 別ペイン・別タブ・別ワークスペースへ順番にフォーカスを移す
+        // 別ペイン・別タブ・別ワークスペースへ順番にフォーカスを移しても WAIT のまま
         if let Some(sp) = split_right_pane {
             let r = app.send_action(&MuxRequest::FocusPane { pane_id: sp })?;
             expect_ok_or_state(r, "FocusPane(split_right_pane)")?;
@@ -811,31 +853,20 @@ fn run_e2e_suite(
             kind: SpawnKind::NewWorkspace,
         })?;
         expect_ok_or_state(r_ws, "NewWorkspace for agent stability check")?;
-
-        // 2.5秒 (AGENT_RUNNING_GRACE) 以上経過しても RUN や DONE に誤遷移しないこと
-        let check_until = Instant::now() + Duration::from_millis(2900);
-        while Instant::now() < check_until {
-            match app.send_action(&MuxRequest::ListAgents)? {
-                MuxResponse::Agents { agents } => {
-                    if let Some(a) = agents.iter().find(|a| a.pane_id == initial_pane)
-                        && !a.status.eq_ignore_ascii_case("wait")
-                    {
-                        let _ = app.send_action(&MuxRequest::CloseWorkspace { idx: 1 });
-                        return Err(format!(
-                            "agent on pane {initial_pane} falsely transitioned to {} while typing/unfocused",
-                            a.status
-                        ));
-                    }
-                }
-                other => {
-                    let _ = app.send_action(&MuxRequest::CloseWorkspace { idx: 1 });
-                    return Err(format!("unexpected ListAgents response: {other:?}"));
-                }
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-
+        // 2.5秒 (AGENT_RUNNING_GRACE) 以上経過しても RUN / ASK に誤遷移しないこと
+        let held = hold_pane_agent(
+            app,
+            initial_pane,
+            Duration::from_millis(2900),
+            |a| {
+                a.is_some_and(|a| {
+                    a.status.eq_ignore_ascii_case("wait") || a.status.eq_ignore_ascii_case("done")
+                })
+            },
+            "idle agent must stay WAIT/DONE while unfocused",
+        );
         let r_close_ws = app.send_action(&MuxRequest::CloseWorkspace { idx: 1 })?;
+        held?;
         expect_ok_or_state(r_close_ws, "CloseWorkspace after stability check")?;
 
         let r_ctrl_c = app.send_action(&MuxRequest::SendKeys {
@@ -843,52 +874,72 @@ fn run_e2e_suite(
             text: "\x03".to_string(),
             broadcast: false,
         })?;
-        expect_ok_or_state(r_ctrl_c, "Ctrl+C waiting sleep")?;
-        std::thread::sleep(Duration::from_millis(150));
+        expect_ok_or_state(r_ctrl_c, "Ctrl+C idle fake claude")?;
+        wait_pane_agent(
+            app,
+            initial_pane,
+            Duration::from_secs(10),
+            |a| Ok(a.is_none()),
+            "agent removal after Ctrl+C",
+        )?;
 
-        // 2. 非視聴状態で本当に RUN -> 完了 したら DONE になり、フォーカスしたら WAIT に戻ること
+        // 2. 見ていないペインで、出力の無い子プロセス (sleep) が動く間は RUN、終わって静止したら DONE、見たら WAIT
         if let Some(tp) = tab_pane_opt {
             let r = app.send_action(&MuxRequest::FocusPane { pane_id: tp })?;
             expect_ok_or_state(r, "FocusPane(tab_pane) before RUN")?;
         }
-
         let r_run = app.send_action(&MuxRequest::SendKeys {
             pane_id: Some(initial_pane),
-            text: "sh -c 'printf \"\\033[2J\\033[HClaude Code v1.0\\n✻ Working on task…\\n────────\\n❯ \\n────────\\nesc to interrupt · ? for shortcuts\\n\"; sleep 0.6; printf \"\\033[2J\\033[HClaude Code v1.0\\nRunning cargo build...\\n> Note: markdown quote\\n\"; sleep 1.4; printf \"\\033[2J\\033[HClaude Code v1.0\\n✻ Working on task…\\n────────\\n❯ \\n────────\\nesc to interrupt · ? for shortcuts\\n\"; sleep 0.8; printf \"\\033[2J\\033[HClaude Code v1.0\\n✻ Brewed for 5s\\n────────\\n❯ \\n────────\\n? for shortcuts\\n\"; sleep 5.0'\r".to_string(),
+            text: format!(
+                "'{claude}' -c 'printf \"working on task\\n\"; sleep 5; :; printf \"finished\\n\"; read x'\r"
+            ),
             broadcast: false,
         })?;
-        expect_ok_or_state(r_run, "SendKeys running agent while unfocused")?;
-        wait_for_status(app, &["run"], Duration::from_secs(10))?;
-
-        // AGENT_RUNNING_GRACE 内のスピナー無し停滞・Markdown引用出力で誤って WAIT/DONE にならないこと
-        let run_check_until = Instant::now() + Duration::from_millis(1500);
-        while Instant::now() < run_check_until {
-            match app.send_action(&MuxRequest::ListAgents)? {
-                MuxResponse::Agents { agents } => {
-                    if let Some(a) = agents.iter().find(|a| a.pane_id == initial_pane)
-                        && !a.status.eq_ignore_ascii_case("run")
-                    {
-                        return Err(format!(
-                            "running agent on pane {initial_pane} falsely transitioned to {} during stalled output / markdown quote",
-                            a.status
-                        ));
-                    }
-                }
-                other => return Err(format!("unexpected ListAgents response: {other:?}")),
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
+        expect_ok_or_state(r_run, "SendKeys busy fake claude while unfocused")?;
+        wait_pane_agent(
+            app,
+            initial_pane,
+            Duration::from_secs(10),
+            status_is(&["run"]),
+            "busy agent RUN",
+        )?;
+        // 出力が止まって AGENT_RUNNING_GRACE を過ぎても、子プロセスがいる間は RUN のまま
+        hold_pane_agent(
+            app,
+            initial_pane,
+            Duration::from_millis(3500),
+            |a| a.is_some_and(|a| a.status.eq_ignore_ascii_case("run")),
+            "agent with running child process must stay RUN",
+        )?;
 
         if app.mux_addr.is_none() {
-            wait_for_status(app, &["done"], Duration::from_secs(10))?;
+            wait_pane_agent(
+                app,
+                initial_pane,
+                Duration::from_secs(10),
+                status_is(&["done"]),
+                "unwatched DONE",
+            )?;
             let r_focus = app.send_action(&MuxRequest::FocusPane {
                 pane_id: initial_pane,
             })?;
             expect_ok_or_state(r_focus, "FocusPane(initial_pane) to clear DONE")?;
             // バックグラウンド実行時は OS ウィンドウ非フォーカスの場合があるため WAIT/DONE いずれも許容
-            wait_for_status(app, &["wait", "done"], Duration::from_secs(5))?;
+            wait_pane_agent(
+                app,
+                initial_pane,
+                Duration::from_secs(5),
+                status_is(&["wait", "done"]),
+                "WAIT/DONE after refocus",
+            )?;
         } else {
-            wait_for_status(app, &["wait", "done"], Duration::from_secs(10))?;
+            wait_pane_agent(
+                app,
+                initial_pane,
+                Duration::from_secs(10),
+                status_is(&["wait", "done"]),
+                "WAIT/DONE after child exit",
+            )?;
             let r_focus = app.send_action(&MuxRequest::FocusPane {
                 pane_id: initial_pane,
             })?;
@@ -901,94 +952,18 @@ fn run_e2e_suite(
             broadcast: false,
         })?;
         expect_ok_or_state(r_ctrl_c3, "Ctrl+C cleanup")?;
-        std::thread::sleep(Duration::from_millis(150));
+        wait_pane_agent(
+            app,
+            initial_pane,
+            Duration::from_secs(10),
+            |a| Ok(a.is_none()),
+            "agent removal after cleanup",
+        )?;
         Ok(())
     })();
     results.push((
-        "AI Agent 入力中・フォーカス移動時の WAIT 維持 & DONE->WAIT 遷移",
+        "静止エージェントの WAIT 維持 & 子プロセス実行中 RUN -> DONE -> WAIT 遷移",
         case11_focus,
-    ));
-
-    // Case 11.6: 長い Diff + 下枠線/フッター付き Ask ダイアログ & 選択肢移動時の ASK 維持
-    println!(
-        "[e2e:{mode_label}] [11.6/15] verifying Ask detection with bottom rule/footer, long diff, and selection change..."
-    );
-    let case11_ask = (|| -> Result<(), String> {
-        let wait_for_status = |app: &mut E2eHarness,
-                               expected: &[&str],
-                               timeout: Duration|
-         -> Result<String, String> {
-            let deadline = Instant::now() + timeout;
-            loop {
-                match app.send_action(&MuxRequest::ListAgents)? {
-                    MuxResponse::Agents { agents } => {
-                        if let Some(found) = agents.iter().find(|a| a.pane_id == initial_pane)
-                            && expected
-                                .iter()
-                                .any(|s| found.status.eq_ignore_ascii_case(s))
-                        {
-                            return Ok(found.status.clone());
-                        }
-                        if Instant::now() >= deadline {
-                            return Err(format!(
-                                "timed out waiting for status {:?} on pane {initial_pane}: {agents:?}",
-                                expected
-                            ));
-                        }
-                    }
-                    other => return Err(format!("unexpected ListAgents response: {other:?}")),
-                }
-                std::thread::sleep(Duration::from_millis(150));
-            }
-        };
-
-        // 1. 下枠線・フッター付き Ask ダイアログ（上部にスピナー残存・長い Diff 付き）が RUN にならず ASK になること
-        let mut diff_lines = String::new();
-        for i in 1..=16 {
-            diff_lines.push_str(&format!("+    let step_{i} = {i};\\n"));
-        }
-        let ask_cmd = format!(
-            "sh -c 'printf \"\\033[2J\\033[HClaude Code v1.0\\n✻ Planning edit…\\n────────\\nDo you want to edit src/main.rs?\\n{diff_lines}❯ 1. Yes\\n  2. Yes, allow all edits during this session\\n  3. No\\n────────\\nEsc to cancel · ? for shortcuts\\n\"; sleep 0.8; printf \"\\033[2J\\033[HClaude Code v1.0\\n────────\\nDo you want to edit src/main.rs?\\n  1. Yes\\n❯ 2. Yes, allow all edits during this session\\n  3. No\\n────────\\nEsc to cancel · ? for shortcuts\\n\"; sleep 3.0'\r"
-        );
-        let r_ask = app.send_action(&MuxRequest::SendKeys {
-            pane_id: Some(initial_pane),
-            text: ask_cmd,
-            broadcast: false,
-        })?;
-        expect_ok_or_state(r_ask, "SendKeys Ask dialog with diff and footer")?;
-        wait_for_status(app, &["ask"], Duration::from_secs(10))?;
-
-        // 選択肢移動でハッシュが変わっても RUN に戻らず ASK を維持すること
-        let check_until = Instant::now() + Duration::from_millis(1800);
-        while Instant::now() < check_until {
-            match app.send_action(&MuxRequest::ListAgents)? {
-                MuxResponse::Agents { agents } => {
-                    if let Some(a) = agents.iter().find(|a| a.pane_id == initial_pane)
-                        && !a.status.eq_ignore_ascii_case("ask")
-                    {
-                        return Err(format!(
-                            "Ask dialog on pane {initial_pane} falsely transitioned to {}",
-                            a.status
-                        ));
-                    }
-                }
-                other => return Err(format!("unexpected ListAgents response: {other:?}")),
-            }
-            std::thread::sleep(Duration::from_millis(150));
-        }
-
-        let r_ctrl_c = app.send_action(&MuxRequest::SendKeys {
-            pane_id: Some(initial_pane),
-            text: "\x03".to_string(),
-            broadcast: false,
-        })?;
-        expect_ok_or_state(r_ctrl_c, "Ctrl+C Ask dialog")?;
-        std::thread::sleep(Duration::from_millis(150));
-        Ok(())
-    })();
-    results.push((
-        "Ask ダイアログ検出 (下枠線/長Diff/選択肢移動維持)",
-        case11_ask,
     ));
 
     // 指定ペインの AI Agent 状態が expected のいずれかになるまで待つ。forbidden に入ったら失敗
@@ -1104,48 +1079,6 @@ fn run_e2e_suite(
         case_report,
     ));
 
-    // Case 11.8: キーワードを一切含まない未知の承認 UI で出力が止まったら汎用 ASK になる（WAIT/DONE を経由しない）
-    println!(
-        "[e2e:{mode_label}] [11.8/15] verifying generic ASK for keyword-free approval UI after output stops..."
-    );
-    let case_generic_ask = (|| -> Result<(), String> {
-        let r = app.send_action(&MuxRequest::SendKeys {
-            pane_id: Some(initial_pane),
-            // 承認 UI 静止 -> 経過時間だけ変わる再描画（スピナー無し） -> 枠線内の枠なし `> hello` 入力欄
-            text: "sh -c 'printf \"\\033[2J\\033[HAntigravity CLI\\n⠋ Working on task...\\n\"; sleep 0.8; printf \"\\033[2J\\033[HAntigravity CLI\\nbash の実行には承認が必要です\\n  ▸ 許可する\\n    拒否する\\n\"; sleep 6; printf \"\\033[2J\\033[HAntigravity CLI\\nbash の実行には承認が必要です (6s)\\n  ▸ 許可する\\n    拒否する\\n\"; sleep 2; printf \"\\033[2J\\033[HAntigravity CLI\\n────────\\n> hello\\n────────\\n? for shortcuts\\n\"; sleep 10'\r".to_string(),
-            broadcast: false,
-        })?;
-        expect_ok_or_state(r, "SendKeys keyword-free approval UI")?;
-        wait_agent_status(app, initial_pane, &["run"], &[], Duration::from_secs(10))?;
-        wait_agent_status(
-            app,
-            initial_pane,
-            &["ask"],
-            &["wait", "done"],
-            Duration::from_secs(8),
-        )?;
-        // 画面が変わっただけ（実行中表示なし）では RUN に戻らず、入力欄の `> hello` で WAIT になること
-        wait_agent_status(
-            app,
-            initial_pane,
-            &["wait", "done"],
-            &["run"],
-            Duration::from_secs(12),
-        )?;
-        let r = app.send_action(&MuxRequest::SendKeys {
-            pane_id: Some(initial_pane),
-            text: "\x03".to_string(),
-            broadcast: false,
-        })?;
-        expect_ok_or_state(r, "Ctrl+C keyword-free approval UI")?;
-        std::thread::sleep(Duration::from_millis(300));
-        Ok(())
-    })();
-    results.push((
-        "未知の承認 UI 静止で汎用 ASK・再描画で RUN に戻らず `>` 入力欄で WAIT",
-        case_generic_ask,
-    ));
-
     // Case 12: Kitty インライン画像プロトコル送信 & 生存確認
     println!("[e2e:{mode_label}] [12/15] verifying Kitty inline image sequence handling...");
     let case12 = (|| -> Result<(), String> {
@@ -1196,7 +1129,10 @@ fn run_e2e_suite(
                 .env("CONDUCTTY_IPC_ADDR", &app.ipc_addr);
             if let Some(ref m_addr) = app.mux_addr {
                 cmd.env("CONDUCTTY_MUX_ADDR", m_addr);
+            } else {
+                cmd.env_remove("CONDUCTTY_MUX_ADDR");
             }
+            cmd.env_remove("CONDUCTTY_PANE_ID");
             let out = cmd
                 .output()
                 .map_err(|e| format!("cli {:?} failed: {e}", subargs))?;

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use term_core::agent::{PaneAgentState, detect_pane_agent_with_osc, snapshot_visible_lines};
+use term_core::agent::{PaneAgentState, detect_pane_agent, snapshot_visible_lines};
 use term_core::config::{AppConfig, ResolvedTheme, find_theme};
 use term_core::grid::{GridSnapshot, TerminalGrid};
 use term_core::layout::{PaneId, WorkspaceManager};
@@ -91,6 +91,7 @@ impl ServerState {
         let rx = std::mem::replace(&mut pty.output_rx, dummy_rx);
         let mut grid = TerminalGrid::new(cols, rows);
         grid.set_theme(&self.theme);
+        grid.shell_pid = pty.pid();
         let grid = Arc::new(Mutex::new(grid));
         let grid_clone = Arc::clone(&grid);
         let notify = Arc::clone(&self.notify);
@@ -272,6 +273,10 @@ impl ServerState {
                 let now_ms = self.started_at.elapsed().as_millis() as u64;
                 let mut next_states = HashMap::new();
                 let mut agents = Vec::new();
+                // 全ペイン共通で 1 回だけプロセスツリーを取る
+                let shell_pids: Vec<u32> =
+                    self.panes.values().filter_map(|p| p.pty.pid()).collect();
+                let procs = term_core::proc::scan_descendants(&shell_pids);
                 for ws in &self.manager.workspaces {
                     for (t_idx, tab) in ws.tabs.iter().enumerate() {
                         for pid in tab.all_panes() {
@@ -284,13 +289,14 @@ impl ServerState {
                             let snap = g.snapshot();
                             let (lines, hash) = snapshot_visible_lines(&snap);
                             let prev = self.agent_states.get(&pid);
-                            if let Some(st) = detect_pane_agent_with_osc(
-                                &lines,
-                                snap.title.as_deref(),
+                            if let Some(st) = detect_pane_agent(
+                                &procs,
+                                snap.shell_pid,
+                                snap.agent_status.as_ref(),
                                 hash,
+                                lines.last().map(String::as_str),
                                 now_ms,
                                 prev,
-                                snap.agent_status.as_ref(),
                             ) {
                                 agents.push(AgentInfo {
                                     pane_id: pid,

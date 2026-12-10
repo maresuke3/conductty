@@ -3663,11 +3663,13 @@ version = "0.7.2"
 dependencies = [
  "base64 0.22.1",
  "image",
+ "libc",
  "portable-pty",
  "serde",
  "thiserror 2.0.21",
  "toml",
  "vte",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
