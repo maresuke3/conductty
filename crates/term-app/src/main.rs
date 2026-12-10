@@ -4963,12 +4963,10 @@ impl ApplicationHandler<UserEvent> for App {
                 .right_drawer_panes
                 .iter()
                 .any(|p| p.input_action.is_some());
-        let mut egui_consumed = false;
         if let (Some(window), Some(egui_state)) = (&self.window, &mut self.egui_state)
             && should_forward_event_to_egui(is_text_editing, &event)
         {
             let response = egui_state.on_window_event(window, &event);
-            egui_consumed = response.consumed;
             // egui_winit は RedrawRequested 自体にも repaint: true を返すため、ここで再要求すると
             // 描画ごとに次の描画が積まれ無限ループになる (表示中は 60fps、最小化中はビジーループ)
             if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
@@ -5059,7 +5057,12 @@ impl ApplicationHandler<UserEvent> for App {
                         self.floating_browser_bounds_for_window().0,
                         self.cursor_pos,
                     );
-                if should_block_terminal_mouse(egui_consumed, in_floating_browser, self.selecting) {
+                let modal_open = self.palette_open
+                    || self.go_to_open
+                    || self.keybind_hints_open
+                    || self.floating_plugin_idx.is_some()
+                    || self.rename_modal.is_some();
+                if should_block_terminal_mouse(in_floating_browser, modal_open, self.selecting) {
                     return;
                 }
                 if state == ElementState::Pressed
@@ -12864,12 +12867,13 @@ fn rect_contains_pos(rect: CoreRect, pos: Pos2) -> bool {
         && pos.y <= rect.y + rect.height
 }
 
+/// egui の `consumed` は全画面 CentralPanel のせいで常に true になるため判定に使わない
 fn should_block_terminal_mouse(
-    egui_consumed: bool,
     in_floating_browser: bool,
+    modal_open: bool,
     selecting: bool,
 ) -> bool {
-    !selecting && (egui_consumed || in_floating_browser)
+    !selecting && (in_floating_browser || modal_open)
 }
 
 const AGENT_SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
@@ -13773,12 +13777,16 @@ mod tests {
     }
 
     #[test]
-    fn click_through_guard_blocks_when_egui_consumed_or_inside_floating_browser() {
+    fn click_through_guard_blocks_only_inside_floating_browser_or_modal() {
+        // 通常状態（全画面 CentralPanel で egui が consumed を返しても）クリック・選択・リンクを通す
+        assert!(!should_block_terminal_mouse(false, false, false));
         assert!(should_block_terminal_mouse(true, false, false));
         assert!(should_block_terminal_mouse(false, true, false));
         assert!(should_block_terminal_mouse(true, true, false));
-        assert!(!should_block_terminal_mouse(false, false, false));
         // ドラッグ選択中のリリースは終端処理を許可
+        assert!(!should_block_terminal_mouse(false, false, true));
+        assert!(!should_block_terminal_mouse(true, false, true));
+        assert!(!should_block_terminal_mouse(false, true, true));
         assert!(!should_block_terminal_mouse(true, true, true));
 
         let rect = CoreRect {
