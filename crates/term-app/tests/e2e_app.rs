@@ -1111,7 +1111,8 @@ fn run_e2e_suite(
     let case_generic_ask = (|| -> Result<(), String> {
         let r = app.send_action(&MuxRequest::SendKeys {
             pane_id: Some(initial_pane),
-            text: "sh -c 'printf \"\\033[2J\\033[HAntigravity CLI\\n⠋ Working on task...\\n\"; sleep 0.8; printf \"\\033[2J\\033[HAntigravity CLI\\nbash の実行には承認が必要です\\n  ▸ 許可する\\n    拒否する\\n\"; sleep 10'\r".to_string(),
+            // 承認 UI 静止 -> 経過時間だけ変わる再描画（スピナー無し） -> 枠線内の枠なし `> hello` 入力欄
+            text: "sh -c 'printf \"\\033[2J\\033[HAntigravity CLI\\n⠋ Working on task...\\n\"; sleep 0.8; printf \"\\033[2J\\033[HAntigravity CLI\\nbash の実行には承認が必要です\\n  ▸ 許可する\\n    拒否する\\n\"; sleep 6; printf \"\\033[2J\\033[HAntigravity CLI\\nbash の実行には承認が必要です (6s)\\n  ▸ 許可する\\n    拒否する\\n\"; sleep 2; printf \"\\033[2J\\033[HAntigravity CLI\\n────────\\n> hello\\n────────\\n? for shortcuts\\n\"; sleep 10'\r".to_string(),
             broadcast: false,
         })?;
         expect_ok_or_state(r, "SendKeys keyword-free approval UI")?;
@@ -1123,6 +1124,14 @@ fn run_e2e_suite(
             &["wait", "done"],
             Duration::from_secs(8),
         )?;
+        // 画面が変わっただけ（実行中表示なし）では RUN に戻らず、入力欄の `> hello` で WAIT になること
+        wait_agent_status(
+            app,
+            initial_pane,
+            &["wait", "done"],
+            &["run"],
+            Duration::from_secs(12),
+        )?;
         let r = app.send_action(&MuxRequest::SendKeys {
             pane_id: Some(initial_pane),
             text: "\x03".to_string(),
@@ -1133,7 +1142,7 @@ fn run_e2e_suite(
         Ok(())
     })();
     results.push((
-        "未知の承認 UI（キーワードなし）静止で汎用 ASK",
+        "未知の承認 UI 静止で汎用 ASK・再描画で RUN に戻らず `>` 入力欄で WAIT",
         case_generic_ask,
     ));
 
