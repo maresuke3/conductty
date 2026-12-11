@@ -810,9 +810,9 @@ fn run_e2e_suite(
         case11,
     ));
 
-    // Case 11.5: 静止したエージェントは WAIT（Ask らしい文言でも ASK にしない）& 非視聴 RUN->DONE->WAIT 遷移
+    // Case 11.5: 静止したエージェントは WAIT（Ask らしい文言でも ASK にしない）& 非視聴・非構造化 RUN->WAIT 遷移（DONE にしない）
     println!(
-        "[e2e:{mode_label}] [11.5/15] verifying idle agent WAIT stability across focus changes and child-process RUN -> DONE -> WAIT..."
+        "[e2e:{mode_label}] [11.5/15] verifying idle agent WAIT stability across focus changes and unstructured child-process RUN -> WAIT (never DONE)..."
     );
     let case11_focus = (|| -> Result<(), String> {
         let claude = fake_agent_bin(&app.temp_home, "claude")?;
@@ -831,12 +831,12 @@ fn run_e2e_suite(
             broadcast: false,
         })?;
         expect_ok_or_state(r_wait, "SendKeys idle fake claude")?;
-        // バックグラウンド実行時は OS ウィンドウ非フォーカスの場合があるため WAIT/DONE いずれも許容
+        // 非構造化（プロセス・出力のみ）なのでフォーカスの有無にかかわらず DONE にはならない
         wait_pane_agent(
             app,
             initial_pane,
             Duration::from_secs(10),
-            status_is(&["wait", "done"]),
+            status_is(&["wait"]),
             "idle agent WAIT",
         )?;
 
@@ -858,12 +858,8 @@ fn run_e2e_suite(
             app,
             initial_pane,
             Duration::from_millis(2900),
-            |a| {
-                a.is_some_and(|a| {
-                    a.status.eq_ignore_ascii_case("wait") || a.status.eq_ignore_ascii_case("done")
-                })
-            },
-            "idle agent must stay WAIT/DONE while unfocused",
+            |a| a.is_some_and(|a| a.status.eq_ignore_ascii_case("wait")),
+            "idle agent must stay WAIT while unfocused",
         );
         let r_close_ws = app.send_action(&MuxRequest::CloseWorkspace { idx: 1 })?;
         held?;
@@ -883,7 +879,7 @@ fn run_e2e_suite(
             "agent removal after Ctrl+C",
         )?;
 
-        // 2. 見ていないペインで、出力の無い子プロセス (sleep) が動く間は RUN、終わって静止したら DONE、見たら WAIT
+        // 2. 見ていないペインで、出力の無い子プロセス (sleep) が動く間は RUN、終わって静止したら WAIT（構造化シグナル無しなので DONE にしない）
         if let Some(tp) = tab_pane_opt {
             let r = app.send_action(&MuxRequest::FocusPane { pane_id: tp })?;
             expect_ok_or_state(r, "FocusPane(tab_pane) before RUN")?;
@@ -912,39 +908,25 @@ fn run_e2e_suite(
             "agent with running child process must stay RUN",
         )?;
 
-        if app.mux_addr.is_none() {
-            wait_pane_agent(
-                app,
-                initial_pane,
-                Duration::from_secs(10),
-                status_is(&["done"]),
-                "unwatched DONE",
-            )?;
-            let r_focus = app.send_action(&MuxRequest::FocusPane {
-                pane_id: initial_pane,
-            })?;
-            expect_ok_or_state(r_focus, "FocusPane(initial_pane) to clear DONE")?;
-            // バックグラウンド実行時は OS ウィンドウ非フォーカスの場合があるため WAIT/DONE いずれも許容
-            wait_pane_agent(
-                app,
-                initial_pane,
-                Duration::from_secs(5),
-                status_is(&["wait", "done"]),
-                "WAIT/DONE after refocus",
-            )?;
-        } else {
-            wait_pane_agent(
-                app,
-                initial_pane,
-                Duration::from_secs(10),
-                status_is(&["wait", "done"]),
-                "WAIT/DONE after child exit",
-            )?;
-            let r_focus = app.send_action(&MuxRequest::FocusPane {
-                pane_id: initial_pane,
-            })?;
-            expect_ok_or_state(r_focus, "FocusPane(initial_pane) in mux")?;
-        }
+        // 構造化シグナル（Hooks / agent-report / OSC 7501）が無いので、見ていなくても DONE にせず WAIT
+        wait_pane_agent(
+            app,
+            initial_pane,
+            Duration::from_secs(10),
+            status_is(&["wait"]),
+            "unwatched unstructured agent WAIT after child exit",
+        )?;
+        hold_pane_agent(
+            app,
+            initial_pane,
+            Duration::from_millis(1500),
+            |a| a.is_some_and(|a| a.status.eq_ignore_ascii_case("wait")),
+            "unstructured agent must not turn DONE while unwatched",
+        )?;
+        let r_focus = app.send_action(&MuxRequest::FocusPane {
+            pane_id: initial_pane,
+        })?;
+        expect_ok_or_state(r_focus, "FocusPane(initial_pane) after child exit")?;
 
         let r_ctrl_c3 = app.send_action(&MuxRequest::SendKeys {
             pane_id: Some(initial_pane),
@@ -962,7 +944,7 @@ fn run_e2e_suite(
         Ok(())
     })();
     results.push((
-        "静止エージェントの WAIT 維持 & 子プロセス実行中 RUN -> DONE -> WAIT 遷移",
+        "静止エージェントの WAIT 維持 & 非構造化の子プロセス実行中 RUN -> WAIT 遷移（DONE にしない）",
         case11_focus,
     ));
 

@@ -365,6 +365,21 @@ mod tests {
     }
 
     #[test]
+    fn egui_drag_selection_joins_soft_wrapped_line() {
+        let mut h = GuiHarness::new();
+        // 40 列のペインで 3 行目から 2 行に折り返す長いコマンド
+        let cmd = "curl -fsSL https://example.com/install.sh?version=1.2.3 | sh";
+        h.grid_b.feed_bytes(format!("\r\n{cmd}").as_bytes());
+        h.press(h.cell_center(PANE_B, 0, 2));
+        h.move_to(h.cell_center(PANE_B, 10, 3));
+        h.move_to(h.cell_center(PANE_B, 39, 3));
+        let Some(SelectionRelease::Finished((_, a, b))) = h.release(h.last_pos) else {
+            panic!("drag over wrapped line should finish a selection");
+        };
+        assert_eq!(h.grid_b.extract_text(a, b), cmd);
+    }
+
+    #[test]
     fn egui_click_inside_floating_browser_is_blocked() {
         let mut h = GuiHarness::new();
         let target = h.cell_center(PANE_B, 3, 1);
