@@ -31,7 +31,8 @@ pub fn mux_server_addr() -> String {
 /// 3: セルの色を番号・既定色のまま送るようにした
 /// 4: PollUpdates / Delta による差分ロングポーリングを追加
 /// 5: GridSnapshot にシェルの PID を追加（プロセスツリーによるエージェント検出）
-pub const MUX_PROTOCOL_VERSION: u32 = 5;
+/// 6: GridSnapshot に行ごとの自動折り返し (row_wrapped) を追加（選択コピーで改行を入れない）
+pub const MUX_PROTOCOL_VERSION: u32 = 6;
 pub const MAX_IPC_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_IPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -455,6 +456,16 @@ mod tests {
         let decoded: GridSnapshot = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.color_overrides, snap.color_overrides);
         assert_eq!(decoded.cells, snap.cells);
+    }
+
+    #[test]
+    fn grid_snapshot_soft_wrap_round_trips_through_json() {
+        let mut grid = term_core::grid::TerminalGrid::new(5, 3);
+        grid.feed_bytes(b"abcdefg");
+        let json = serde_json::to_string(&grid.snapshot()).unwrap();
+        let decoded: GridSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.row_wrapped, vec![true, false, false]);
+        assert_eq!(decoded.extract_text((0, 0), (1, 1)), "abcdefg");
     }
 
     #[test]

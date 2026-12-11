@@ -117,10 +117,11 @@ impl AgentAlerts {
     ) -> Option<AgentNotice> {
         let notice = agent_notice(prev, detected.status);
 
-        // DONE バッジはプロセス・出力変化からの判定でも付ける（バッジ表示の補助。音・通知は agent_alert で構造化シグナル限定）
+        // DONE バッジは構造化シグナル（Hooks / agent-report / OSC 7501）由来の完了だけ。
+        // プロセス・出力変化からの Running -> Waiting は「出力が止まった」だけで完了とは限らないので WAIT のまま
         if view.watching || matches!(detected.status, AgentStatus::Running | AgentStatus::Ask) {
             unseen_done.remove(&pane_id);
-        } else if notice == Some(AgentNotice::Done) {
+        } else if detected.structured && notice == Some(AgentNotice::Done) {
             unseen_done.insert(pane_id);
         }
         if unseen_done.contains(&pane_id) {
@@ -366,8 +367,68 @@ mod tests {
 
         h.now_ms += term_core::agent::AGENT_RUNNING_GRACE.as_millis() as u64 + 1;
         let fx = h.scan();
-        assert_eq!(h.status(), Some((AgentStatus::Done, false)), "バッジは付く");
+        assert_eq!(
+            h.status(),
+            Some((AgentStatus::Waiting, false)),
+            "非構造化の Running -> Waiting は DONE に書き換えない"
+        );
+        assert!(h.unseen_done.is_empty(), "DONE バッジも付けない");
         assert_eq!(fx, AgentAlertEffects::default(), "音・通知は出さない");
+
+        // 次の走査でも WAIT のまま（後から DONE に化けない）
+        h.now_ms += 1000;
+        h.scan();
+        assert_eq!(h.status(), Some((AgentStatus::Waiting, false)));
+        assert!(h.unseen_done.is_empty());
+    }
+
+    #[test]
+    fn unstructured_done_transition_from_ask_or_running_is_never_badged() {
+        let view = PaneView {
+            watching: false,
+            in_view: false,
+        };
+        for prev in [AgentStatus::Running, AgentStatus::Ask] {
+            let mut alerts = AgentAlerts::default();
+            let mut unseen = HashSet::new();
+            let mut notified = HashMap::new();
+            let mut st = PaneAgentState {
+                kind: term_core::agent::AgentKind::ClaudeCode,
+                status: AgentStatus::Waiting,
+                summary: String::new(),
+                last_hash: 0,
+                last_changed_ms: 0,
+                structured: false,
+            };
+            let fired = alerts.observe(
+                PANE,
+                Some(prev),
+                &mut st,
+                view,
+                "ws",
+                &mut unseen,
+                &mut notified,
+                Instant::now(),
+            );
+            assert_eq!(fired, None, "{prev:?}");
+            assert_eq!(st.status, AgentStatus::Waiting, "{prev:?}");
+            assert!(unseen.is_empty(), "{prev:?}");
+        }
+    }
+
+    #[test]
+    fn structured_done_on_unwatched_pane_is_badged_until_watched() {
+        let mut h = AgentScanHarness::new();
+        h.agent_report(AgentStatus::Running, "editing");
+        h.agent_report(AgentStatus::Done, "finished");
+        assert_eq!(h.status(), Some((AgentStatus::Done, true)));
+        assert!(h.unseen_done.contains(&PANE));
+
+        // 見に来たら WAIT に戻る
+        h.window_focused = true;
+        h.agent_report(AgentStatus::Done, "finished");
+        assert_eq!(h.status(), Some((AgentStatus::Waiting, true)));
+        assert!(h.unseen_done.is_empty());
     }
 
     #[test]

@@ -137,6 +137,9 @@ pub struct GridSnapshot {
     #[serde(default)]
     pub generation: u64,
     pub cells: Vec<Cell>,
+    /// 行ごとに、次の行へ自動折り返しで続いているか（選択コピーで改行を入れない）
+    #[serde(default)]
+    pub row_wrapped: Vec<bool>,
     #[serde(default)]
     pub color_overrides: ColorOverrides,
     /// OSC 0 / 2 のタイトル
@@ -191,6 +194,7 @@ impl GridSnapshot {
             a,
             b,
             |col, row| self.cells.get(row * self.cols + col),
+            |row| self.row_wrapped.get(row).copied().unwrap_or(false),
             |cell| self.cell_grapheme(cell),
         )
     }
@@ -210,16 +214,31 @@ impl GridSnapshot {
     }
 }
 
-fn extract_text_with<'a, F, G>(
+/// 自動折り返しの行の右端が、次の行の頭の全角文字が入りきらずに空いた 1 列か
+/// shortcut: 空白をちょうど右端に書いた直後に全角文字が続くと、その空白も詰めてしまう。
+///           問題になったら Ghostty の spacer_head のように空き列をセルで区別する
+fn is_wide_wrap_pad<'a>(
+    cols: usize,
+    row: usize,
+    cell_at: impl Fn(usize, usize) -> Option<&'a Cell>,
+) -> bool {
+    cols >= 2
+        && cell_at(cols - 1, row).is_some_and(|c| *c == Cell::default())
+        && cell_at(1, row + 1).is_some_and(|c| c.ch == '\0')
+}
+
+fn extract_text_with<'a, F, W, G>(
     cols: usize,
     rows: usize,
     a: (usize, usize),
     b: (usize, usize),
     cell_at: F,
+    wrapped_at: W,
     grapheme_at: G,
 ) -> String
 where
     F: Fn(usize, usize) -> Option<&'a Cell>,
+    W: Fn(usize) -> bool,
     G: Fn(&Cell) -> Option<&'a str>,
 {
     let ((sc, sr), (ec, er)) = if (a.1, a.0) <= (b.1, b.0) {
@@ -227,14 +246,20 @@ where
     } else {
         (b, a)
     };
-    let mut lines = Vec::new();
-    for row in sr..=er.min(rows.saturating_sub(1)) {
+    let er = er.min(rows.saturating_sub(1));
+    let mut text = String::new();
+    for row in sr..=er {
+        // 次の行へ折り返しで続く行は、改行を入れず末尾の空白も残す
+        let wrapped = row < er && wrapped_at(row);
         let c_start = if row == sr { sc } else { 0 };
-        let c_end = if row == er {
+        let mut c_end = if row == er {
             ec.min(cols.saturating_sub(1))
         } else {
             cols.saturating_sub(1)
         };
+        if wrapped && is_wide_wrap_pad(cols, row, &cell_at) {
+            c_end = c_end.saturating_sub(1);
+        }
         let mut line = String::new();
         for col in c_start..=c_end {
             if let Some(cell) = cell_at(col, row)
@@ -247,9 +272,16 @@ where
                 }
             }
         }
-        lines.push(line.trim_end().to_string());
+        if wrapped {
+            text.push_str(&line);
+        } else {
+            text.push_str(line.trim_end());
+            if row < er {
+                text.push('\n');
+            }
+        }
     }
-    lines.join("\n")
+    text
 }
 
 /// マウスの報告の範囲 (CSI ?9 / ?1000 / ?1002 / ?1003 h)
@@ -541,7 +573,10 @@ pub struct TerminalGrid {
     pub synchronized_output: bool,
     pub generation: u64,
     pub cells: Vec<Cell>,
-    pub scrollback: VecDeque<Vec<Cell>>,
+    /// 画面の行ごとに、次の行へ自動折り返しで続いているか
+    pub row_wrapped: Vec<bool>,
+    /// 履歴の行と、その行が次の行へ自動折り返しで続いているか
+    pub scrollback: VecDeque<(Vec<Cell>, bool)>,
     pub scroll_offset: usize,
     pub pending_replies: Vec<Vec<u8>>,
     pub kitty: KittyState,
@@ -594,7 +629,8 @@ pub struct TerminalGrid {
     charsets: [Charset; 2],
     /// 使っている文字セット。0 = G0（SI）、1 = G1（SO）
     active_charset: usize,
-    alt_screen: Option<(Vec<Cell>, usize, usize)>,
+    /// 代替画面にいる間、退避したメインの画面（セル・行の折り返し・カーソル）
+    alt_screen: Option<(Vec<Cell>, Vec<bool>, usize, usize)>,
     parser: Parser,
 }
 
@@ -613,6 +649,7 @@ impl TerminalGrid {
             synchronized_output: false,
             generation: 0,
             cells: vec![Cell::default(); cols * rows],
+            row_wrapped: vec![false; rows],
             scrollback: VecDeque::new(),
             scroll_offset: 0,
             pending_replies: Vec::new(),
@@ -747,6 +784,9 @@ impl TerminalGrid {
             synchronized_output: self.synchronized_output,
             generation: self.generation,
             cells,
+            row_wrapped: (0..self.rows)
+                .map(|r| self.visible_row_wrapped(r))
+                .collect(),
             color_overrides: self.color_overrides.clone(),
             title: self.title.clone(),
             cwd: self.cwd.clone(),
@@ -889,7 +929,8 @@ impl TerminalGrid {
                         &mut self.cells,
                         vec![Cell::default(); self.cols * self.rows],
                     );
-                    self.alt_screen = Some((saved, self.cursor_col, self.cursor_row));
+                    let wrapped = std::mem::replace(&mut self.row_wrapped, vec![false; self.rows]);
+                    self.alt_screen = Some((saved, wrapped, self.cursor_col, self.cursor_row));
                     if mode == 1049 {
                         self.cursor_col = 0;
                         self.cursor_row = 0;
@@ -902,9 +943,11 @@ impl TerminalGrid {
                 self.sync_kitty_keyboard();
             }
             47 | 1047 | 1049 => {
-                if let Some((saved, col, row)) = self.alt_screen.take() {
+                if let Some((saved, wrapped, col, row)) = self.alt_screen.take() {
                     if saved.len() == self.cols * self.rows {
                         self.cells = saved;
+                        self.row_wrapped = wrapped;
+                        self.row_wrapped.resize(self.rows, false);
                     }
                     if mode == 1049 {
                         self.cursor_col = col.min(self.cols - 1);
@@ -1077,7 +1120,7 @@ impl TerminalGrid {
         let total = history + self.rows;
         let is_prompt_line = |line: usize| {
             let cells = if line < history {
-                &self.scrollback[line][..]
+                &self.scrollback[line].0[..]
             } else {
                 let start = (line - history) * self.cols;
                 &self.cells[start..start + self.cols]
@@ -1144,10 +1187,28 @@ impl TerminalGrid {
         let top_sb_idx = sb_len.saturating_sub(self.scroll_offset);
         let abs_row = top_sb_idx + row;
         if abs_row < sb_len {
-            self.scrollback.get(abs_row).and_then(|r| r.get(col))
+            self.scrollback.get(abs_row).and_then(|r| r.0.get(col))
         } else {
             self.cell(col, abs_row - sb_len)
         }
+    }
+
+    /// 現在のスクロール位置で見えている行が、次の行へ自動折り返しで続いているか
+    pub fn visible_row_wrapped(&self, row: usize) -> bool {
+        if row >= self.rows {
+            return false;
+        }
+        let screen_row = if self.scroll_offset == 0 || self.alt_screen.is_some() {
+            row
+        } else {
+            let sb_len = self.scrollback.len();
+            let abs_row = sb_len.saturating_sub(self.scroll_offset) + row;
+            if abs_row < sb_len {
+                return self.scrollback[abs_row].1;
+            }
+            abs_row - sb_len
+        };
+        self.row_wrapped.get(screen_row).copied().unwrap_or(false)
     }
 
     /// 指定 `(col, row)` にあるリンク（OSC 8 優先 + プレーンテキスト URL）を返す。
@@ -1180,6 +1241,7 @@ impl TerminalGrid {
             a,
             b,
             |col, row| self.visible_cell(col, row),
+            |row| self.visible_row_wrapped(row),
             |cell| {
                 if cell.grapheme_id == 0 {
                     None
@@ -1221,6 +1283,8 @@ impl TerminalGrid {
             self.cols = new_cols;
             self.rows = new_rows;
             self.cells = new_cells;
+            // 代替画面は並べ直さず切り詰めるだけなので、折り返しのつながりは保てない
+            self.row_wrapped = vec![false; new_rows];
             self.cursor_col = self.cursor_col.min(new_cols - 1);
             self.cursor_row = self.cursor_row.min(new_rows - 1);
             self.scroll_top = 0;
@@ -1239,28 +1303,44 @@ impl TerminalGrid {
             }
         }
 
-        let mut reflowed: Vec<Vec<Cell>> = Vec::with_capacity(last_active_row + 1);
+        // 新しい行と、その行が次の行へ折り返しで続いているか
+        let mut reflowed: Vec<(Vec<Cell>, bool)> = Vec::with_capacity(last_active_row + 1);
         let mut new_cursor_row = 0usize;
         let mut new_cursor_col = self.cursor_col.min(new_cols - 1);
 
-        for r in 0..=last_active_row {
-            let row_slice = &self.cells[r * self.cols..(r + 1) * self.cols];
-            let mut content_len = row_slice
+        let mut r = 0;
+        while r <= last_active_row {
+            // 折り返しでつながった行をひとつの論理行にまとめてから、新しい幅で並べ直す
+            let mut line: Vec<Cell> = Vec::with_capacity(self.cols);
+            let mut cursor_src = None;
+            loop {
+                if r == self.cursor_row {
+                    cursor_src = Some(line.len() + self.cursor_col);
+                }
+                let wrapped = r < last_active_row && self.row_wrapped[r];
+                let pad = wrapped && is_wide_wrap_pad(self.cols, r, |c, row| self.cell(c, row));
+                let start = r * self.cols;
+                line.extend_from_slice(&self.cells[start..start + self.cols - pad as usize]);
+                r += 1;
+                if !wrapped {
+                    break;
+                }
+            }
+            let mut content_len = line
                 .iter()
                 .rposition(|c| *c != default_cell)
                 .map(|idx| idx + 1)
                 .unwrap_or(0);
-            let is_cursor_row = r == self.cursor_row;
-            if is_cursor_row {
-                content_len = content_len.max(self.cursor_col.min(self.cols));
+            if let Some(cursor) = cursor_src {
+                content_len = content_len.max(cursor.min(line.len()));
             }
 
             if content_len == 0 {
-                if is_cursor_row {
+                if cursor_src.is_some() {
                     new_cursor_row = reflowed.len();
                     new_cursor_col = 0;
                 }
-                reflowed.push(vec![default_cell; new_cols]);
+                reflowed.push((vec![default_cell; new_cols], false));
                 continue;
             }
 
@@ -1270,31 +1350,31 @@ impl TerminalGrid {
             let mut cursor_placed = false;
 
             while src_col < content_len {
-                let is_wide_start = src_col + 1 < self.cols
-                    && row_slice[src_col + 1].ch == '\0'
-                    && row_slice[src_col].ch != '\0';
+                let is_wide_start = src_col + 1 < line.len()
+                    && line[src_col + 1].ch == '\0'
+                    && line[src_col].ch != '\0';
                 let cell_width = if is_wide_start { 2 } else { 1 };
 
                 if dst_col + cell_width > new_cols && dst_col > 0 {
-                    reflowed.push(cur_line);
+                    reflowed.push((cur_line, true));
                     cur_line = vec![default_cell; new_cols];
                     dst_col = 0;
                 }
 
-                if is_cursor_row && !cursor_placed && src_col == self.cursor_col {
+                if !cursor_placed && cursor_src == Some(src_col) {
                     new_cursor_row = reflowed.len();
                     new_cursor_col = dst_col.min(new_cols - 1);
                     cursor_placed = true;
                 }
 
-                cur_line[dst_col] = row_slice[src_col];
+                cur_line[dst_col] = line[src_col];
                 if is_wide_start && dst_col + 1 < new_cols {
-                    if is_cursor_row && !cursor_placed && src_col + 1 == self.cursor_col {
+                    if !cursor_placed && cursor_src == Some(src_col + 1) {
                         new_cursor_row = reflowed.len();
                         new_cursor_col = (dst_col + 1).min(new_cols - 1);
                         cursor_placed = true;
                     }
-                    cur_line[dst_col + 1] = row_slice[src_col + 1];
+                    cur_line[dst_col + 1] = line[src_col + 1];
                     dst_col += 2;
                     src_col += 2;
                 } else {
@@ -1303,9 +1383,9 @@ impl TerminalGrid {
                 }
             }
 
-            if is_cursor_row && !cursor_placed {
+            if cursor_src.is_some() && !cursor_placed {
                 if dst_col >= new_cols {
-                    reflowed.push(cur_line);
+                    reflowed.push((cur_line, true));
                     cur_line = vec![default_cell; new_cols];
                     dst_col = 0;
                 }
@@ -1313,7 +1393,7 @@ impl TerminalGrid {
                 new_cursor_col = dst_col.min(new_cols - 1);
             }
 
-            reflowed.push(cur_line);
+            reflowed.push((cur_line, false));
         }
 
         if reflowed.len() > new_rows {
@@ -1331,14 +1411,17 @@ impl TerminalGrid {
         }
 
         let mut new_cells = vec![default_cell; total];
-        for (r, line) in reflowed.into_iter().take(new_rows).enumerate() {
+        let mut row_wrapped = vec![false; new_rows];
+        for (r, (line, wrapped)) in reflowed.into_iter().take(new_rows).enumerate() {
             let start = r * new_cols;
             new_cells[start..start + new_cols].copy_from_slice(&line);
+            row_wrapped[r] = wrapped;
         }
 
         self.cols = new_cols;
         self.rows = new_rows;
         self.cells = new_cells;
+        self.row_wrapped = row_wrapped;
         self.cursor_col = new_cursor_col.min(new_cols - 1);
         self.cursor_row = new_cursor_row.min(new_rows - 1);
         self.scroll_top = 0;
@@ -1375,7 +1458,7 @@ impl TerminalGrid {
                 if self.scrollback.len() >= MAX_SCROLLBACK {
                     self.scrollback.pop_front();
                 }
-                self.scrollback.push_back(row_slice);
+                self.scrollback.push_back((row_slice, self.row_wrapped[r]));
                 if self.scroll_offset > 0 {
                     self.scroll_offset = (self.scroll_offset + 1).min(self.scrollback.len());
                 }
@@ -1389,6 +1472,12 @@ impl TerminalGrid {
         self.cells[start..end].rotate_left(shift);
         for c in &mut self.cells[end - shift..end] {
             *c = Cell::default();
+        }
+        self.row_wrapped[top..=bottom].rotate_left(n);
+        self.row_wrapped[bottom + 1 - n..=bottom].fill(false);
+        // 範囲の上の行の続きはずれたので、つながりを切る
+        if top > 0 {
+            self.row_wrapped[top - 1] = false;
         }
     }
 
@@ -1407,6 +1496,8 @@ impl TerminalGrid {
         for c in &mut self.cells[start..start + shift] {
             *c = Cell::default();
         }
+        self.row_wrapped[top..=bottom].rotate_right(n);
+        self.row_wrapped[top.saturating_sub(1)..top + n].fill(false);
     }
 
     fn newline(&mut self) {
@@ -1433,6 +1524,7 @@ impl TerminalGrid {
         for c in &mut self.cells {
             *c = Cell::default();
         }
+        self.row_wrapped.fill(false);
     }
 
     fn apply_sgr(&mut self, params: &Params) {
@@ -1663,6 +1755,7 @@ impl Perform for TerminalGrid {
             return;
         }
         if self.pending_wrap || self.cursor_col >= self.cols {
+            self.row_wrapped[self.cursor_row] = true;
             self.cursor_col = 0;
             self.newline();
             self.pending_wrap = false;
@@ -1673,6 +1766,7 @@ impl Perform for TerminalGrid {
                 if let Some(cell) = self.cells.get_mut(idx) {
                     *cell = Cell::default();
                 }
+                self.row_wrapped[self.cursor_row] = true;
                 self.cursor_col = 0;
                 self.newline();
             } else {
@@ -2009,6 +2103,7 @@ impl Perform for TerminalGrid {
                     for c in &mut self.cells[start..] {
                         *c = Cell::default();
                     }
+                    self.row_wrapped[self.cursor_row..].fill(false);
                 }
                 1 => {
                     let end =
@@ -2016,6 +2111,7 @@ impl Perform for TerminalGrid {
                     for c in &mut self.cells[..end] {
                         *c = Cell::default();
                     }
+                    self.row_wrapped[..self.cursor_row].fill(false);
                 }
                 2 | 3 => self.clear_all(),
                 _ => {}
@@ -2023,6 +2119,10 @@ impl Perform for TerminalGrid {
             'K' => {
                 let row_start = self.cursor_row * self.cols;
                 let row_end = (self.cursor_row + 1) * self.cols;
+                // 行の右端まで消すと、その行は次の行へ続かない
+                if first != 1 {
+                    self.row_wrapped[self.cursor_row] = false;
+                }
                 match first {
                     0 => {
                         for c in &mut self.cells[row_start + self.cursor_col..row_end] {
@@ -2060,6 +2160,9 @@ impl Perform for TerminalGrid {
                 for c in &mut self.cells[start..start + n * self.cols] {
                     *c = Cell::default();
                 }
+                self.row_wrapped[self.cursor_row..].rotate_right(n);
+                self.row_wrapped[self.cursor_row.saturating_sub(1)..self.cursor_row + n]
+                    .fill(false);
             }
             'M' => {
                 // DL: Delete N lines at cursor_row within scroll region
@@ -2151,9 +2254,9 @@ mod tests {
         let mut grid = TerminalGrid::new(10, 2);
         grid.feed_bytes(b"\x1b[38;2;10;20;30mA\r\nB\r\nC");
         assert_eq!(grid.scrollback.len(), 1);
-        assert_eq!(grid.scrollback[0][0].ch, 'A');
+        assert_eq!(grid.scrollback[0].0[0].ch, 'A');
         assert_eq!(
-            grid.scrollback[0][0].fg,
+            grid.scrollback[0].0[0].fg,
             Color::Rgb(Rgb {
                 r: 10,
                 g: 20,
@@ -2578,8 +2681,8 @@ mod tests {
         }
         grid.feed_bytes(b"\x1b]133;A\x07$ ");
         // SGR 0 のあとも入力の印は残る
-        assert_eq!(grid.scrollback[0][2].semantic, Semantic::Input);
-        assert_eq!(grid.scrollback[1][0].semantic, Semantic::Output);
+        assert_eq!(grid.scrollback[0].0[2].semantic, Semantic::Input);
+        assert_eq!(grid.scrollback[1].0[0].semantic, Semantic::Output);
 
         let top_text = |grid: &TerminalGrid| {
             (0..grid.cols)
@@ -2760,6 +2863,108 @@ mod tests {
         let mut grid = TerminalGrid::new(10, 3);
         grid.feed_bytes(b"hello\r\nworld");
         assert_eq!(grid.extract_text((1, 0), (3, 1)), "ello\nworl");
+    }
+
+    #[test]
+    fn soft_wrapped_long_line_extracts_without_newline() {
+        let url = "https://example.com/a/very/long/path?query=1";
+        let mut grid = TerminalGrid::new(10, 8);
+        grid.feed_bytes(url.as_bytes());
+        assert_eq!(grid.cursor_row, 4);
+        assert_eq!(grid.extract_text((0, 0), (3, 4)), url);
+        assert_eq!(grid.snapshot().extract_text((0, 0), (3, 4)), url);
+        // 途中から選んでも改行は入らない
+        assert_eq!(grid.extract_text((8, 0), (2, 1)), "examp");
+    }
+
+    #[test]
+    fn soft_wrap_keeps_space_at_wrap_boundary() {
+        // "echo hello" の直後で折り返し、行末に空白が来る
+        let mut grid = TerminalGrid::new(11, 3);
+        grid.feed_bytes(b"echo hello world");
+        assert_eq!(grid.extract_text((0, 0), (4, 1)), "echo hello world");
+        assert_eq!(
+            grid.snapshot().extract_text((0, 0), (4, 1)),
+            "echo hello world"
+        );
+    }
+
+    #[test]
+    fn explicit_newlines_and_full_width_lines_stay_separate() {
+        let mut grid = TerminalGrid::new(5, 4);
+        // ちょうど 5 文字のあとの CRLF は折り返しではない
+        grid.feed_bytes(b"abcde\r\nfg\r\nhij");
+        assert_eq!(grid.extract_text((0, 0), (2, 2)), "abcde\nfg\nhij");
+        assert_eq!(
+            grid.snapshot().extract_text((0, 0), (2, 2)),
+            "abcde\nfg\nhij"
+        );
+    }
+
+    #[test]
+    fn soft_wrapped_wide_chars_extract_without_padding() {
+        // 3 列目で「う」が入りきらず次の行へ。右端の空き 1 列は詰める
+        let mut grid = TerminalGrid::new(5, 3);
+        grid.feed_bytes("あいうえ".as_bytes());
+        assert_eq!(grid.cell(0, 1).unwrap().ch, 'う');
+        assert_eq!(grid.extract_text((0, 0), (3, 1)), "あいうえ");
+        assert_eq!(grid.snapshot().extract_text((0, 0), (3, 1)), "あいうえ");
+        // ちょうど右端まで埋まった全角の行も改行なしでつながる
+        let mut grid = TerminalGrid::new(4, 3);
+        grid.feed_bytes("あいう".as_bytes());
+        assert_eq!(grid.extract_text((0, 0), (1, 1)), "あいう");
+    }
+
+    #[test]
+    fn erase_and_reset_clear_soft_wrap() {
+        let mut grid = TerminalGrid::new(5, 3);
+        grid.feed_bytes(b"abcdefg");
+        assert!(grid.row_wrapped[0]);
+        // 行の右を消すと、その行は次の行へ続かない
+        grid.feed_bytes(b"\x1b[1;3H\x1b[K");
+        assert!(!grid.row_wrapped[0]);
+        assert_eq!(grid.extract_text((0, 0), (1, 1)), "ab\nfg");
+
+        // 最下行で折り返すと 1 行スクロールし、つながりも一緒に上へずれる
+        grid.feed_bytes(b"\x1b[3;1Habcdefg");
+        assert_eq!(grid.row_wrapped, vec![false, true, false]);
+        assert_eq!(grid.extract_text((0, 1), (1, 2)), "abcdefg");
+        grid.feed_bytes(b"\x1bc");
+        assert!(grid.row_wrapped.iter().all(|w| !w));
+    }
+
+    #[test]
+    fn soft_wrap_flag_follows_scrollback() {
+        let mut grid = TerminalGrid::new(5, 2);
+        grid.feed_bytes(b"abcdefghij\r\nxy");
+        // CRLF で 1 行スクロールし、折り返し元の abcde は履歴へ入る
+        grid.scroll_up(1);
+        assert_eq!(grid.extract_text((0, 0), (4, 1)), "abcdefghij");
+        assert_eq!(grid.snapshot().extract_text((0, 0), (4, 1)), "abcdefghij");
+    }
+
+    #[test]
+    fn resize_reflow_keeps_soft_wrapped_line_joined() {
+        let mut grid = TerminalGrid::new(10, 6);
+        grid.feed_bytes(b"0123456789abcde\r\n> ");
+        // 狭くすると 4 行に分かれ、つながりは保たれる
+        grid.resize(4, 6);
+        assert_eq!(grid.cell(0, 4).unwrap().ch, '>');
+        assert_eq!(grid.extract_text((0, 0), (2, 3)), "0123456789abcde");
+        // 広げると 1 行に戻る
+        grid.resize(20, 6);
+        assert_eq!(grid.extract_text((0, 0), (19, 0)), "0123456789abcde");
+        assert_eq!(grid.cell(0, 1).unwrap().ch, '>');
+        assert_eq!((grid.cursor_col, grid.cursor_row), (2, 1));
+        assert!(!grid.row_wrapped[0]);
+
+        // 全角の折り返しも詰めて並べ直す
+        let mut grid = TerminalGrid::new(5, 4);
+        grid.feed_bytes("あいうえ".as_bytes());
+        grid.resize(3, 4);
+        assert_eq!(grid.extract_text((0, 0), (1, 3)), "あいうえ");
+        grid.resize(8, 4);
+        assert_eq!(grid.extract_text((0, 0), (7, 0)), "あいうえ");
     }
 
     #[test]
