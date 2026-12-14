@@ -219,20 +219,33 @@ fn path_with_dir(path: Option<OsString>, dir: &Path) -> Option<OsString> {
 
 const ZSH_ENV: &str = include_str!("../shell-integration/zsh/.zshenv");
 const ZSH_INTEGRATION: &str = include_str!("../shell-integration/zsh/conductty-integration.zsh");
+const ZSH_COMPLETION: &str = include_str!("../shell-integration/zsh/_conductty");
 
-/// zsh のシェル連携のスクリプトを ~/.cache/conductty/shell-integration/zsh に書き出し、そのディレクトリを返す
-/// 書き出せないときは None（シェル連携なしで起動する）
+/// 起動中は最初の 1 回だけ書き出す。書き出せないときは None（シェル連携なしで起動する）
 fn zsh_integration_dir() -> Option<PathBuf> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir =
-            PathBuf::from(std::env::var_os("HOME")?).join(".cache/conductty/shell-integration/zsh");
-        std::fs::create_dir_all(&dir).ok()?;
-        std::fs::write(dir.join(".zshenv"), ZSH_ENV).ok()?;
-        std::fs::write(dir.join("conductty-integration.zsh"), ZSH_INTEGRATION).ok()?;
-        Some(dir)
-    })
-    .clone()
+    DIR.get_or_init(sync_zsh_integration_files).clone()
+}
+
+/// zsh のシェル連携のスクリプトと補完 (`_conductty`) を ~/.cache/conductty/shell-integration/zsh に書き出し、
+/// そのディレクトリを返す。`conductty update` の完了時にも呼ぶ
+pub fn sync_zsh_integration_files() -> Option<PathBuf> {
+    let dir =
+        PathBuf::from(std::env::var_os("HOME")?).join(".cache/conductty/shell-integration/zsh");
+    write_zsh_integration_files(&dir).ok()?;
+    Some(dir)
+}
+
+fn write_zsh_integration_files(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for (name, body) in [
+        (".zshenv", ZSH_ENV),
+        ("conductty-integration.zsh", ZSH_INTEGRATION),
+        ("_conductty", ZSH_COMPLETION),
+    ] {
+        std::fs::write(dir.join(name), body)?;
+    }
+    Ok(())
 }
 
 /// zsh のときだけ、ZDOTDIR を差し替えてシェル連携のスクリプトを読ませる（Ghostty と同じやり方）
@@ -288,6 +301,24 @@ mod tests {
             ]
         );
         assert_eq!(zsh_integration_env("zsh", None, dir).len(), 2);
+    }
+
+    #[test]
+    fn write_zsh_integration_files_writes_scripts_and_completion() {
+        let dir = std::env::temp_dir().join(format!("conductty-zsh-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_zsh_integration_files(&dir).unwrap();
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(read(".zshenv"), ZSH_ENV);
+        assert_eq!(read("conductty-integration.zsh"), ZSH_INTEGRATION);
+        let completion = read("_conductty");
+        assert_eq!(completion, ZSH_COMPLETION);
+        assert!(completion.starts_with("#compdef conductty"));
+        // 古い内容があっても上書きされる
+        std::fs::write(dir.join("_conductty"), "stale").unwrap();
+        write_zsh_integration_files(&dir).unwrap();
+        assert_eq!(read("_conductty"), ZSH_COMPLETION);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

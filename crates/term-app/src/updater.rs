@@ -166,6 +166,14 @@ fn download_and_install(
     }
     replace_files(&pairs)?;
 
+    // 補完をすぐ反映する。動いているのは古いバイナリなので、新しい _conductty はアーカイブから取る
+    if let Some(dir) = term_core::pty::sync_zsh_integration_files()
+        && let Some(src) = find_file(&extract, "_conductty")
+        && let Err(e) = fs::copy(&src, dir.join("_conductty"))
+    {
+        eprintln!("warning: failed to update zsh completion: {e}");
+    }
+
     if let (Some(app), Some(id)) = (&bundle, &signing_id) {
         update_bundle_plist_version(app, tag);
         re_sign_macos_bundle(app, id)?;

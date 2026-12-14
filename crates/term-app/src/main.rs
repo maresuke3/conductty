@@ -621,6 +621,8 @@ struct App {
     last_terminal_area: Option<CoreRect>,
     pty_dirty: Arc<std::sync::atomic::AtomicBool>,
     window_focused: bool,
+    /// CursorEntered / CursorMoved で true、CursorLeft で false
+    cursor_in_window: bool,
     window_occluded: bool,
     pending_occluded_redraw: bool,
     last_redraw_at: std::time::Instant,
@@ -2525,8 +2527,7 @@ impl App {
 
     /// 修飾キーを押しながら重ねているリンクを覚え、マウスの形を指に変える
     fn update_hovered_link(&mut self) {
-        let hovered = self
-            .link_modifier_held()
+        let hovered = (self.cursor_in_window && self.link_modifier_held())
             .then(|| self.hit_test_cell(self.cursor_pos))
             .flatten()
             .and_then(|(pane_id, col, row)| {
@@ -2544,6 +2545,18 @@ impl App {
             window.request_redraw();
         }
         self.hovered_link = hovered;
+    }
+
+    /// カーソル退出・フォーカス喪失時に、別ワークスペースのプレビューやリンク下線が残らないよう消す
+    fn clear_hover_state(&mut self) {
+        let changed = clear_hover_previews(
+            &mut self.hovered_ws_preview,
+            &mut self.hovered_go_to_preview,
+        ) | self.hovered_link.take().is_some();
+        if changed && let Some(window) = &self.window {
+            window.set_cursor(winit::window::CursorIcon::Default);
+            window.request_redraw();
+        }
     }
 
     fn set_clipboard_text(&mut self, text: &str) {
@@ -4952,6 +4965,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.sync_focus_events();
                 if !focused {
+                    self.clear_hover_state();
                     self.modifiers = ModifiersState::empty();
                     self.double_ctrl_detector.on_other_input();
                     self.double_alt_detector.on_other_input();
@@ -4988,7 +5002,15 @@ impl ApplicationHandler<UserEvent> for App {
                 self.modifiers = new_mods.state();
                 self.update_hovered_link();
             }
+            WindowEvent::CursorEntered { .. } => {
+                self.cursor_in_window = true;
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor_in_window = false;
+                self.clear_hover_state();
+            }
             WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_in_window = true;
                 if let Some(window) = &self.window {
                     let scale = window.scale_factor() as f32;
                     self.cursor_pos =
@@ -5894,6 +5916,8 @@ impl ApplicationHandler<UserEvent> for App {
                 let mut palette_click: Option<PaletteCommand> = None;
                 let prev_go_to_hover = self.hovered_go_to_preview;
                 let mut hovered_go_to_preview: Option<(usize, Option<usize>)> = None;
+                let hover_allowed =
+                    hover_preview_allowed(self.cursor_in_window, self.window_focused);
                 let go_to_selected_target = go_to_items
                     .get(go_to_selected_idx)
                     .map(|it| (it.ws_idx, Some(it.tab_idx)));
@@ -6511,7 +6535,8 @@ impl ApplicationHandler<UserEvent> for App {
                                         } else {
                                             None
                                         };
-                                        let card_hovered = renaming_idx != Some(idx)
+                                        let card_hovered = hover_allowed
+                                            && renaming_idx != Some(idx)
                                             && (card_resp.contains_pointer()
                                                 || interact_resp
                                                     .as_ref()
@@ -6767,7 +6792,7 @@ impl ApplicationHandler<UserEvent> for App {
                                         let resp = ui
                                             .selectable_label(is_active, label)
                                             .on_hover_text(ws_name);
-                                        if resp.hovered() {
+                                        if hover_allowed && resp.hovered() {
                                             hovered_ws_preview = Some((idx, None));
                                         }
                                         if resp.clicked() {
@@ -7987,7 +8012,7 @@ impl ApplicationHandler<UserEvent> for App {
                                             let row_resp = resp
                                                 .interact(egui::Sense::click())
                                                 .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                            if row_resp.hovered() {
+                                            if hover_allowed && row_resp.hovered() {
                                                 hovered_go_to_preview =
                                                     Some((item.ws_idx, Some(item.tab_idx)));
                                             }
@@ -10862,6 +10887,19 @@ fn select_effective_preview_hover(
         .or_else(|| left_drawer_selecting.then_some((left_selected, None)))
 }
 
+/// egui は最後のポインタ座標を保持し続けるため、ウィンドウ外・非フォーカス時のホバーはプレビューに使わない
+fn hover_preview_allowed(cursor_in_window: bool, window_focused: bool) -> bool {
+    cursor_in_window && window_focused
+}
+
+/// ワークスペース／GoTo のホバープレビューを消し、どちらかが立っていたら true（再描画が必要）
+fn clear_hover_previews(
+    hovered_ws_preview: &mut Option<(usize, Option<usize>)>,
+    hovered_go_to_preview: &mut Option<(usize, Option<usize>)>,
+) -> bool {
+    hovered_ws_preview.take().is_some() | hovered_go_to_preview.take().is_some()
+}
+
 fn parse_global_hotkey(spec: &str) -> Option<HotKey> {
     let first = spec.split(',').map(str::trim).find(|s| !s.is_empty())?;
     let trimmed = first
@@ -12786,6 +12824,7 @@ fn main() {
         last_terminal_area: None,
         pty_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         window_focused: true,
+        cursor_in_window: false,
         window_occluded: false,
         pending_occluded_redraw: false,
         last_redraw_at: std::time::Instant::now(),
@@ -13095,6 +13134,71 @@ mod tests {
         for ev in &non_key {
             assert!(should_forward_event_to_egui(false, ev));
             assert!(should_forward_event_to_egui(true, ev));
+        }
+    }
+
+    /// 左ドロワーのカード 1 枚を描き、ホバー判定をアプリと同じゲート経由で返す
+    fn hover_preview_frame(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        cursor_in_window: bool,
+        window_focused: bool,
+    ) -> Option<(usize, Option<usize>)> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(400.0, 300.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut hovered = None;
+        let mut output = ctx.run_ui(raw, |ui| {
+            let resp = ui.add_sized([200.0, 40.0], egui::Button::new("ws 1"));
+            if hover_preview_allowed(cursor_in_window, window_focused) && resp.hovered() {
+                hovered = Some((1, None));
+            }
+        });
+        // GPU が無いのでフォントアトラスの差分は捨てる (未適用のまま drop すると egui が panic する)
+        output.textures_delta.clear();
+        hovered
+    }
+
+    #[test]
+    fn hover_preview_clears_on_cursor_left_or_focus_lost_and_stays_cleared() {
+        let over_card = || vec![egui::Event::PointerMoved(Pos2::new(20.0, 20.0))];
+        for (cursor_in_window, window_focused) in [(false, true), (true, false)] {
+            let ctx = egui::Context::default();
+            // ウィンドウ内で別ワークスペースのカードに重ねるとプレビューが立つ
+            let mut hovered_ws_preview = None;
+            for _ in 0..2 {
+                hovered_ws_preview = hover_preview_frame(&ctx, over_card(), true, true);
+            }
+            assert_eq!(hovered_ws_preview, Some((1, None)));
+            let mut hovered_go_to_preview = Some((1, Some(0)));
+
+            // CursorLeft / Focused(false): 状態をクリア
+            assert!(clear_hover_previews(
+                &mut hovered_ws_preview,
+                &mut hovered_go_to_preview
+            ));
+            assert_eq!((hovered_ws_preview, hovered_go_to_preview), (None, None));
+            assert!(!clear_hover_previews(
+                &mut hovered_ws_preview,
+                &mut hovered_go_to_preview
+            ));
+
+            // egui は古いポインタ座標を保持したまま (PointerGone なし) でも再点灯しない
+            for _ in 0..2 {
+                hovered_ws_preview =
+                    hover_preview_frame(&ctx, Vec::new(), cursor_in_window, window_focused);
+                assert_eq!(hovered_ws_preview, None);
+            }
+            // ゲートが無ければ stale なポインタで再点灯していたことを確認
+            assert_eq!(
+                hover_preview_frame(&ctx, Vec::new(), true, true),
+                Some((1, None))
+            );
         }
     }
 

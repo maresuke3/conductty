@@ -8,6 +8,13 @@ mkdir -p "${BIN_DIR}"
 ln -sf "${APP_BIN}/conductty" "${BIN_DIR}/conductty"
 ln -sf "${APP_BIN}/conductty-server" "${BIN_DIR}/conductty-server"
 
+COMPLETION_SRC="/Applications/Conductty.app/Contents/Resources/completions/_conductty"
+ZSH_SITE_FUNCTIONS="/usr/local/share/zsh/site-functions"
+if [ -f "${COMPLETION_SRC}" ]; then
+  mkdir -p "${ZSH_SITE_FUNCTIONS}"
+  install -m 0644 "${COMPLETION_SRC}" "${ZSH_SITE_FUNCTIONS}/_conductty"
+fi
+
 if command -v xattr >/dev/null 2>&1; then
   xattr -dr com.apple.quarantine "/Applications/Conductty.app" 2>/dev/null || true
 fi
