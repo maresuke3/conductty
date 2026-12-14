@@ -1,6 +1,11 @@
 # conductty のシェル連携: プロンプトの区切り (OSC 133)、カレントディレクトリ (OSC 7)、タイトル (OSC 2) を送る
 'builtin' 'autoload' '-Uz' 'add-zsh-hook'
 
+# conductty の補完 (_conductty) を使えるようにする。.zshenv から読まれるので .zshrc の compinit より前に効く
+if [[ -n "${CONDUCTTY_SHELL_INTEGRATION_DIR:-}" ]] && (( ! ${fpath[(Ie)$CONDUCTTY_SHELL_INTEGRATION_DIR]} )); then
+  fpath=("$CONDUCTTY_SHELL_INTEGRATION_DIR" $fpath)
+fi
+
 _conductty_precmd() {
   'builtin' 'local' ret=$?
   # 前のコマンドが終わったことを、終了コード付きで知らせる

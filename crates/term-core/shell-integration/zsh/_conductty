@@ -1,0 +1,165 @@
+#compdef conductty
+
+_conductty_panes() {
+  local -a panes
+  local line id label
+  while IFS= read -r line; do
+    if [[ "$line" =~ '^\[([0-9]+)\][[:space:]]*(.*)$' ]]; then
+      id="${match[1]}"
+      label="${match[2]}"
+      panes+=("${id}:${label}")
+    fi
+  done < <(command conductty panes 2>/dev/null)
+  _describe -t panes 'pane id' panes
+}
+
+_conductty_spaces() {
+  local -a spaces
+  local line idx name
+  while IFS= read -r line; do
+    if [[ "$line" =~ '^\[([0-9]+)\][[:space:]]*(.*)$' ]]; then
+      idx="${match[1]}"
+      name="${match[2]}"
+      spaces+=("${idx}:${name}")
+    fi
+  done < <(command conductty spaces 2>/dev/null)
+  _describe -t spaces 'space' spaces
+}
+
+_conductty() {
+  local -a subcommands
+  subcommands=(
+    'panes:List all panes'
+    'pane:Pane operations (list)'
+    'spaces:List all spaces (workspaces)'
+    'space:Space operations (list)'
+    'agents:List detected AI agents and statuses'
+    'agent:Agent operations (list)'
+    'agent-report:Report AI agent status for a pane'
+    'integration:Install or uninstall AI agent hooks'
+    'capture:Print visible text of a pane'
+    'send:Send keys/command to a pane'
+    'broadcast:Broadcast keys/command to all panes'
+    'split:Split focused pane'
+    'new-tab:Create a new tab'
+    'new-space:Create a new space (workspace)'
+    'focus:Focus a pane'
+    'rename-tab:Rename the active tab (empty to reset)'
+    'rename-pane:Rename a pane (empty to reset)'
+    'kill-pane:Close a pane'
+    'kill-space:Close a space (except Master Space)'
+    'theme:Pick or switch theme'
+    'update:Update conductty from the latest GitHub release'
+    'help:Show CLI help'
+    'version:Print version'
+    '--mux:Start in multiplexer client mode'
+    '--help:Show CLI help'
+    '--version:Print version'
+  )
+
+  if (( CURRENT == 2 )); then
+    _describe -t commands 'conductty command' subcommands
+    return
+  fi
+
+  case "${words[2]}" in
+    pane|space|agent)
+      if (( CURRENT == 3 )); then
+        _values 'subcommand' 'list[List items]'
+      fi
+      ;;
+    split)
+      _arguments \
+        '--right[Split horizontally (right)]' \
+        '--down[Split vertically (down)]'
+      ;;
+    update)
+      _arguments \
+        '--check[Check for updates without installing]' \
+        '--force[Force reinstall even if up to date]'
+      ;;
+    capture|focus|kill-pane)
+      if (( CURRENT == 3 )); then
+        _conductty_panes
+      fi
+      ;;
+    send)
+      if (( CURRENT == 3 )); then
+        _conductty_panes
+      elif (( CURRENT == 4 )); then
+        _message 'keys or command text'
+      fi
+      ;;
+    broadcast)
+      if (( CURRENT == 3 )); then
+        _message 'keys or command text'
+      fi
+      ;;
+    rename-tab)
+      if (( CURRENT == 3 )); then
+        _message 'tab name'
+      fi
+      ;;
+    rename-pane)
+      if (( CURRENT == 3 )); then
+        _conductty_panes
+      elif (( CURRENT == 4 )); then
+        _message 'pane name'
+      fi
+      ;;
+    new-space|new-workspace)
+      if (( CURRENT == 3 )); then
+        _message 'space name'
+      fi
+      ;;
+    kill-space|kill-workspace)
+      if (( CURRENT == 3 )); then
+        _conductty_spaces
+      fi
+      ;;
+    agent-report)
+      _arguments \
+        '--pane[Target pane ID]:pane id:_conductty_panes' \
+        '--status[Agent status]:status:(run ask wait done clear)' \
+        '--summary[Short status summary]:summary:' \
+        '--agent[Agent kind hint]:agent:(claude codex antigravity gemini opencode aider copilot)'
+      ;;
+    integration)
+      if (( CURRENT == 3 )); then
+        _values 'action' \
+          'install[Install hooks for an AI agent]' \
+          'uninstall[Uninstall hooks for an AI agent]'
+      elif (( CURRENT == 4 )); then
+        _values 'target' 'claude[Claude Code hooks]'
+      fi
+      ;;
+    theme)
+      if (( CURRENT == 3 )); then
+        local -a themes
+        themes=(
+          'list:Open interactive theme picker (plain list when piped)'
+          'Solarized\ Dark:Solarized Dark'
+          'Solarized\ Light:Solarized Light'
+          'Dracula:Dracula'
+          'GitHub\ Dark:GitHub Dark'
+          'GitHub\ Light:GitHub Light'
+          'Gruvbox\ Dark:Gruvbox Dark'
+          'Gruvbox\ Light:Gruvbox Light'
+          'Gruvbox\ Material:Gruvbox Material'
+          'Tokyo\ Night:Tokyo Night'
+          'Tokyo\ Night\ Day:Tokyo Night Day'
+          'Tokyo\ Night\ Moon:Tokyo Night Moon'
+          'Tokyo\ Night\ Night:Tokyo Night Night'
+          'Tokyo\ Night\ Storm:Tokyo Night Storm'
+          'Cyberpunk:Cyberpunk'
+          'Cyberpunk-icy:Cyberpunk-icy'
+          'Dopagaki:Dopagaki'
+          'Mesugaki:Mesugaki'
+        )
+        _describe -t themes 'theme' themes
+      fi
+      ;;
+  esac
+}
+
+_conductty "$@"

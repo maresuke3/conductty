@@ -120,6 +120,8 @@ jobs:
           cp "target/${{ matrix.target }}/release/conductty" "dist/${STAGE}/"
           cp "target/${{ matrix.target }}/release/conductty-server" "dist/${STAGE}/"
           cp config.conductty.template README.md "dist/${STAGE}/"
+          mkdir -p "dist/${STAGE}/completions"
+          cp crates/term-core/shell-integration/zsh/_conductty "dist/${STAGE}/completions/_conductty"
           if [ "${RUNNER_OS}" = "Linux" ]; then
             cp packaging/linux/install.sh packaging/linux/uninstall.sh packaging/linux/conductty.desktop "dist/${STAGE}/"
             cp assets/app-icon-256.png "dist/${STAGE}/conductty.png"
@@ -140,7 +142,8 @@ jobs:
             "${DEB_DIR}/usr/bin" \
             "${DEB_DIR}/usr/share/applications" \
             "${DEB_DIR}/usr/share/icons/hicolor/256x256/apps" \
-            "${DEB_DIR}/usr/share/doc/conductty"
+            "${DEB_DIR}/usr/share/doc/conductty" \
+            "${DEB_DIR}/usr/share/zsh/vendor-completions"
           install -d -m 755 "${DEB_DIR}/DEBIAN"
 
           install -m 755 "target/${{ matrix.target }}/release/conductty" "${DEB_DIR}/usr/bin/conductty"
@@ -148,6 +151,7 @@ jobs:
           install -m 644 packaging/linux/conductty.desktop "${DEB_DIR}/usr/share/applications/conductty.desktop"
           install -m 644 assets/app-icon-256.png "${DEB_DIR}/usr/share/icons/hicolor/256x256/apps/conductty.png"
           install -m 644 README.md config.conductty.template "${DEB_DIR}/usr/share/doc/conductty/"
+          install -m 644 crates/term-core/shell-integration/zsh/_conductty "${DEB_DIR}/usr/share/zsh/vendor-completions/_conductty"
 
           printf '%s\n' \
             "Package: conductty" \
@@ -175,6 +179,8 @@ jobs:
           mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
           cp "target/${{ matrix.target }}/release/conductty" "${APP_DIR}/Contents/MacOS/"
           cp "target/${{ matrix.target }}/release/conductty-server" "${APP_DIR}/Contents/MacOS/"
+          mkdir -p "${APP_DIR}/Contents/Resources/completions"
+          cp crates/term-core/shell-integration/zsh/_conductty "${APP_DIR}/Contents/Resources/completions/_conductty"
 
           ICONSET="dist/AppIcon.iconset"
           mkdir -p "${ICONSET}"
