@@ -3645,6 +3645,7 @@ dependencies = [
  "egui-winit",
  "global-hotkey",
  "image",
+ "libc",
  "serde",
  "serde_json",
  "term-core",
@@ -3653,6 +3654,7 @@ dependencies = [
  "term-render",
  "tokio",
  "wgpu",
+ "windows-sys 0.59.0",
  "winit",
  "wry",
 ]

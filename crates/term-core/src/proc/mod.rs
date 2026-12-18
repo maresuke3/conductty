@@ -15,6 +15,13 @@ mod windows;
 use windows as os;
 pub mod wsl;
 
+/// このマシンのホスト名（OSC 7 のホストが自分かを確かめる）。初めの 1 回だけ OS に問い合わせる
+pub fn local_hostname() -> Option<&'static str> {
+    static HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| os::hostname().filter(|h| !h.is_empty()))
+        .as_deref()
+}
+
 /// OS 非依存のプロセス情報。`name` は実行ファイル名（`comm`）、`cmdline` は argv
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProcessInfo {

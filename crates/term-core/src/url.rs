@@ -1,4 +1,4 @@
-use crate::grid::Cell;
+use crate::cell::Cell;
 
 /// ホバー中または検出されたリンクの行・列スパンと URL。
 #[derive(Debug, Clone, PartialEq, Eq)]

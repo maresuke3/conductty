@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/maresuke3/conductty/releases/latest";
+/// `browser_download_url` of this repo's release assets; curl then follows GitHub's CDN redirect (HTTPS only).
+const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/maresuke3/conductty/releases/download/";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn print_version() {
@@ -46,8 +48,7 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 fn update(check: bool, force: bool) -> Result<(), String> {
-    let body = run_cmd(Command::new("curl").args([
-        "-fsSL",
+    let body = run_cmd(curl().args([
         "-H",
         "Accept: application/vnd.github+json",
         LATEST_RELEASE_API,
@@ -87,9 +88,7 @@ fn update(check: bool, force: bool) -> Result<(), String> {
     let (archive_name, archive_url) = select_archive(&assets, target)
         .ok_or_else(|| format!("release {tag} has no archive for {target}"))?;
 
-    let tmp = std::env::temp_dir().join(format!("conductty-update-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    let tmp = create_private_temp_dir("conductty-update")?;
     let result = download_and_install(&tmp, &assets, archive_name, archive_url, tag);
     let _ = fs::remove_dir_all(&tmp);
     result
@@ -112,23 +111,19 @@ fn download_and_install(
     println!("downloading {archive_name} ...");
     download(archive_url, &archive)?;
 
-    match select_sums(assets, std::env::consts::OS) {
-        Some(sums_url) => {
-            let sums_path = tmp.join("SHA256SUMS.txt");
-            download(sums_url, &sums_path)?;
-            let sums = fs::read_to_string(&sums_path).map_err(|e| e.to_string())?;
-            let expected = find_checksum(&sums, archive_name)
-                .ok_or_else(|| format!("{archive_name} not listed in SHA256SUMS"))?;
-            let actual = sha256(&archive)?;
-            if actual != expected {
-                return Err(format!(
-                    "checksum mismatch for {archive_name}: expected {expected}, got {actual}"
-                ));
-            }
-            println!("checksum OK");
-        }
-        None => eprintln!("warning: no SHA256SUMS in release; skipping checksum verification"),
+    let sums_url = require_sums(assets, std::env::consts::OS)?;
+    let sums_path = tmp.join("SHA256SUMS.txt");
+    download(sums_url, &sums_path)?;
+    let sums = fs::read_to_string(&sums_path).map_err(|e| e.to_string())?;
+    let expected = find_checksum(&sums, archive_name)
+        .ok_or_else(|| format!("{archive_name} not listed in SHA256SUMS"))?;
+    let actual = sha256(&archive)?;
+    if actual != expected {
+        return Err(format!(
+            "checksum mismatch for {archive_name}: expected {expected}, got {actual}"
+        ));
     }
+    println!("checksum OK");
 
     let extract = tmp.join("extract");
     fs::create_dir_all(&extract).map_err(|e| e.to_string())?;
@@ -244,9 +239,7 @@ fn create_local_signing_identity(name: &str) -> Result<String, String> {
     if !keychain.exists() {
         return Err(format!("login keychain not found: {}", keychain.display()));
     }
-    let tmp = std::env::temp_dir().join(format!("conductty-cert-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    let tmp = create_private_temp_dir("conductty-cert")?;
 
     let res = (|| -> Result<String, String> {
         let cnf_path = tmp.join("openssl.cnf");
@@ -297,7 +290,7 @@ fn create_local_signing_identity(name: &str) -> Result<String, String> {
                 .arg(&p12_path)
                 .arg("-k")
                 .arg(&keychain)
-                .args(["-P", "conductty", "-T", "/usr/bin/codesign", "-A"]),
+                .args(["-P", "conductty", "-T", "/usr/bin/codesign"]),
         )?;
 
         run_cmd(
@@ -432,14 +425,55 @@ fn run_cmd(cmd: &mut Command) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// curl that refuses any non-HTTPS URL, including redirect targets.
+fn curl() -> Command {
+    let mut cmd = Command::new("curl");
+    cmd.args(["--proto", "=https", "--proto-redir", "=https", "-fsSL"]);
+    cmd
+}
+
+fn is_allowed_download_url(url: &str) -> bool {
+    // curl collapses `..` segments, which could escape the prefix.
+    url.starts_with(RELEASE_DOWNLOAD_PREFIX)
+        && !url.contains("..")
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 fn download(url: &str, dest: &Path) -> Result<(), String> {
-    run_cmd(
-        Command::new("curl")
-            .args(["-fsSL", "--retry", "2", "-o"])
-            .arg(dest)
-            .arg(url),
-    )
-    .map(|_| ())
+    if !is_allowed_download_url(url) {
+        return Err(format!("refusing to download from unexpected URL: {url}"));
+    }
+    run_cmd(curl().args(["--retry", "2", "-o"]).arg(dest).arg(url)).map(|_| ())
+}
+
+/// Fresh, unpredictable directory created exclusively (never reuses an existing path), 0700 on Unix.
+fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    use std::hash::{BuildHasher, Hasher};
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    let mut last_err = None;
+    for _ in 0..8 {
+        // RandomState is seeded from OS randomness; mixing in time keeps names unique per call.
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        );
+        h.write_u32(std::process::id());
+        let dir = std::env::temp_dir().join(format!("{prefix}-{:016x}", h.finish()));
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(format!("create {}: {e}", dir.display())),
+        }
+    }
+    Err(format!(
+        "create temp dir: {}",
+        last_err.map_or_else(String::new, |e| e.to_string())
+    ))
 }
 
 #[cfg(not(windows))]
@@ -562,6 +596,12 @@ fn select_archive<'a>(assets: &[(&'a str, &'a str)], target: &str) -> Option<(&'
         .find(|(name, _)| name.contains(target) && name.ends_with(ext))
 }
 
+fn require_sums<'a>(assets: &[(&'a str, &'a str)], os: &str) -> Result<&'a str, String> {
+    select_sums(assets, os).ok_or_else(|| {
+        "release has no SHA256SUMS; refusing to install an unverified archive".into()
+    })
+}
+
 /// Prefer the OS-specific sums file (per-platform releases), fall back to the combined one.
 fn select_sums<'a>(assets: &[(&'a str, &'a str)], os: &str) -> Option<&'a str> {
     let os_specific = format!("SHA256SUMS-{os}.txt");
@@ -634,6 +674,58 @@ mod tests {
         assert_eq!(select_sums(&assets, "macos"), Some("u-sums-mac"));
         assert_eq!(select_sums(&assets, "linux"), Some("u-sums"));
         assert_eq!(select_sums(&assets[..3], "linux"), None);
+    }
+
+    #[test]
+    fn download_urls_are_limited_to_this_repos_https_release_assets() {
+        assert!(is_allowed_download_url(
+            "https://github.com/maresuke3/conductty/releases/download/v1.0.0/SHA256SUMS.txt"
+        ));
+        for bad in [
+            "http://github.com/maresuke3/conductty/releases/download/v1/a.tar.gz",
+            "https://github.com.evil.example/maresuke3/conductty/releases/download/v1/a",
+            "https://github.com@evil.example/maresuke3/conductty/releases/download/v1/a",
+            "https://github.com/other/conductty/releases/download/v1/a.tar.gz",
+            "https://github.com/maresuke3/conductty/releases/download/../../../x/y/a",
+            "https://github.com/maresuke3/conductty/releases/download/v1/a b",
+            "file:///etc/passwd",
+            "",
+        ] {
+            assert!(!is_allowed_download_url(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn curl_is_restricted_to_https_including_redirects() {
+        let cmd = curl();
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(cmd.get_program(), "curl");
+        assert!(args.windows(2).any(|w| w == ["--proto", "=https"]));
+        assert!(args.windows(2).any(|w| w == ["--proto-redir", "=https"]));
+    }
+
+    #[test]
+    fn missing_sha256sums_is_an_error() {
+        let assets = [("conductty-v1-aarch64-apple-darwin.tar.gz", "u")];
+        assert!(require_sums(&assets, "macos").is_err());
+        let assets = [("SHA256SUMS.txt", "u-sums")];
+        assert_eq!(require_sums(&assets, "macos"), Ok("u-sums"));
+    }
+
+    #[test]
+    fn private_temp_dir_is_fresh_and_owner_only() {
+        let a = create_private_temp_dir("conductty-test").unwrap();
+        let b = create_private_temp_dir("conductty-test").unwrap();
+        assert_ne!(a, b);
+        assert!(a.is_dir() && b.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&a).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        fs::remove_dir(&a).unwrap();
+        fs::remove_dir(&b).unwrap();
     }
 
     #[test]

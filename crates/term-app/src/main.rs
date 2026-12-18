@@ -1,15 +1,14 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod agent_alert;
-mod agent_integration;
 mod agent_usage;
 mod browser;
+mod cli;
 mod markdown_html;
 mod notify;
+mod platform;
 mod review;
 mod terminal_mouse;
-mod theme_picker;
-mod updater;
 mod win_backdrop;
 
 use std::collections::HashMap;
@@ -47,15 +46,17 @@ use term_core::mouse::{
     MouseAction, MouseButton as CoreMouseButton, MouseEvent as CoreMouseEvent, encode_mouse,
 };
 use term_core::pty::PtySession;
+use term_core::sanitize::paste_bytes;
 use term_core::url::HoveredLink;
 use term_drawer::{
     DrawerEffect, DrawerItem, DrawerSection, DrawerSnapshot, fetch_plugin_snapshot,
-    format_item_for_pane, invoke_plugin_action, validate_http_url,
+    format_item_for_pane, invoke_plugin_action,
 };
 use term_mux::{
-    AgentInfo, MAX_IPC_REQUEST_BYTES, MUX_PROTOCOL_VERSION, MuxRequest, MuxResponse, PaneInfo,
+    AgentInfo, MAX_IPC_CONNECTIONS, MUX_PROTOCOL_VERSION, MuxRequest, MuxResponse, PaneInfo,
     SpaceInfo, SpawnKind, ipc_addr, mux_server_addr, parse_authenticated_request,
-    read_bounded_line, read_or_create_ipc_token, send_request, split_dir_for_spawn,
+    read_ipc_request_line, read_or_create_ipc_token, send_request, serve_ipc_connections,
+    split_dir_for_spawn,
 };
 use term_render::{DrawGlyphCell, GlyphStr, TermTextRenderer, bg_from_rgb};
 use terminal_mouse::{
@@ -1431,25 +1432,21 @@ impl App {
             let Ok(listener) = TcpListener::bind(&bind_addr).await else {
                 return;
             };
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
+            serve_ipc_connections(listener, MAX_IPC_CONNECTIONS, "[conductty]", |stream| {
                 let proxy = proxy.clone();
                 let ipc_token = Arc::clone(&ipc_token);
-                tokio::spawn(async move {
+                async move {
                     let (reader, mut writer) = stream.into_split();
                     let mut buf_reader = BufReader::new(reader);
+                    let mut first = true;
                     loop {
-                        let read_res = tokio::time::timeout(
-                            Duration::from_secs(30),
-                            read_bounded_line(&mut buf_reader, MAX_IPC_REQUEST_BYTES),
-                        )
-                        .await;
+                        let read_res =
+                            read_ipc_request_line(&mut buf_reader, &ipc_token, first).await;
+                        first = false;
                         let line = match read_res {
-                            Ok(Ok(Some(line))) => line,
-                            Ok(Ok(None)) => break,
-                            Ok(Err(e)) => {
+                            Ok(Some(line)) => line,
+                            Ok(None) => break,
+                            Err(e) => {
                                 if let Ok(mut json) =
                                     serde_json::to_string(&MuxResponse::Error { message: e })
                                 {
@@ -1458,7 +1455,6 @@ impl App {
                                 }
                                 break;
                             }
-                            Err(_) => break,
                         };
                         let (resp, should_close) =
                             match parse_authenticated_request(&line, &ipc_token) {
@@ -1494,8 +1490,9 @@ impl App {
                             break;
                         }
                     }
-                });
-            }
+                }
+            })
+            .await;
         });
     }
 
@@ -1837,7 +1834,7 @@ impl App {
     fn apply_drawer_effects(&mut self, effects: Vec<DrawerEffect>) {
         for eff in effects {
             match eff {
-                DrawerEffect::OpenUrl { url } => open_url(&url),
+                DrawerEffect::OpenUrl { url } => platform::open_url(&url),
                 DrawerEffect::PreviewUrl { url } => {
                     self.open_url_by_config(url);
                 }
@@ -1879,7 +1876,7 @@ impl App {
         if let Some(first_act) = item.actions.first() {
             self.trigger_floating_plugin_action(plugin_idx, first_act.id.clone(), Some(item.id));
         } else if !item.url.is_empty() {
-            open_url(&item.url);
+            platform::open_url(&item.url);
             self.floating_plugin_idx = None;
         } else if let Some(send) = &item.send_text
             && !send.trim().is_empty()
@@ -2093,7 +2090,6 @@ impl App {
         if let Ok(text) = cb.get_text()
             && !text.is_empty()
         {
-            let normalized = text.replace("\r\n", "\n");
             let focused = self.active_target_pane();
             if let Some(pane) = self.overlay_runtime_mut(focused) {
                 let bracketed = if let Ok(mut g) = pane.grid.lock() {
@@ -2102,34 +2098,17 @@ impl App {
                 } else {
                     false
                 };
-                if bracketed {
-                    let mut payload = Vec::with_capacity(normalized.len() + 12);
-                    payload.extend_from_slice(b"\x1b[200~");
-                    payload.extend_from_slice(normalized.as_bytes());
-                    payload.extend_from_slice(b"\x1b[201~");
-                    let _ = pane.pty.write_bytes(&payload);
-                } else {
-                    let _ = pane.pty.write_bytes(normalized.as_bytes());
-                }
+                let _ = pane.pty.write_bytes(&paste_bytes(&text, bracketed));
             } else if self.config.features.multiplexer_mode {
                 let bracketed = self
                     .mux_snapshots
                     .get(&focused)
                     .is_some_and(|s| s.bracketed_paste);
-                let payload = if bracketed {
-                    let mut p = Vec::with_capacity(normalized.len() + 12);
-                    p.extend_from_slice(b"\x1b[200~");
-                    p.extend_from_slice(normalized.as_bytes());
-                    p.extend_from_slice(b"\x1b[201~");
-                    p
-                } else {
-                    normalized.into_bytes()
-                };
                 let _ = self.rt.block_on(send_request(
                     &mux_server_addr(),
                     &MuxRequest::ResetScroll { pane_id: focused },
                 ));
-                self.write_pane_bytes(focused, payload);
+                self.write_pane_bytes(focused, paste_bytes(&text, bracketed));
             } else if let Some(pane) = self.panes.get_mut(&focused) {
                 let bracketed = if let Ok(mut g) = pane.grid.lock() {
                     g.reset_scroll();
@@ -2137,15 +2116,7 @@ impl App {
                 } else {
                     false
                 };
-                if bracketed {
-                    let mut payload = Vec::with_capacity(normalized.len() + 12);
-                    payload.extend_from_slice(b"\x1b[200~");
-                    payload.extend_from_slice(normalized.as_bytes());
-                    payload.extend_from_slice(b"\x1b[201~");
-                    let _ = pane.pty.write_bytes(&payload);
-                } else {
-                    let _ = pane.pty.write_bytes(normalized.as_bytes());
-                }
+                let _ = pane.pty.write_bytes(&paste_bytes(&text, bracketed));
             }
         }
     }
@@ -2450,7 +2421,7 @@ impl App {
                     window.request_redraw();
                 }
             }
-            LinkOpenTarget::ExternalBrowser => open_url(&url),
+            LinkOpenTarget::ExternalBrowser => platform::open_url(&url),
         }
     }
 
@@ -2469,7 +2440,7 @@ impl App {
     }
 
     fn save_session(&self) {
-        if let Some(path) = session_file_path() {
+        if let Some(path) = platform::session_file_path() {
             let names: Vec<String> = self
                 .manager
                 .workspaces
@@ -2547,7 +2518,7 @@ impl App {
                 }
             }
             LinkOpenTarget::ExternalBrowser => {
-                open_url(&url);
+                platform::open_url(&url);
             }
         }
     }
@@ -2594,27 +2565,32 @@ impl App {
 
     /// OSC 52 でアプリに頼まれたクリップボードへの書き込みを反映する
     fn apply_clipboard_writes(&mut self) {
+        let policy = self.config.features.osc52_write;
+        let focused = self.active_target_pane();
         if self.config.features.multiplexer_mode {
             let writes: Vec<(PaneId, u64, String)> = self
                 .mux_snapshots
-                .iter()
-                .filter_map(|(id, snap)| snap.clipboard_write.clone().map(|(seq, t)| (*id, seq, t)))
+                .iter_mut()
+                .filter_map(|(id, snap)| snap.clipboard_write.take().map(|(seq, t)| (*id, seq, t)))
                 .filter(|(id, seq, _)| self.clipboard_applied.get(id).is_none_or(|done| seq > done))
                 .collect();
             for (pane_id, seq, text) in writes {
                 self.clipboard_applied.insert(pane_id, seq);
-                self.set_clipboard_text(&text);
+                if policy.allows(pane_id == focused) {
+                    self.set_clipboard_text(&text);
+                }
             }
             return;
         }
-        let writes: Vec<String> = self
+        let writes: Vec<(PaneId, String)> = self
             .panes
-            .values()
-            .filter_map(|p| p.grid.lock().ok()?.clipboard_write.take())
-            .map(|(_, text)| text)
+            .iter()
+            .filter_map(|(id, p)| Some((*id, p.grid.lock().ok()?.clipboard_write.take()?.1)))
             .collect();
-        for text in writes {
-            self.set_clipboard_text(&text);
+        for (pane_id, text) in writes {
+            if policy.allows(pane_id == focused) {
+                self.set_clipboard_text(&text);
+            }
         }
     }
 
@@ -2734,7 +2710,7 @@ impl App {
             return;
         }
         self.last_sound_at = Some(now);
-        play_notification_sound();
+        platform::play_notification_sound();
     }
 
     fn pane_modes(&self, pane_id: PaneId) -> TerminalModes {
@@ -3093,12 +3069,7 @@ impl App {
     fn send_text_to_pane(&mut self, target: PaneId, text: &str) {
         if let Some(pane) = self.overlay_runtime_mut(target) {
             let bracketed = pane.grid.lock().map(|g| g.bracketed_paste).unwrap_or(false);
-            if bracketed {
-                let wrapped = format!("\x1b[200~{text}\x1b[201~");
-                let _ = pane.pty.write_bytes(wrapped.as_bytes());
-            } else {
-                let _ = pane.pty.write_bytes(text.as_bytes());
-            }
+            let _ = pane.pty.write_bytes(&paste_bytes(text, bracketed));
             return;
         }
         if self.config.features.multiplexer_mode {
@@ -3106,23 +3077,13 @@ impl App {
                 .mux_snapshots
                 .get(&target)
                 .is_some_and(|s| s.bracketed_paste);
-            let payload = if bracketed {
-                format!("\x1b[200~{text}\x1b[201~")
-            } else {
-                text.to_string()
-            };
             self.send_mux_action(MuxRequest::WriteBytes {
                 pane_id: target,
-                bytes: payload.into_bytes(),
+                bytes: paste_bytes(text, bracketed),
             });
         } else if let Some(pane) = self.panes.get_mut(&target) {
             let bracketed = pane.grid.lock().map(|g| g.bracketed_paste).unwrap_or(false);
-            if bracketed {
-                let wrapped = format!("\x1b[200~{text}\x1b[201~");
-                let _ = pane.pty.write_bytes(wrapped.as_bytes());
-            } else {
-                let _ = pane.pty.write_bytes(text.as_bytes());
-            }
+            let _ = pane.pty.write_bytes(&paste_bytes(text, bracketed));
         }
     }
 
@@ -3732,7 +3693,7 @@ impl App {
             Action::DrawerOpen => {
                 if let Some(item) = self.selected_drawer_item() {
                     if !item.url.is_empty() {
-                        open_url(&item.url);
+                        platform::open_url(&item.url);
                     } else if item.body.as_ref().is_some_and(|b| !b.is_empty()) {
                         self.open_body_preview(item);
                     } else if let Some(first_act) = item.actions.first() {
@@ -4108,7 +4069,6 @@ impl App {
                                 && let Ok(text) = cb.get_text()
                                 && !text.is_empty()
                             {
-                                let normalized = text.replace("\r\n", "\n");
                                 let bracketed = q
                                     .runtime
                                     .grid
@@ -4119,15 +4079,7 @@ impl App {
                                         g.bracketed_paste
                                     })
                                     .unwrap_or(false);
-                                if bracketed {
-                                    let mut p = Vec::with_capacity(normalized.len() + 12);
-                                    p.extend_from_slice(b"\x1b[200~");
-                                    p.extend_from_slice(normalized.as_bytes());
-                                    p.extend_from_slice(b"\x1b[201~");
-                                    let _ = q.runtime.pty.write_bytes(&p);
-                                } else {
-                                    let _ = q.runtime.pty.write_bytes(normalized.as_bytes());
-                                }
+                                let _ = q.runtime.pty.write_bytes(&paste_bytes(&text, bracketed));
                             }
                         }
                         InputDecision::SendToPty(bytes) => {
@@ -4354,6 +4306,7 @@ impl ApplicationHandler<UserEvent> for App {
             if no_focus {
                 attrs = attrs
                     .with_active(false)
+                    .with_visible(false)
                     .with_position(winit::dpi::PhysicalPosition::new(-32000, -32000));
             }
             #[cfg(target_os = "windows")]
@@ -9181,7 +9134,7 @@ impl ApplicationHandler<UserEvent> for App {
                     need_redraw = true;
                 }
                 if let Some(url) = fb_open_external {
-                    open_url(&url);
+                    platform::open_url(&url);
                 }
                 if fb_close_requested {
                     self.close_floating_browser();
@@ -9341,7 +9294,7 @@ impl ApplicationHandler<UserEvent> for App {
                     need_redraw = true;
                 }
                 if let Some(url) = open_url_target {
-                    open_url(&url);
+                    platform::open_url(&url);
                 }
                 if let Some(text) = send_to_pane_text {
                     self.send_text_to_focused_pane(&text);
@@ -9870,69 +9823,6 @@ fn parse_calendar_time_range(subtitle: &str) -> Option<(u16, u16)> {
     }
 }
 
-fn current_local_minutes() -> Option<u16> {
-    #[cfg(unix)]
-    {
-        #[repr(C)]
-        struct Tm {
-            tm_sec: i32,
-            tm_min: i32,
-            tm_hour: i32,
-            tm_mday: i32,
-            tm_mon: i32,
-            tm_year: i32,
-            tm_wday: i32,
-            tm_yday: i32,
-            tm_isdst: i32,
-            tm_gmtoff: isize,
-            tm_zone: *const i8,
-        }
-        unsafe extern "C" {
-            fn time(tloc: *mut isize) -> isize;
-            fn localtime_r(timep: *const isize, result: *mut Tm) -> *mut Tm;
-        }
-        let mut now: isize = 0;
-        let mut tm = std::mem::MaybeUninit::<Tm>::uninit();
-        unsafe {
-            time(&mut now);
-            if localtime_r(&now, tm.as_mut_ptr()).is_null() {
-                return None;
-            }
-            let tm = tm.assume_init();
-            let h = u16::try_from(tm.tm_hour).ok()?;
-            let m = u16::try_from(tm.tm_min).ok()?;
-            Some((h * 60 + m).min(1440))
-        }
-    }
-    #[cfg(windows)]
-    {
-        #[repr(C)]
-        struct SystemTime {
-            w_year: u16,
-            w_month: u16,
-            w_day_of_week: u16,
-            w_day: u16,
-            w_hour: u16,
-            w_minute: u16,
-            w_second: u16,
-            w_milliseconds: u16,
-        }
-        unsafe extern "system" {
-            fn GetLocalTime(lp_system_time: *mut SystemTime);
-        }
-        let mut st = std::mem::MaybeUninit::<SystemTime>::uninit();
-        unsafe {
-            GetLocalTime(st.as_mut_ptr());
-            let st = st.assume_init();
-            Some((st.w_hour * 60 + st.w_minute).min(1440))
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        None
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_drawer_section_inner(
     ui: &mut egui::Ui,
@@ -10269,7 +10159,7 @@ fn render_calendar_timeline_pane(
         }
 
         // 現在時刻インジケータ
-        if let Some(now_min) = current_local_minutes()
+        if let Some(now_min) = platform::current_local_minutes()
             && (TIMELINE_START_MIN..=TIMELINE_END_MIN).contains(&now_min)
         {
             let now_x = x_for_min(now_min);
@@ -11512,22 +11402,8 @@ fn save_session_names(path: &std::path::Path, names: &[String]) {
     }
 }
 
-fn session_file_path() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        return Some(
-            PathBuf::from(appdata)
-                .join("conductty")
-                .join("session.json"),
-        );
-    }
-    std::env::var("HOME")
-        .ok()
-        .map(|h| PathBuf::from(h).join(".config/conductty/session.json"))
-}
-
 fn load_saved_workspace_names() -> Option<Vec<String>> {
-    let path = session_file_path()?;
+    let path = platform::session_file_path()?;
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
@@ -11583,78 +11459,6 @@ fn find_pane_location(manager: &WorkspaceManager, pane_id: PaneId) -> Option<(us
     None
 }
 
-fn play_notification_sound() {
-    #[cfg(target_os = "windows")]
-    {
-        #[link(name = "winmm")]
-        unsafe extern "system" {
-            fn PlaySoundW(
-                psz_sound: *const u8,
-                hmod: *mut core::ffi::c_void,
-                fdw_sound: u32,
-            ) -> i32;
-        }
-        // SND_SYNC (0x0) | SND_NODEFAULT (0x2) | SND_MEMORY (0x4)
-        const SND_FLAGS: u32 = 0x0000_0004 | 0x0000_0002;
-        std::thread::spawn(|| {
-            let wav = build_chime_wav();
-            unsafe {
-                let _ = PlaySoundW(wav.as_ptr(), core::ptr::null_mut(), SND_FLAGS);
-            }
-        });
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("afplay")
-            .arg("/System/Library/Sounds/Glass.aiff")
-            .spawn();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // 環境に応じて利用可能なサウンド再生コマンドを試す
-        if Command::new("canberra-gtk-play")
-            .args(["-i", "message-new-instant"])
-            .spawn()
-            .is_err()
-        {
-            let _ = Command::new("paplay")
-                .arg("/usr/share/sounds/freedesktop/stereo/complete.oga")
-                .spawn();
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn build_chime_wav() -> Vec<u8> {
-    const SAMPLE_RATE: u32 = 22_050;
-    const DURATION_MS: u32 = 220;
-    let total_samples = (SAMPLE_RATE * DURATION_MS / 1000) as usize;
-    let data_bytes = (total_samples * 2) as u32;
-    let mut buf = Vec::with_capacity(44 + data_bytes as usize);
-    buf.extend_from_slice(b"RIFF");
-    buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
-    buf.extend_from_slice(b"WAVEfmt ");
-    buf.extend_from_slice(&16u32.to_le_bytes());
-    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    buf.extend_from_slice(&1u16.to_le_bytes()); // Mono
-    buf.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-    buf.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
-    buf.extend_from_slice(&2u16.to_le_bytes());
-    buf.extend_from_slice(&16u16.to_le_bytes());
-    buf.extend_from_slice(b"data");
-    buf.extend_from_slice(&data_bytes.to_le_bytes());
-    let half = total_samples / 2;
-    for i in 0..total_samples {
-        let t = i as f32 / SAMPLE_RATE as f32;
-        let freq = if i < half { 880.0 } else { 1174.66 };
-        let local_t = (i % half) as f32 / half as f32;
-        let env = (local_t * 12.0).min(1.0) * (1.0 - local_t).powf(1.5);
-        let sample = ((2.0 * std::f32::consts::PI * freq * t).sin() * env * 9000.0) as i16;
-        buf.extend_from_slice(&sample.to_le_bytes());
-    }
-    buf
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinkOpenTarget {
     FloatingBrowser,
@@ -11683,35 +11487,6 @@ fn decide_link_open_target(
         UrlOpenTarget::Floating => LinkOpenTarget::FloatingBrowser,
         UrlOpenTarget::Drawer => LinkOpenTarget::RightDrawer,
         UrlOpenTarget::External => LinkOpenTarget::ExternalBrowser,
-    }
-}
-
-fn open_url(url: &str) {
-    let Ok(safe_url) = validate_http_url(url) else {
-        return;
-    };
-
-    #[cfg(target_os = "macos")]
-    let _ = Command::new("open").args(["--", safe_url]).spawn();
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = Command::new("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler", safe_url])
-            .creation_flags(0x0800_0000)
-            .spawn();
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        if std::env::var_os("WSL_DISTRO_NAME").is_some() {
-            let _ = Command::new("rundll32.exe")
-                .args(["url.dll,FileProtocolHandler", safe_url])
-                .spawn();
-        } else {
-            let _ = Command::new("xdg-open").arg(safe_url).spawn();
-        }
     }
 }
 
@@ -12129,696 +11904,11 @@ fn to_core_key_event(event: &WinitKeyEvent, mods: ModifiersState) -> Option<Core
     })
 }
 
-fn send_ipc_with_wsl_fallback(
-    args: &[String],
-    req: &MuxRequest,
-    rt: &tokio::runtime::Runtime,
-) -> Result<MuxResponse, String> {
-    if std::env::var_os("CONDUCTTY_MUX_ADDR").is_some() {
-        return rt.block_on(send_request(&mux_server_addr(), req));
-    }
-    if std::env::var_os("CONDUCTTY_IPC_ADDR").is_some() {
-        return rt.block_on(send_request(&ipc_addr(), req));
-    }
-    if let Ok(resp) = rt.block_on(send_request(&mux_server_addr(), req)) {
-        return Ok(resp);
-    }
-    match rt.block_on(send_request(&ipc_addr(), req)) {
-        Ok(resp) => Ok(resp),
-        Err(err) if cfg!(target_os = "linux") && std::env::var_os("WSL_DISTRO_NAME").is_some() => {
-            // WSL2 上で Windows 版 conductty.exe が動いている場合、PATH 上の Windows 側バイナリへフォワードする
-            if let Ok(status) = Command::new("conductty.exe").args(&args[1..]).status() {
-                std::process::exit(status.code().unwrap_or(1));
-            }
-            Err(err)
-        }
-        Err(err) => Err(err),
-    }
-}
-
-fn print_cli_help() {
-    println!(
-        "conductty CLI subcommands:
-  panes | pane list                 List all panes
-  spaces | space list               List all spaces (workspaces)
-  agents | agent list               List detected AI agents and statuses
-  capture <pane_id>                 Print visible text of a pane
-  send <pane_id> <text>             Send keys/command to a pane
-  broadcast <text>                  Broadcast keys/command to all panes
-  split [--right | --down]          Split focused pane
-  new-tab                           Create a new tab
-  new-space [name]                  Create a new space (workspace)
-  focus <pane_id>                   Focus a pane
-  rename-tab <name>                 Rename the active tab (empty to reset)
-  rename-pane <pane_id> <name>      Rename a pane (empty to reset)
-  kill-pane <pane_id>               Close a pane
-  kill-space <idx_or_name>          Close a space (except Master Space)
-  agent-report [--pane <id>] --status <run|ask|wait|done|clear> [--summary <text>] [--agent <name>]
-                                    Report AI agent status (defaults to $CONDUCTTY_PANE_ID)
-  integration <install|uninstall> <claude|antigravity> [--path <file>]
-                                    Add/remove AI agent hooks in ~/.claude/settings.json or ~/.gemini/config/hooks.json
-  theme [list]                      Pick a theme with live preview (plain list when piped)
-  theme <name>                      Save theme to config and apply it to running conductty
-  update [--check] [--force]        Update conductty from the latest GitHub release
-  version | --version | -V          Print version"
-    );
-}
-
-fn send_cli_action_ok(
-    args: &[String],
-    req: &MuxRequest,
-    rt: &tokio::runtime::Runtime,
-    ok_msg: &str,
-) -> i32 {
-    match send_ipc_with_wsl_fallback(args, req, rt) {
-        Ok(MuxResponse::Ok { .. }) | Ok(MuxResponse::State { .. }) => {
-            println!("{ok_msg}");
-            0
-        }
-        Ok(MuxResponse::Error { message }) => {
-            eprintln!("error: {message}");
-            1
-        }
-        Ok(other) => {
-            eprintln!("unexpected response: {other:?}");
-            1
-        }
-        Err(err) => {
-            eprintln!("{err}");
-            1
-        }
-    }
-}
-
-fn run_theme_cli(args: &[String], rt: &tokio::runtime::Runtime) -> i32 {
-    // `conductty theme Tokyo Night Storm` のように引用符なしの複数語も受け付ける
-    let name = args[2..].join(" ");
-    let canonical = if name.is_empty() || name == "list" {
-        use std::io::IsTerminal;
-        let current = AppConfig::load().appearance.theme;
-        if !(cfg!(unix) && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
-            theme_picker::print_list(&current);
-            return 0;
-        }
-        // ライブプレビュー: conductty 未起動なら接続失敗を無視して色見本だけで操作できる
-        let preview = |theme: &str| {
-            let req = MuxRequest::SetTheme {
-                theme: theme.to_string(),
-            };
-            let _ = rt.block_on(send_request(&ipc_addr(), &req));
-        };
-        match theme_picker::run(&current, &preview) {
-            Ok(Some(selected)) => selected.to_string(),
-            result => {
-                preview(&current);
-                if let Err(err) = result {
-                    eprintln!("error: {err}");
-                    return 1;
-                }
-                println!("theme unchanged: {current}");
-                return 0;
-            }
-        }
-    } else {
-        let Some((canonical, _)) = find_theme(&name) else {
-            eprintln!("error: unknown theme: {name}");
-            theme_picker::print_list(&AppConfig::load().appearance.theme);
-            return 1;
-        };
-        canonical
-    };
-    match AppConfig::save_theme_to_config(&canonical) {
-        Ok(path) => println!("saved theme \"{canonical}\" to {}", path.display()),
-        Err(err) => {
-            eprintln!("error: {err}");
-            return 1;
-        }
-    }
-    // テーマは GUI 側で描画するため、mux サーバーを経由せず GUI の IPC に直接送る
-    let req = MuxRequest::SetTheme { theme: canonical };
-    match rt.block_on(send_request(&ipc_addr(), &req)) {
-        Ok(MuxResponse::Ok { .. }) => println!("applied to running conductty"),
-        Ok(MuxResponse::Error { message }) => {
-            eprintln!("warning: running conductty did not apply the theme: {message}")
-        }
-        Ok(other) => eprintln!("warning: unexpected response: {other:?}"),
-        Err(_) => println!("conductty is not running; the theme will be used on next launch"),
-    }
-    0
-}
-
-fn run_cli_subcommand(args: &[String], rt: &tokio::runtime::Runtime) -> Option<i32> {
-    let sub = args.get(1)?.as_str();
-    let sub2 = args.get(2).map(String::as_str);
-    match (sub, sub2) {
-        ("help" | "--help" | "-h", _) => {
-            print_cli_help();
-            Some(0)
-        }
-        ("version" | "--version" | "-V", _) => {
-            updater::print_version();
-            Some(0)
-        }
-        ("update", _) => Some(updater::run(&args[2..])),
-        ("theme", _) => Some(run_theme_cli(args, rt)),
-        ("panes", _) | ("pane", Some("list")) => {
-            match send_ipc_with_wsl_fallback(args, &MuxRequest::ListPanes, rt) {
-                Ok(MuxResponse::Panes { panes }) => {
-                    for p in panes {
-                        let mark = if p.focused { " *" } else { "" };
-                        let name_suffix = p
-                            .name
-                            .as_deref()
-                            .map(|n| format!(" ({n})"))
-                            .unwrap_or_default();
-                        println!(
-                            "[{}] {} / Tab {}{}{}",
-                            p.pane_id, p.workspace, p.tab_index, name_suffix, mark
-                        );
-                    }
-                    Some(0)
-                }
-                Ok(other) => {
-                    eprintln!("unexpected response: {other:?}");
-                    Some(1)
-                }
-                Err(err) => {
-                    eprintln!("{err}");
-                    Some(1)
-                }
-            }
-        }
-        ("spaces", _) | ("space", Some("list")) => {
-            match send_ipc_with_wsl_fallback(args, &MuxRequest::ListSpaces, rt) {
-                Ok(MuxResponse::Spaces { spaces }) => {
-                    for s in spaces {
-                        let mark = if s.active { " *" } else { "" };
-                        println!(
-                            "[{}] {} ({} tabs, {} panes){}",
-                            s.index, s.name, s.tabs, s.panes, mark
-                        );
-                    }
-                    Some(0)
-                }
-                Ok(other) => {
-                    eprintln!("unexpected response: {other:?}");
-                    Some(1)
-                }
-                Err(err) => {
-                    eprintln!("{err}");
-                    Some(1)
-                }
-            }
-        }
-        ("agents", _) | ("agent", Some("list")) => {
-            match send_ipc_with_wsl_fallback(args, &MuxRequest::ListAgents, rt) {
-                Ok(MuxResponse::Agents { agents }) => {
-                    if agents.is_empty() {
-                        println!("no active agents detected");
-                    } else {
-                        for a in agents {
-                            println!(
-                                "[{}] {} ({}) - {} / Tab {} | {}",
-                                a.pane_id, a.kind, a.status, a.workspace, a.tab_index, a.summary
-                            );
-                        }
-                    }
-                    Some(0)
-                }
-                Ok(other) => {
-                    eprintln!("unexpected response: {other:?}");
-                    Some(1)
-                }
-                Err(err) => {
-                    eprintln!("{err}");
-                    Some(1)
-                }
-            }
-        }
-        ("capture", _) => {
-            let Some(pane_str) = args.get(2) else {
-                eprintln!("usage: conductty capture <pane_id>");
-                return Some(2);
-            };
-            let Ok(pane_id) = pane_str.parse::<PaneId>() else {
-                eprintln!("invalid pane_id: {pane_str}");
-                return Some(2);
-            };
-            match send_ipc_with_wsl_fallback(args, &MuxRequest::CapturePane { pane_id }, rt) {
-                Ok(MuxResponse::Captured { text, .. }) => {
-                    println!("{text}");
-                    Some(0)
-                }
-                Ok(MuxResponse::Error { message }) => {
-                    eprintln!("error: {message}");
-                    Some(1)
-                }
-                Ok(other) => {
-                    eprintln!("unexpected response: {other:?}");
-                    Some(1)
-                }
-                Err(err) => {
-                    eprintln!("{err}");
-                    Some(1)
-                }
-            }
-        }
-        ("split", _) => {
-            let kind = match sub2 {
-                Some("--down") | Some("-d") | Some("down") => SpawnKind::SplitDown,
-                _ => SpawnKind::SplitRight,
-            };
-            Some(send_cli_action_ok(
-                args,
-                &MuxRequest::SpawnPane { kind },
-                rt,
-                "pane split",
-            ))
-        }
-        ("new-tab", _) => Some(send_cli_action_ok(
-            args,
-            &MuxRequest::SpawnPane {
-                kind: SpawnKind::NewTab,
-            },
-            rt,
-            "created new tab",
-        )),
-        ("new-space" | "new-workspace", _) => {
-            let req = MuxRequest::SpawnPane {
-                kind: SpawnKind::NewWorkspace,
-            };
-            match send_ipc_with_wsl_fallback(args, &req, rt) {
-                Ok(MuxResponse::State { manager, .. }) => {
-                    let new_idx = manager.workspaces.len().saturating_sub(1);
-                    if let Some(name) = args.get(2) {
-                        let _ = send_ipc_with_wsl_fallback(
-                            args,
-                            &MuxRequest::RenameWorkspace {
-                                idx: new_idx,
-                                name: name.clone(),
-                            },
-                            rt,
-                        );
-                    }
-                    println!("created space [{new_idx}]");
-                    Some(0)
-                }
-                Ok(MuxResponse::Ok { .. }) => {
-                    if let Some(name) = args.get(2)
-                        && let Ok(MuxResponse::Spaces { spaces }) =
-                            send_ipc_with_wsl_fallback(args, &MuxRequest::ListSpaces, rt)
-                    {
-                        let new_idx = spaces.len().saturating_sub(1);
-                        let _ = send_ipc_with_wsl_fallback(
-                            args,
-                            &MuxRequest::RenameWorkspace {
-                                idx: new_idx,
-                                name: name.clone(),
-                            },
-                            rt,
-                        );
-                    }
-                    println!("created new space");
-                    Some(0)
-                }
-                Ok(MuxResponse::Error { message }) => {
-                    eprintln!("error: {message}");
-                    Some(1)
-                }
-                Ok(other) => {
-                    eprintln!("unexpected response: {other:?}");
-                    Some(1)
-                }
-                Err(err) => {
-                    eprintln!("{err}");
-                    Some(1)
-                }
-            }
-        }
-        ("focus", _) => {
-            let Some(pane_str) = args.get(2) else {
-                eprintln!("usage: conductty focus <pane_id>");
-                return Some(2);
-            };
-            let Ok(pane_id) = pane_str.parse::<PaneId>() else {
-                eprintln!("invalid pane_id: {pane_str}");
-                return Some(2);
-            };
-            Some(send_cli_action_ok(
-                args,
-                &MuxRequest::FocusPane { pane_id },
-                rt,
-                &format!("focused pane {pane_id}"),
-            ))
-        }
-        ("rename-tab", _) => {
-            let name = args.get(2).cloned().unwrap_or_default();
-            match send_ipc_with_wsl_fallback(args, &MuxRequest::ListSpaces, rt) {
-                Ok(MuxResponse::Spaces { spaces }) => {
-                    let ws_idx = spaces.iter().position(|s| s.active).unwrap_or(0);
-                    Some(send_cli_action_ok(
-                        args,
-                        &MuxRequest::RenameTab {
-                            ws_idx,
-                            tab_idx: 0,
-                            name,
-                        },
-                        rt,
-                        "renamed tab",
-                    ))
-                }
-                Ok(other) => {
-                    eprintln!("unexpected response: {other:?}");
-                    Some(1)
-                }
-                Err(err) => {
-                    eprintln!("{err}");
-                    Some(1)
-                }
-            }
-        }
-        ("rename-pane", _) => {
-            let Some(pane_str) = args.get(2) else {
-                eprintln!("usage: conductty rename-pane <pane_id> <name>");
-                return Some(2);
-            };
-            let Ok(pane_id) = pane_str.parse::<PaneId>() else {
-                eprintln!("invalid pane_id: {pane_str}");
-                return Some(2);
-            };
-            let name = args.get(3).cloned().unwrap_or_default();
-            Some(send_cli_action_ok(
-                args,
-                &MuxRequest::RenamePane { pane_id, name },
-                rt,
-                &format!("renamed pane {pane_id}"),
-            ))
-        }
-        ("kill-pane", _) => {
-            let Some(pane_str) = args.get(2) else {
-                eprintln!("usage: conductty kill-pane <pane_id>");
-                return Some(2);
-            };
-            let Ok(pane_id) = pane_str.parse::<PaneId>() else {
-                eprintln!("invalid pane_id: {pane_str}");
-                return Some(2);
-            };
-            Some(send_cli_action_ok(
-                args,
-                &MuxRequest::ClosePane { pane_id },
-                rt,
-                &format!("killed pane {pane_id}"),
-            ))
-        }
-        ("kill-space" | "kill-workspace", _) => {
-            let Some(target) = args.get(2) else {
-                eprintln!("usage: conductty kill-space <index_or_name>");
-                return Some(2);
-            };
-            let idx = if let Ok(n) = target.parse::<usize>() {
-                n
-            } else {
-                match send_ipc_with_wsl_fallback(args, &MuxRequest::ListSpaces, rt) {
-                    Ok(MuxResponse::Spaces { spaces }) => {
-                        let Some(found) = spaces
-                            .into_iter()
-                            .find(|s| s.name.eq_ignore_ascii_case(target))
-                        else {
-                            eprintln!("space not found: {target}");
-                            return Some(1);
-                        };
-                        found.index
-                    }
-                    Ok(other) => {
-                        eprintln!("unexpected response: {other:?}");
-                        return Some(1);
-                    }
-                    Err(err) => {
-                        eprintln!("{err}");
-                        return Some(1);
-                    }
-                }
-            };
-            Some(send_cli_action_ok(
-                args,
-                &MuxRequest::CloseWorkspace { idx },
-                rt,
-                &format!("killed space {idx}"),
-            ))
-        }
-        ("send", _) => {
-            let Some(pane_str) = args.get(2) else {
-                eprintln!("usage: conductty send <pane_id> <text>");
-                return Some(2);
-            };
-            let Ok(pane_id) = pane_str.parse::<PaneId>() else {
-                eprintln!("invalid pane_id: {pane_str}");
-                return Some(2);
-            };
-            let raw_text = args.get(3).map(String::as_str).unwrap_or("");
-            let text = raw_text
-                .replace("\\r\\n", "\r")
-                .replace("\\n", "\r")
-                .replace("\\r", "\r")
-                .replace('\n', "\r");
-            let req = MuxRequest::SendKeys {
-                pane_id: Some(pane_id),
-                text,
-                broadcast: false,
-            };
-            match send_ipc_with_wsl_fallback(args, &req, rt) {
-                Ok(MuxResponse::Ok { delivered_to }) => {
-                    println!("sent to {delivered_to} pane(s)");
-                    Some(0)
-                }
-                Ok(MuxResponse::Error { message }) => {
-                    eprintln!("error: {message}");
-                    Some(1)
-                }
-                Ok(other) => {
-                    eprintln!("unexpected response: {other:?}");
-                    Some(1)
-                }
-                Err(err) => {
-                    eprintln!("{err}");
-                    Some(1)
-                }
-            }
-        }
-        ("broadcast", _) => {
-            let raw_text = args.get(2).map(String::as_str).unwrap_or("");
-            let text = raw_text
-                .replace("\\r\\n", "\r")
-                .replace("\\n", "\r")
-                .replace("\\r", "\r")
-                .replace('\n', "\r");
-            let req = MuxRequest::SendKeys {
-                pane_id: None,
-                text,
-                broadcast: true,
-            };
-            match send_ipc_with_wsl_fallback(args, &req, rt) {
-                Ok(MuxResponse::Ok { delivered_to }) => {
-                    println!("broadcast to {delivered_to} pane(s)");
-                    Some(0)
-                }
-                Ok(other) => {
-                    eprintln!("unexpected response: {other:?}");
-                    Some(1)
-                }
-                Err(err) => {
-                    eprintln!("{err}");
-                    Some(1)
-                }
-            }
-        }
-        ("agent-report", _) => {
-            let env_pane = std::env::var("CONDUCTTY_PANE_ID").ok();
-            match agent_integration::parse_agent_report_args(&args[2..], env_pane.as_deref()) {
-                Ok((pane_id, state)) => Some(send_cli_action_ok(
-                    args,
-                    &MuxRequest::AgentReport { pane_id, state },
-                    rt,
-                    "reported",
-                )),
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    Some(2)
-                }
-            }
-        }
-        ("integration", Some(action @ ("install" | "uninstall"))) => Some(run_integration_cli(
-            action == "install",
-            args.get(3).map(String::as_str),
-            args.get(4..).unwrap_or(&[]),
-        )),
-        _ => None,
-    }
-}
-
-#[derive(Clone, Copy)]
-enum IntegrationTarget {
-    Claude,
-    Antigravity,
-}
-
-impl IntegrationTarget {
-    fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "claude" => Some(Self::Claude),
-            "antigravity" | "agy" => Some(Self::Antigravity),
-            _ => None,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude Code hooks",
-            Self::Antigravity => "Antigravity CLI hooks",
-        }
-    }
-
-    fn default_path(self, home: &std::ffi::OsStr) -> PathBuf {
-        let root = PathBuf::from(home);
-        match self {
-            Self::Claude => root.join(".claude").join("settings.json"),
-            Self::Antigravity => root.join(".gemini").join("config").join("hooks.json"),
-        }
-    }
-}
-
-/// `conductty integration <install|uninstall> <claude|antigravity> [--path <file>]`
-fn run_integration_cli(install: bool, target: Option<&str>, extra_args: &[String]) -> i32 {
-    let usage =
-        "usage: conductty integration <install|uninstall> <claude|antigravity> [--path <file>]";
-    let Some(target) = target.and_then(IntegrationTarget::parse) else {
-        eprintln!("{usage}");
-        return 2;
-    };
-    let mut custom_path: Option<PathBuf> = None;
-    let mut it = extra_args.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--path" => {
-                let Some(val) = it.next() else {
-                    eprintln!("error: --path requires a value");
-                    return 2;
-                };
-                custom_path = Some(PathBuf::from(val));
-            }
-            _ => {
-                eprintln!("{usage}");
-                return 2;
-            }
-        }
-    }
-    let path = if let Some(p) = custom_path {
-        p
-    } else {
-        let home = if cfg!(target_os = "windows") {
-            std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
-        } else {
-            std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-        };
-        let Some(home) = home else {
-            eprintln!("error: cannot resolve home directory");
-            return 1;
-        };
-        target.default_path(&home)
-    };
-    // dotfiles 管理で symlink にしている場合もリンク自体を壊さず実体を書き換える
-    let path = std::fs::canonicalize(&path).unwrap_or(path);
-    let current = match std::fs::read_to_string(&path) {
-        Ok(text) if text.trim().is_empty() => serde_json::json!({}),
-        Ok(text) => match serde_json::from_str(&text) {
-            Ok(v) => v,
-            Err(err) => {
-                eprintln!(
-                    "error: {} is not valid JSON ({err}); left unchanged",
-                    path.display()
-                );
-                return 1;
-            }
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(err) => {
-            eprintln!("error: failed to read {}: {err}", path.display());
-            return 1;
-        }
-    };
-    let updated = match (target, install) {
-        (IntegrationTarget::Claude, true) => {
-            agent_integration::install_claude_hooks(current.clone())
-        }
-        (IntegrationTarget::Claude, false) => {
-            agent_integration::uninstall_claude_hooks(current.clone())
-        }
-        (IntegrationTarget::Antigravity, true) => {
-            agent_integration::install_antigravity_hooks(current.clone())
-        }
-        (IntegrationTarget::Antigravity, false) => {
-            agent_integration::uninstall_antigravity_hooks(current.clone())
-        }
-    };
-    let updated = match updated {
-        Ok(v) => v,
-        Err(err) => {
-            eprintln!("error: {err} ({}); left unchanged", path.display());
-            return 1;
-        }
-    };
-    let verb = if install { "installed" } else { "uninstalled" };
-    let label = target.label();
-    if updated == current {
-        println!("{label} already {verb}: {}", path.display());
-        return 0;
-    }
-    let mut text = match serde_json::to_string_pretty(&updated) {
-        Ok(t) => t,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return 1;
-        }
-    };
-    text.push('\n');
-    // 書き込み途中で壊れないよう、一時ファイルに書いてから置き換える（元の権限は引き継ぐ）
-    let tmp = path.with_extension("json.conductty-tmp");
-    let result = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|_| std::fs::write(&tmp, text))
-        .and_then(|_| match std::fs::metadata(&path) {
-            Ok(meta) => std::fs::set_permissions(&tmp, meta.permissions()),
-            Err(_) => Ok(()),
-        })
-        .and_then(|_| std::fs::rename(&tmp, &path));
-    if let Err(err) = result {
-        let _ = std::fs::remove_file(&tmp);
-        eprintln!("error: failed to write {}: {err}", path.display());
-        return 1;
-    }
-    println!("{label} {verb}: {}", path.display());
-    0
-}
-
-#[cfg(target_os = "windows")]
-fn attach_parent_console_for_cli(args: &[String]) {
-    if args.get(1).is_some_and(|s| s != "--mux") {
-        unsafe extern "system" {
-            fn AttachConsole(dw_process_id: u32) -> i32;
-        }
-        unsafe {
-            let _ = AttachConsole(u32::MAX);
-        }
-    }
-}
-
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    #[cfg(target_os = "windows")]
-    attach_parent_console_for_cli(&args);
+    platform::attach_parent_console_for_cli(&args);
     let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
-    if let Some(code) = run_cli_subcommand(&args, &rt) {
+    if let Some(code) = cli::run_cli_subcommand(&args, &rt) {
         std::process::exit(code);
     }
 
@@ -12831,7 +11921,16 @@ fn main() {
     let left_drawer_mode = config.features.left_drawer_mode;
     let right_drawer_open =
         config.features.right_drawer && config.features.right_drawer_default_open;
-    let event_loop = EventLoop::<UserEvent>::with_user_event()
+    let mut event_loop_builder = EventLoop::<UserEvent>::with_user_event();
+    // E2E 用: Regular のままだと Dock 表示とフォーカス奪取が起きるため Accessory にする
+    #[cfg(target_os = "macos")]
+    if no_focus_window_mode() {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        event_loop_builder
+            .with_activation_policy(ActivationPolicy::Accessory)
+            .with_activate_ignoring_other_apps(false);
+    }
+    let event_loop = event_loop_builder
         .build()
         .expect("failed to create event loop");
     let proxy = event_loop.create_proxy();

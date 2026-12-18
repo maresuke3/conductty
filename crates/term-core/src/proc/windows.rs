@@ -21,6 +21,10 @@ struct RunningWslProbe {
     stdout: BufReader<ChildStdout>,
 }
 
+pub(super) fn hostname() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok()
+}
+
 #[derive(Default)]
 struct WslProbe {
     running: Option<RunningWslProbe>,

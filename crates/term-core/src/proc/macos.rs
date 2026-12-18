@@ -3,6 +3,17 @@ use std::sync::OnceLock;
 
 use super::ProcessInfo;
 
+pub(super) fn hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: buf の長さを渡し、gethostname は NUL 終端で書く（溢れたときに備えて最後の 1 バイトは使わない）
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) };
+    if rc != 0 {
+        return None;
+    }
+    let host = CStr::from_bytes_until_nul(&buf).ok()?;
+    Some(host.to_string_lossy().into_owned())
+}
+
 /// 全プロセスの PID / PPID / 名前を libproc で列挙する（argv は空のまま）
 pub(super) fn list_processes() -> Vec<ProcessInfo> {
     // SAFETY: NULL バッファで呼ぶと必要な PID 数を返すだけ

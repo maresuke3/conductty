@@ -1,8 +1,9 @@
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-
 use crate::grid::GridSnapshot;
+pub use crate::osc::{
+    AgentStatus, MAX_AGENT_MESSAGE_CHARS, OscAgentState, parse_agent_status_word, parse_osc_7501,
+};
 use crate::proc::ProcessInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,25 +33,6 @@ impl AgentKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AgentStatus {
-    Ask,
-    Running,
-    Waiting,
-    Done,
-}
-
-impl AgentStatus {
-    pub fn badge(self) -> &'static str {
-        match self {
-            Self::Ask => "ASK",
-            Self::Running => "RUN",
-            Self::Waiting => "WAIT",
-            Self::Done => "DONE",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneAgentState {
     pub kind: AgentKind,
@@ -60,73 +42,6 @@ pub struct PaneAgentState {
     pub last_changed_ms: u64,
     /// 状態が構造化シグナル（OSC 7501 / `agent-report`）由来なら true、プロセスツリーと出力の変化からの判定なら false
     pub structured: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OscAgentState {
-    pub status: AgentStatus,
-    #[serde(default)]
-    pub message: Option<String>,
-    #[serde(default)]
-    pub kind_hint: Option<String>,
-}
-
-pub fn parse_osc_7501(params: &[&[u8]]) -> Option<Option<OscAgentState>> {
-    let args: Vec<String> = params
-        .get(1..)?
-        .iter()
-        .map(|p| String::from_utf8_lossy(p).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if args.is_empty() {
-        return Some(None);
-    }
-
-    let mut status_str: Option<&str> = None;
-    let mut message: Option<String> = None;
-    let mut kind_hint: Option<String> = None;
-
-    for arg in &args {
-        if let Some((k, v)) = arg.split_once('=') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            match key.as_str() {
-                "status" | "state" => status_str = Some(val),
-                "message" | "summary" | "detail" if !val.is_empty() => {
-                    message = Some(val.to_string());
-                }
-                "agent" | "kind" if !val.is_empty() => {
-                    kind_hint = Some(val.to_string());
-                }
-                _ => {}
-            }
-        } else if status_str.is_none() {
-            status_str = Some(arg.as_str());
-        } else if message.is_none() {
-            message = Some(arg.clone());
-        }
-    }
-
-    Some(
-        parse_agent_status_word(status_str?)?.map(|status| OscAgentState {
-            status,
-            message,
-            kind_hint,
-        }),
-    )
-}
-
-/// OSC 7501 / `conductty agent-report` の状態語を解釈する。`Some(None)` は状態の解除、`None` は未知の語
-pub fn parse_agent_status_word(raw: &str) -> Option<Option<AgentStatus>> {
-    let status = match raw.trim().to_ascii_lowercase().as_str() {
-        "run" | "working" | "running" | "progress" | "busy" => AgentStatus::Running,
-        "blocked" | "ask" | "approval" | "permission" | "input" => AgentStatus::Ask,
-        "wait" | "idle" | "waiting" | "ready" => AgentStatus::Waiting,
-        "done" | "completed" | "finished" => AgentStatus::Done,
-        "clear" | "none" | "off" | "exit" => return Some(None),
-        _ => return None,
-    };
-    Some(Some(status))
 }
 
 pub const AGENT_RUNNING_GRACE: Duration = Duration::from_millis(2500);
