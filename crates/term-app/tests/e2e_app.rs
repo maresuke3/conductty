@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
 use term_core::agent::{AgentKind, detect_agent_from_processes};
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
 use term_core::proc::ProcessInfo;
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
 use term_core::proc::wsl::{WSL_PROBE_SCRIPT, merge_wsl_processes, parse_wsl_probe_output};
 
 use term_mux::{
