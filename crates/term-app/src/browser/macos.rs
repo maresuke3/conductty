@@ -152,6 +152,28 @@ unsafe fn has_marked_text(window: Id) -> bool {
     }
 }
 
+/// `NSApp sendAction:action to:nil from:nil` で firstResponder に編集アクションを送る。処理されたら `true`
+pub fn send_action(action: &CStr) -> bool {
+    unsafe {
+        let app = msg0(
+            objc_getClass(c"NSApplication".as_ptr()),
+            sel(c"sharedApplication"),
+        );
+        if app.is_null() {
+            return false;
+        }
+        let send: unsafe extern "C" fn(Id, Sel, Sel, Id, Id) -> i8 =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        send(
+            app,
+            sel(c"sendAction:to:from:"),
+            sel(action),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) != 0
+    }
+}
+
 /// 登録中のみ有効。drop で登録解除し、最後の 1 件ならモニター自体も外す
 pub struct KeyMonitorGuard {
     ns_window: usize,

@@ -196,6 +196,8 @@ mod imp {
                         super::macos_key_shortcut(key_code, chars, flags)
                             .map(&on_shortcut)
                             .is_some()
+                            || super::macos_edit_action(key_code, chars, flags)
+                                .is_some_and(super::macos::send_action)
                     }),
                 )
             });
@@ -777,6 +779,48 @@ pub fn macos_key_shortcut(
     webview_key_shortcut(code, mods)
 }
 
+/// メニューバーの Edit メニューが無く WKWebView に Cmd+C 等が届かないため、
+/// `firstResponder` へ送る編集アクションのセレクタ名（`copy:` 等）を判定する
+#[cfg(any(target_os = "macos", test))]
+pub fn macos_edit_action(
+    key_code: u16,
+    chars: Option<&str>,
+    modifier_flags: usize,
+) -> Option<&'static std::ffi::CStr> {
+    // NSEventModifierFlag{Shift,Control,Option,Command}。CapsLock 等は見ない
+    const SHIFT: usize = 1 << 17;
+    const CTRL: usize = 1 << 18;
+    const OPT: usize = 1 << 19;
+    const CMD: usize = 1 << 20;
+    let shift = match modifier_flags & (SHIFT | CTRL | OPT | CMD) {
+        CMD => false,
+        f if f == CMD | SHIFT => true,
+        _ => return None,
+    };
+    let key = chars
+        .and_then(|s| s.chars().next())
+        .filter(char::is_ascii)
+        .map(|c| c.to_ascii_lowercase())
+        // 非 ASCII 配列（キリル文字等）は kVK_ANSI_{A,Z,X,C,V} の物理位置で判定
+        .or(match key_code {
+            0 => Some('a'),
+            6 => Some('z'),
+            7 => Some('x'),
+            8 => Some('c'),
+            9 => Some('v'),
+            _ => None,
+        })?;
+    match (key, shift) {
+        ('c', false) => Some(c"copy:"),
+        ('v', false) => Some(c"paste:"),
+        ('x', false) => Some(c"cut:"),
+        ('a', false) => Some(c"selectAll:"),
+        ('z', false) => Some(c"undo:"),
+        ('z', true) => Some(c"redo:"),
+        _ => None,
+    }
+}
+
 /// WebView 内 keydown を通知する IPC ペイロード (`{key, ctrl, alt, shift, meta}`) をショートカットに変換する
 #[cfg(any(target_os = "windows", test))]
 pub fn ipc_key_shortcut(payload: &str) -> Option<BrowserShortcut> {
@@ -1114,6 +1158,52 @@ mod tests {
                 expected,
                 "key_code={key_code} chars={chars:?} flags={flags:#x}"
             );
+        }
+    }
+
+    #[test]
+    fn macos_edit_action_maps_cmd_keys_to_responder_selectors() {
+        use super::{macos_edit_action, macos_key_shortcut};
+        const SHIFT: usize = 1 << 17;
+        const CTRL: usize = 1 << 18;
+        const OPT: usize = 1 << 19;
+        const CMD: usize = 1 << 20;
+        const CAPS: usize = 1 << 16;
+
+        let cases: &[(u16, Option<&str>, usize, Option<&std::ffi::CStr>)] = &[
+            (8, Some("c"), CMD, Some(c"copy:")),
+            (9, Some("v"), CMD, Some(c"paste:")),
+            (7, Some("x"), CMD, Some(c"cut:")),
+            (0, Some("a"), CMD, Some(c"selectAll:")),
+            (6, Some("z"), CMD, Some(c"undo:")),
+            (6, Some("Z"), CMD | SHIFT, Some(c"redo:")),
+            (8, Some("c"), CMD | CAPS, Some(c"copy:")),
+            (8, Some("C"), CMD | CAPS, Some(c"copy:")),
+            // 非 ASCII 配列では物理キー位置で判定する
+            (8, Some("с"), CMD, Some(c"copy:")),
+            (8, None, CMD, Some(c"copy:")),
+            // Ctrl / Option 併用・修飾なし・Shift 付き（z 以外）は対象外
+            (8, Some("c"), CMD | CTRL, None),
+            (9, Some("v"), CMD | OPT, None),
+            (8, Some("c"), CTRL, None),
+            (8, Some("c"), 0, None),
+            (9, Some("V"), CMD | SHIFT, None),
+            (6, Some("z"), 0, None),
+            // ブラウザショートカットのキーは編集アクションにしない
+            (17, Some("t"), CMD, None),
+            (13, Some("w"), CMD, None),
+            (37, Some("l"), CMD, None),
+            (44, Some("/"), CMD, None),
+        ];
+        for &(key_code, chars, flags, expected) in cases {
+            assert_eq!(
+                macos_edit_action(key_code, chars, flags),
+                expected,
+                "key_code={key_code} chars={chars:?} flags={flags:#x}"
+            );
+            if expected.is_some() {
+                assert_eq!(macos_key_shortcut(key_code, chars, flags), None);
+            }
         }
     }
 
