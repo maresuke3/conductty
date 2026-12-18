@@ -1,7 +1,16 @@
+#[cfg(target_os = "linux")]
+use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+use term_core::agent::{AgentKind, detect_agent_from_processes};
+#[cfg(target_os = "linux")]
+use term_core::proc::ProcessInfo;
+#[cfg(target_os = "linux")]
+use term_core::proc::wsl::{WSL_PROBE_SCRIPT, merge_wsl_processes, parse_wsl_probe_output};
 
 use term_mux::{
     AgentInfo, AuthEnvelope, MAX_IPC_RESPONSE_BYTES, MUX_PROTOCOL_VERSION, MuxRequest, MuxResponse,
@@ -9,6 +18,116 @@ use term_mux::{
 };
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+
+fn conductty_bin_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    if let Some(p) = std::env::var_os("CONDUCTTY_E2E_BIN") {
+        let path = PathBuf::from(p);
+        if path.is_file() {
+            return path;
+        }
+    }
+    let raw = PathBuf::from(env!("CARGO_BIN_EXE_conductty"));
+    #[cfg(target_os = "windows")]
+    {
+        if raw.is_file() {
+            return raw;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            for cand in exe.ancestors().skip(1).take(6) {
+                let bin = cand.join("conductty.exe");
+                if bin.is_file() {
+                    return bin;
+                }
+            }
+        }
+        if raw.to_string_lossy().starts_with('/')
+            && let Ok(out) = Command::new("wsl.exe")
+                .args(["--exec", "wslpath", "-w", &raw.to_string_lossy()])
+                .stdin(Stdio::null())
+                .output()
+            && out.status.success()
+        {
+            let win = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !win.is_empty() {
+                return PathBuf::from(win);
+            }
+        }
+    }
+    raw
+}
+
+fn apply_wslenv(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        let mut wslenv = std::env::var("WSLENV").unwrap_or_default();
+        for key in [
+            "USERPROFILE",
+            "CONDUCTTY_IPC_ADDR",
+            "CONDUCTTY_MUX_ADDR",
+            "CONDUCTTY_PANE_ID",
+        ] {
+            if !wslenv
+                .split(':')
+                .any(|item| item.split('/').next() == Some(key))
+            {
+                if !wslenv.is_empty() {
+                    wslenv.push(':');
+                }
+                wslenv.push_str(key);
+            }
+        }
+        cmd.env("WSLENV", wslenv);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = cmd;
+}
+
+#[cfg(target_os = "windows")]
+fn wsl_path(win_path: &Path) -> Result<String, String> {
+    let raw = win_path.to_string_lossy();
+    if raw.starts_with('/') {
+        return Ok(raw.into_owned());
+    }
+    let normalized = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    let out = Command::new("wsl.exe")
+        .args(["--exec", "wslpath", "-u", &normalized])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("wslpath failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "wslpath exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn apply_isolated_home_env(cmd: &mut Command, home: &Path) {
+    let appdata = home.join(".appdata");
+    let local_appdata = home.join(".localappdata");
+    let _ = std::fs::create_dir_all(&appdata);
+    let _ = std::fs::create_dir_all(&local_appdata);
+    cmd.env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("APPDATA", &appdata)
+        .env("LOCALAPPDATA", &local_appdata);
+}
+
+#[cfg(target_os = "windows")]
+fn wsl_temp_tag(home: &Path) -> &str {
+    home.file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("conductty-e2e")
+}
 
 struct E2eHarness {
     child: Child,
@@ -57,9 +176,13 @@ fn send_ipc_raw(
             .map_err(|e| format!("flush failed: {e}"))?;
 
         let mut buf_reader = BufReader::new(reader);
-        let resp_line = read_bounded_line(&mut buf_reader, MAX_IPC_RESPONSE_BYTES)
-            .await?
-            .ok_or_else(|| "empty IPC response".to_string())?;
+        let resp_line = tokio::time::timeout(
+            Duration::from_secs(30),
+            read_bounded_line(&mut buf_reader, MAX_IPC_RESPONSE_BYTES),
+        )
+        .await
+        .map_err(|_| format!("IPC response timed out ({addr}) for {req:?}"))??
+        .ok_or_else(|| "empty IPC response".to_string())?;
         serde_json::from_str::<MuxResponse>(&resp_line).map_err(|e| e.to_string())
     })
 }
@@ -80,10 +203,22 @@ impl E2eHarness {
         std::fs::create_dir_all(&config_dir).expect("create isolated config dir");
 
         let config_path = config_dir.join("config.conductty");
+        let plugin_block = if cfg!(target_os = "windows") {
+            r#"command = "wsl.exe"
+args = ["--exec", "sh", "-c", "printf '{\"title\":\"E2E\",\"sections\":[{\"title\":\"S\",\"items\":[{\"label\":\"ok\"}]}]}'"]"#
+        } else {
+            r#"command = "sh"
+args = ["-c", "printf '{\"title\":\"E2E\",\"sections\":[{\"title\":\"S\",\"items\":[{\"label\":\"ok\"}]}]}'"]"#
+        };
+        let shell_block = if cfg!(target_os = "windows") {
+            "\n[shell]\nwindows_default_prog = [\"wsl.exe\", \"--cd\", \"~\"]\n"
+        } else {
+            ""
+        };
         std::fs::write(
             &config_path,
             format!(
-                "[appearance]\nbackground_opacity = 0.7\n\n[features]\nmultiplexer_mode = {mux_mode}\ncommand_notify_after_secs = 1\ndesktop_notifications = false\nright_drawer = true\nright_drawer_default_open = true\nright_drawer_panes = [\"e2e-mock\"]\nurl_open_target = \"floating\"\nfloating_browser_position = \"center\"\n\n[keybinds]\nfloating_browser = \"ctrl+shift+b\"\n\n[[plugins]]\nid = \"e2e-mock\"\nname = \"E2E Mock\"\ncategory = \"tasks\"\ncommand = \"sh\"\nargs = [\"-c\", \"printf '{{\\\"title\\\":\\\"E2E\\\",\\\"sections\\\":[{{\\\"title\\\":\\\"S\\\",\\\"items\\\":[{{\\\"label\\\":\\\"ok\\\"}}]}}]}}'\"]\nenabled = true\n"
+                "[appearance]\nfont_size = 11.0\nbackground_opacity = 0.7\n\n[features]\nmultiplexer_mode = {mux_mode}\ncommand_notify_after_secs = 1\ndesktop_notifications = false\nright_drawer = true\nright_drawer_default_open = true\nright_drawer_panes = [\"e2e-mock\"]\nurl_open_target = \"floating\"\nfloating_browser_position = \"center\"\n{shell_block}\n[keybinds]\nfloating_browser = \"ctrl+shift+b\"\n\n[[plugins]]\nid = \"e2e-mock\"\nname = \"E2E Mock\"\ncategory = \"tasks\"\n{plugin_block}\nenabled = true\n"
             ),
         )
         .expect("write isolated config");
@@ -97,9 +232,9 @@ impl E2eHarness {
             .build()
             .expect("build tokio runtime");
 
+        let app_bin = conductty_bin_path();
         let (mux_addr, mux_server_child) = if mux_mode {
             let m_addr = reserve_ephemeral_addr();
-            let app_bin = PathBuf::from(env!("CARGO_BIN_EXE_conductty"));
             let server_name = if cfg!(target_os = "windows") {
                 "conductty-server.exe"
             } else {
@@ -110,13 +245,15 @@ impl E2eHarness {
                 .map(|d| d.join(server_name))
                 .filter(|p| p.is_file())
                 .unwrap_or_else(|| PathBuf::from(server_name));
-            let mut srv = Command::new(&server_bin)
-                .env("HOME", &temp_home)
-                .env("USERPROFILE", &temp_home)
+            let mut srv_cmd = Command::new(&server_bin);
+            apply_isolated_home_env(&mut srv_cmd, &temp_home);
+            srv_cmd
                 .env("CONDUCTTY_MUX_ADDR", &m_addr)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
+                .stderr(Stdio::piped());
+            apply_wslenv(&mut srv_cmd);
+            let mut srv = srv_cmd
                 .spawn()
                 .unwrap_or_else(|e| panic!("spawn {} failed: {e}", server_bin.display()));
 
@@ -143,16 +280,17 @@ impl E2eHarness {
             (None, None)
         };
 
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_conductty"));
-        cmd.env("HOME", &temp_home)
-            .env("USERPROFILE", &temp_home)
-            .env("CONDUCTTY_IPC_ADDR", &ipc_addr);
+        let mut cmd = Command::new(&app_bin);
+        apply_isolated_home_env(&mut cmd, &temp_home);
+        cmd.env("CONDUCTTY_IPC_ADDR", &ipc_addr)
+            .env("CONDUCTTY_NO_FOCUS", "1");
         if let Some(ref m_addr) = mux_addr {
             cmd.env("CONDUCTTY_MUX_ADDR", m_addr);
         } else {
             cmd.env_remove("CONDUCTTY_MUX_ADDR");
         }
         cmd.env_remove("CONDUCTTY_PANE_ID");
+        apply_wslenv(&mut cmd);
         let child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -199,16 +337,17 @@ impl E2eHarness {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let new_ipc = reserve_ephemeral_addr();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_conductty"));
-        cmd.env("HOME", &self.temp_home)
-            .env("USERPROFILE", &self.temp_home)
-            .env("CONDUCTTY_IPC_ADDR", &new_ipc);
+        let mut cmd = Command::new(conductty_bin_path());
+        apply_isolated_home_env(&mut cmd, &self.temp_home);
+        cmd.env("CONDUCTTY_IPC_ADDR", &new_ipc)
+            .env("CONDUCTTY_NO_FOCUS", "1");
         if let Some(ref m_addr) = self.mux_addr {
             cmd.env("CONDUCTTY_MUX_ADDR", m_addr);
         } else {
             cmd.env_remove("CONDUCTTY_MUX_ADDR");
         }
         cmd.env_remove("CONDUCTTY_PANE_ID");
+        apply_wslenv(&mut cmd);
         self.child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -216,7 +355,7 @@ impl E2eHarness {
             .spawn()
             .map_err(|e| format!("respawn conductty failed: {e}"))?;
         self.ipc_addr = new_ipc;
-        self.try_wait_ready(Duration::from_secs(15))
+        self.try_wait_ready(Duration::from_secs(30))
     }
 
     fn try_wait_ready(&mut self, timeout: Duration) -> Result<(), String> {
@@ -252,6 +391,14 @@ impl Drop for E2eHarness {
             let _ = srv.wait();
         }
         remove_dir_best_effort(&self.temp_home);
+        #[cfg(target_os = "windows")]
+        {
+            let tag = wsl_temp_tag(&self.temp_home);
+            let _ = Command::new("wsl.exe")
+                .args(["--exec", "rm", "-rf", &format!("/tmp/{tag}")])
+                .stdin(Stdio::null())
+                .output();
+        }
     }
 }
 
@@ -279,7 +426,31 @@ fn fake_agent_bin(home: &Path, name: &str) -> Result<String, String> {
     Ok(path.display().to_string())
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+fn fake_agent_bin(home: &Path, name: &str) -> Result<String, String> {
+    let tag = wsl_temp_tag(home);
+    let path = format!("/tmp/{tag}/fake-agents/{name}");
+    let out = Command::new("wsl.exe")
+        .args([
+            "--exec",
+            "sh",
+            "-c",
+            &format!("mkdir -p /tmp/{tag}/fake-agents && ln -sf /bin/bash '{path}'"),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("create WSL fake agent {name} failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "create WSL fake agent exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(path)
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 fn fake_agent_bin(_home: &Path, _name: &str) -> Result<String, String> {
     Err("fake agent binaries need unix symlinks".to_string())
 }
@@ -344,7 +515,7 @@ fn run_e2e_suite(
         "[e2e:{mode_label}] [1/9] waiting for conductty GUI & IPC readiness ({})...",
         app.ipc_addr
     );
-    let case1 = app.try_wait_ready(Duration::from_secs(15));
+    let case1 = app.try_wait_ready(Duration::from_secs(30));
     let ready = case1.is_ok();
     results.push(("アプリ起動 & IPC 応答確認", case1));
     if !ready {
@@ -913,7 +1084,11 @@ fn run_e2e_suite(
             app,
             initial_pane,
             Duration::from_secs(10),
-            status_is(&["wait"]),
+            |a| {
+                Ok(a.is_some_and(|a| {
+                    a.status.eq_ignore_ascii_case("wait") && a.summary.contains("finished")
+                }))
+            },
             "unwatched unstructured agent WAIT after child exit",
         )?;
         hold_pane_agent(
@@ -995,7 +1170,11 @@ fn run_e2e_suite(
             expect_ok_or_state(r, "FocusPane(tab_pane) before agent-report")?;
         }
         // --pane を付けずに実行し、ペインに渡された CONDUCTTY_PANE_ID と IPC 接続先が使われることを確かめる
-        let bin = env!("CARGO_BIN_EXE_conductty");
+        let conductty_bin = conductty_bin_path();
+        #[cfg(target_os = "windows")]
+        let bin = wsl_path(&conductty_bin)?;
+        #[cfg(not(target_os = "windows"))]
+        let bin = conductty_bin.to_string_lossy().to_string();
         let script = format!(
             "sh -c 'printf \"\\033[2J\\033[Hhook-driven agent session\\n\"; \"{bin}\" agent-report --status run --summary hook-run; sleep 2; \"{bin}\" agent-report --status ask --summary 承認待ち; sleep 2; \"{bin}\" agent-report --status done; sleep 8'\r"
         );
@@ -1053,7 +1232,18 @@ fn run_e2e_suite(
             broadcast: false,
         })?;
         expect_ok_or_state(r, "Ctrl+C agent-report script")?;
-        std::thread::sleep(Duration::from_millis(300));
+        let r_clear = app.send_action(&MuxRequest::AgentReport {
+            pane_id: initial_pane,
+            state: None,
+        })?;
+        expect_ok_or_state(r_clear, "clear AgentReport after Case 11.7")?;
+        wait_pane_agent(
+            app,
+            initial_pane,
+            Duration::from_secs(5),
+            |a| Ok(a.is_none()),
+            "agent removal after Case 11.7 clear",
+        )?;
         Ok(())
     })();
     results.push((
@@ -1097,6 +1287,7 @@ fn run_e2e_suite(
     // Case 13: CLI サブコマンド連携 (panes / spaces / theme list / --version / update --help)
     println!("[e2e:{mode_label}] [13/14] verifying CLI subcommands against live IPC...");
     let case13 = (|| -> Result<(), String> {
+        let conductty_bin = conductty_bin_path();
         for subargs in [
             &["panes"][..],
             &["spaces"][..],
@@ -1104,11 +1295,9 @@ fn run_e2e_suite(
             &["--version"][..],
             &["--help"][..],
         ] {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_conductty"));
-            cmd.args(subargs)
-                .env("HOME", &app.temp_home)
-                .env("USERPROFILE", &app.temp_home)
-                .env("CONDUCTTY_IPC_ADDR", &app.ipc_addr);
+            let mut cmd = Command::new(&conductty_bin);
+            apply_isolated_home_env(&mut cmd, &app.temp_home);
+            cmd.args(subargs).env("CONDUCTTY_IPC_ADDR", &app.ipc_addr);
             if let Some(ref m_addr) = app.mux_addr {
                 cmd.env("CONDUCTTY_MUX_ADDR", m_addr);
             } else {
@@ -1133,6 +1322,381 @@ fn run_e2e_suite(
         Ok(())
     })();
     results.push(("CLI サブコマンド連携 (panes/spaces/theme)", case13));
+
+    // Case 13.5: Antigravity CLI Hook 連携 (`conductty integration install/uninstall antigravity` + 実 Hook 実行)
+    println!(
+        "[e2e:{mode_label}] [13.5] verifying Antigravity CLI hook integration (install/exec/report/uninstall)..."
+    );
+    let case_agy_hooks = (|| -> Result<(), String> {
+        let conductty_bin = conductty_bin_path();
+        let temp_home = app.temp_home.clone();
+        let ipc_addr = app.ipc_addr.clone();
+        let mux_addr = app.mux_addr.clone();
+        #[cfg(target_os = "windows")]
+        let wsl_hook_bin_dir = {
+            let tag = wsl_temp_tag(&temp_home);
+            let wsl_bin = wsl_path(&conductty_bin)?;
+            let dir = format!("/tmp/{tag}/bin");
+            let setup = Command::new("wsl.exe")
+                .args([
+                    "--exec",
+                    "sh",
+                    "-c",
+                    &format!(
+                        "mkdir -p '{dir}' && printf '#!/bin/sh\\nexec \"%s\" \"$@\"\\n' '{wsl_bin}' > '{dir}/conductty' && chmod +x '{dir}/conductty'"
+                    ),
+                ])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("setup WSL conductty wrapper failed: {e}"))?;
+            if !setup.status.success() {
+                return Err(format!(
+                    "setup WSL conductty wrapper exited {}: {}",
+                    setup.status,
+                    String::from_utf8_lossy(&setup.stderr)
+                ));
+            }
+            dir
+        };
+        let hooks_path = temp_home.join("custom-agy-hooks.json");
+        let original_hooks = serde_json::json!({
+            "herdr": {
+                "PreInvocation": [
+                    {
+                        "type": "command",
+                        "command": "echo keep",
+                        "timeout": 10
+                    }
+                ]
+            }
+        });
+        std::fs::write(
+            &hooks_path,
+            serde_json::to_string_pretty(&original_hooks).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| format!("write {}: {e}", hooks_path.display()))?;
+
+        let run_cli = |subargs: &[&str]| -> Result<(), String> {
+            let mut cmd = Command::new(&conductty_bin);
+            apply_isolated_home_env(&mut cmd, &temp_home);
+            let out = cmd
+                .args(subargs)
+                .output()
+                .map_err(|e| format!("cli {:?} failed: {e}", subargs))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "cli {:?} exited {}: {}",
+                    subargs,
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            Ok(())
+        };
+
+        let hooks_path_str = hooks_path.to_string_lossy().to_string();
+        run_cli(&[
+            "integration",
+            "install",
+            "antigravity",
+            "--path",
+            &hooks_path_str,
+        ])?;
+        let installed_text = std::fs::read_to_string(&hooks_path)
+            .map_err(|e| format!("read {}: {e}", hooks_path.display()))?;
+        let installed: serde_json::Value =
+            serde_json::from_str(&installed_text).map_err(|e| e.to_string())?;
+        if installed["herdr"] != original_hooks["herdr"] {
+            return Err(format!(
+                "existing herdr hook was modified: {}",
+                installed["herdr"]
+            ));
+        }
+
+        let pre_cmd = installed["conductty"]["PreInvocation"][0]["command"]
+            .as_str()
+            .ok_or_else(|| "missing PreInvocation command".to_string())?;
+        let stop_cmd = installed["conductty"]["Stop"][0]["command"]
+            .as_str()
+            .ok_or_else(|| "missing Stop command".to_string())?;
+
+        // 1) CONDUCTTY_PANE_ID なしでも valid JSON を stdout に返して exit 0 する（他環境を壊さない）
+        let run_hook_cmd = |shell_cmd: &str,
+                            with_pane: bool|
+         -> Result<serde_json::Value, String> {
+            #[cfg(target_os = "windows")]
+            let mut cmd = {
+                let mut c = Command::new("wsl.exe");
+                c.args([
+                    "--exec",
+                    "sh",
+                    "-c",
+                    r#"PATH="$1:$PATH" sh -c "$2"; rc=$?; sleep 0.5; exit $rc"#,
+                    "hook-runner",
+                    &wsl_hook_bin_dir,
+                    shell_cmd,
+                ])
+                .stdin(Stdio::null());
+                c
+            };
+            #[cfg(not(target_os = "windows"))]
+            let mut cmd = {
+                let bin_dir = conductty_bin
+                    .parent()
+                    .ok_or_else(|| "missing conductty bin parent dir".to_string())?;
+                let mut c = Command::new("sh");
+                c.args(["-c", shell_cmd]);
+                let base_path = std::env::var_os("PATH").unwrap_or_default();
+                let joined_path = std::env::join_paths(
+                    std::iter::once(bin_dir.to_path_buf()).chain(std::env::split_paths(&base_path)),
+                )
+                .map_err(|e| format!("join PATH failed: {e}"))?;
+                c.env("PATH", joined_path);
+                c
+            };
+            apply_isolated_home_env(&mut cmd, &temp_home);
+            cmd.env("CONDUCTTY_IPC_ADDR", &ipc_addr);
+            if let Some(ref m_addr) = mux_addr {
+                cmd.env("CONDUCTTY_MUX_ADDR", m_addr);
+            } else {
+                cmd.env_remove("CONDUCTTY_MUX_ADDR");
+            }
+            if with_pane {
+                cmd.env("CONDUCTTY_PANE_ID", initial_pane.to_string());
+            } else {
+                cmd.env_remove("CONDUCTTY_PANE_ID");
+            }
+            apply_wslenv(&mut cmd);
+            let out = cmd
+                .output()
+                .map_err(|e| format!("sh -c hook failed: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "hook exited {}: stderr={}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            serde_json::from_str(stdout.trim())
+                .map_err(|e| format!("hook stdout is not valid JSON ({e}): stdout={stdout:?}"))
+        };
+
+        let pre_no_pane = run_hook_cmd(pre_cmd, false)?;
+        if pre_no_pane != serde_json::json!({}) {
+            return Err(format!("unexpected PreInvocation stdout: {pre_no_pane}"));
+        }
+        let stop_no_pane = run_hook_cmd(stop_cmd, false)?;
+        if stop_no_pane != serde_json::json!({ "decision": "allow" }) {
+            return Err(format!("unexpected Stop stdout: {stop_no_pane}"));
+        }
+
+        // 2) CONDUCTTY_PANE_ID ありで PreInvocation (run) -> Stop (done/wait) がライブの ListAgents に反映される
+        let pre_out = run_hook_cmd(pre_cmd, true)?;
+        if pre_out != serde_json::json!({}) {
+            return Err(format!(
+                "unexpected PreInvocation stdout (with pane): {pre_out}"
+            ));
+        }
+        wait_pane_agent(
+            app,
+            initial_pane,
+            Duration::from_secs(10),
+            |a| {
+                Ok(a.is_some_and(|a| {
+                    a.kind == "Antigravity" && a.status.eq_ignore_ascii_case("run")
+                }))
+            },
+            "Antigravity RUN from PreInvocation hook",
+        )?;
+
+        let stop_out = run_hook_cmd(stop_cmd, true)?;
+        if stop_out != serde_json::json!({ "decision": "allow" }) {
+            return Err(format!("unexpected Stop stdout (with pane): {stop_out}"));
+        }
+        wait_pane_agent(
+            app,
+            initial_pane,
+            Duration::from_secs(10),
+            |a| {
+                Ok(a.is_some_and(|a| {
+                    a.kind == "Antigravity"
+                        && (a.status.eq_ignore_ascii_case("done")
+                            || a.status.eq_ignore_ascii_case("wait"))
+                }))
+            },
+            "Antigravity DONE/WAIT from Stop hook",
+        )?;
+
+        // 後続テストのため状態をクリア
+        let r_clear = app.send_action(&MuxRequest::AgentReport {
+            pane_id: initial_pane,
+            state: None,
+        })?;
+        expect_ok_or_state(r_clear, "clear AgentReport after Case 13.5")?;
+        wait_pane_agent(
+            app,
+            initial_pane,
+            Duration::from_secs(5),
+            |a| Ok(a.is_none()),
+            "agent removal after Case 13.5 clear",
+        )?;
+
+        // 3) uninstall で元通り herdr のみに戻る
+        run_cli(&[
+            "integration",
+            "uninstall",
+            "antigravity",
+            "--path",
+            &hooks_path_str,
+        ])?;
+        let after_uninstall: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&hooks_path)
+                .map_err(|e| format!("read {}: {e}", hooks_path.display()))?,
+        )
+        .map_err(|e| e.to_string())?;
+        if after_uninstall != original_hooks {
+            return Err(format!(
+                "uninstall did not restore original hooks: {after_uninstall}"
+            ));
+        }
+
+        // 4) --path 省略時の `agy` エイリアスが temp_home/.gemini/config/hooks.json を読み書きすること
+        run_cli(&["integration", "install", "agy"])?;
+        let default_hooks = temp_home.join(".gemini/config/hooks.json");
+        let default_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&default_hooks)
+                .map_err(|e| format!("read {}: {e}", default_hooks.display()))?,
+        )
+        .map_err(|e| e.to_string())?;
+        if default_json.get("conductty").is_none() {
+            return Err(format!(
+                "missing conductty key in {}",
+                default_hooks.display()
+            ));
+        }
+        run_cli(&["integration", "uninstall", "agy"])?;
+        let after_default: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&default_hooks)
+                .map_err(|e| format!("read {}: {e}", default_hooks.display()))?,
+        )
+        .map_err(|e| e.to_string())?;
+        if after_default != serde_json::json!({}) {
+            return Err(format!(
+                "default hooks uninstall left keys: {after_default}"
+            ));
+        }
+        Ok(())
+    })();
+    results.push((
+        "Antigravity Hook 連携 (install/exec/report/uninstall)",
+        case_agy_hooks,
+    ));
+
+    // Case 13.6: WSL プローブスクリプト (WSL_PROBE_SCRIPT) の実ペイン一気通貫検証
+    #[cfg(target_os = "linux")]
+    {
+        println!(
+            "[e2e:{mode_label}] [13.6] verifying WSL_PROBE_SCRIPT end-to-end against live pane..."
+        );
+        let case_wsl_probe = (|| -> Result<(), String> {
+            let agy = fake_agent_bin(&app.temp_home, "agy")?;
+            let r = app.send_action(&MuxRequest::SendKeys {
+                pane_id: Some(initial_pane),
+                text: format!("'{agy}' -c 'sleep 30; :'\r"),
+                broadcast: false,
+            })?;
+            expect_ok_or_state(r, "SendKeys fake agy for WSL_PROBE_SCRIPT")?;
+
+            let probe_once = || -> Result<Vec<term_core::proc::wsl::WslProcessInfo>, String> {
+                let mut child = Command::new("/usr/bin/python3")
+                    .args(["-u", "-c", WSL_PROBE_SCRIPT])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| format!("spawn WSL_PROBE_SCRIPT failed: {e}"))?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin
+                        .write_all(b"scan\n")
+                        .map_err(|e| format!("write scan failed: {e}"))?;
+                }
+                let out = child
+                    .wait_with_output()
+                    .map_err(|e| format!("wait WSL_PROBE_SCRIPT failed: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "WSL_PROBE_SCRIPT exited {}: {}",
+                        out.status,
+                        String::from_utf8_lossy(&out.stderr)
+                    ));
+                }
+                Ok(parse_wsl_probe_output(&String::from_utf8_lossy(
+                    &out.stdout,
+                )))
+            };
+
+            let win_wsl_pid = 999_999u32;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let wsl_procs = probe_once()?;
+                let mut procs = vec![ProcessInfo {
+                    pid: win_wsl_pid,
+                    ppid: 1,
+                    name: "wsl.exe".to_string(),
+                    cmdline: Vec::new(),
+                }];
+                merge_wsl_processes(&mut procs, &[(initial_pane, win_wsl_pid)], &wsl_procs, None);
+                if let Some(agent) = detect_agent_from_processes(&procs, win_wsl_pid)
+                    && agent.kind == AgentKind::Antigravity
+                {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err("timed out waiting for WSL_PROBE_SCRIPT to detect agy".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+
+            let r = app.send_action(&MuxRequest::SendKeys {
+                pane_id: Some(initial_pane),
+                text: "\x03".to_string(),
+                broadcast: false,
+            })?;
+            expect_ok_or_state(r, "Ctrl+C fake agy after WSL_PROBE_SCRIPT")?;
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let wsl_procs = probe_once()?;
+                let mut procs = vec![ProcessInfo {
+                    pid: win_wsl_pid,
+                    ppid: 1,
+                    name: "wsl.exe".to_string(),
+                    cmdline: Vec::new(),
+                }];
+                merge_wsl_processes(&mut procs, &[(initial_pane, win_wsl_pid)], &wsl_procs, None);
+                if detect_agent_from_processes(&procs, win_wsl_pid).is_none() {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err("timed out waiting for WSL_PROBE_SCRIPT to clear agy".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            wait_pane_agent(
+                app,
+                initial_pane,
+                Duration::from_secs(5),
+                |a| Ok(a.is_none()),
+                "live agent removal after Case 13.6",
+            )?;
+            Ok(())
+        })();
+        results.push((
+            "WSL プローブスクリプト (WSL_PROBE_SCRIPT) 実ペイン検出",
+            case_wsl_probe,
+        ));
+    }
 
     if app.mux_addr.is_some() {
         // Mux 専用 Case A: ペイン間・他タブ間ブロードキャスト通信
@@ -1277,8 +1841,10 @@ fn run_e2e_suite(
                 pane_id: initial_pane,
             })? {
                 MuxResponse::Captured { text, .. }
-                    if text.contains("OSC8LINK")
-                        && text.contains("https://plain.example.com/b.") =>
+                    if text.lines().any(|l| l.trim() == "OSC8LINK")
+                        && text
+                            .lines()
+                            .any(|l| l.trim() == "https://plain.example.com/b.") =>
                 {
                     break;
                 }

@@ -30,9 +30,9 @@
 1. **フォーマット**: `cargo fmt --all -- --check`
 2. **静的解析（全ターゲット・警告ゼロ）**: `cargo clippy --workspace --all-targets -- -D warnings`
 3. **ユニットテスト**: `make test`
-4. **E2E テスト**: `make e2e`
+4. **E2E テスト**: `make e2e`（WSL 環境では自動的に `make e2e-win` で Windows 版 `e2e_app.exe` が実行される）
 5. **実機確認**:
-   - アプリ挙動・UI に変更がある場合は、テスト通過後に `make` で起動してユーザーに実機確認を依頼する。
+   - アプリ挙動・UI に変更がある場合は、テスト通過後に `make run`（WSL 環境では Windows 版 `make run-win` が起動する）で起動してユーザーに実機確認を依頼する。
    - テストやドキュメントのみの変更など実機確認が不要な場合は、`make` で不要なプロセスを立ち上げっぱなしにしない。
 
 ---

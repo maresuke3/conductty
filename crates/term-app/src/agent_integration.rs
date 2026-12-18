@@ -1,4 +1,4 @@
-//! `conductty agent-report` と Claude Code Hook 連携の純粋ロジック（ファイル I/O・IPC は main.rs 側）
+//! `conductty agent-report` と Claude Code / Antigravity CLI Hook 連携の純粋ロジック（ファイル I/O・IPC は main.rs 側）
 
 use serde_json::{Map, Value, json};
 use term_core::agent::{OscAgentState, parse_agent_status_word};
@@ -6,6 +6,15 @@ use term_core::layout::PaneId;
 
 /// 自分が登録した Hook を見分ける目印（解除時はこれを含むコマンドだけを消す）
 const HOOK_MARKER: &str = "conductty agent-report";
+/// Antigravity CLI (`hooks.json`) におけるトップレベルのフック名
+const ANTIGRAVITY_HOOK_KEY: &str = "conductty";
+
+/// Antigravity CLI の各 Hook イベント: (イベント名, agent-report --status, stdout に返す JSON)
+const ANTIGRAVITY_HOOKS: &[(&str, &str, &str)] = &[
+    ("SessionStart", "wait", "{}"),
+    ("PreInvocation", "run", "{}"),
+    ("Stop", "done", r#"{"decision":"allow"}"#),
+];
 
 /// (Hook イベント, matcher, 報告する状態)
 /// Notification は `idle_prompt`（応答後しばらく放置）で Ask にならないよう、承認・質問の種類だけに絞る
@@ -140,6 +149,41 @@ pub fn install_claude_hooks(settings: Value) -> Result<Value, String> {
             .push(group);
     }
     Ok(settings)
+}
+
+fn antigravity_hook_command(status: &str, stdout_json: &str) -> String {
+    format!(
+        "[ -n \"$CONDUCTTY_PANE_ID\" ] && ({HOOK_MARKER} --status {status} --agent antigravity >/dev/null 2>&1 &) ; printf '{stdout_json}'"
+    )
+}
+
+/// Antigravity CLI (`hooks.json`) から conductty 用の Hook エントリを取り除く（他ツールの設定はそのまま残す）
+pub fn uninstall_antigravity_hooks(mut hooks: Value) -> Result<Value, String> {
+    let root = hooks
+        .as_object_mut()
+        .ok_or("hooks.json is not a JSON object")?;
+    root.remove(ANTIGRAVITY_HOOK_KEY);
+    Ok(hooks)
+}
+
+/// Antigravity CLI (`hooks.json`) に conductty 用の Hook を登録する（既存分は上書きするため冪等）
+pub fn install_antigravity_hooks(mut hooks: Value) -> Result<Value, String> {
+    let root = hooks
+        .as_object_mut()
+        .ok_or("hooks.json is not a JSON object")?;
+    let mut entry = Map::new();
+    for (event, status, stdout_json) in ANTIGRAVITY_HOOKS {
+        entry.insert(
+            (*event).to_string(),
+            json!([{
+                "type": "command",
+                "command": antigravity_hook_command(status, stdout_json),
+                "timeout": 5
+            }]),
+        );
+    }
+    root.insert(ANTIGRAVITY_HOOK_KEY.to_string(), Value::Object(entry));
+    Ok(hooks)
 }
 
 #[cfg(test)]
@@ -300,5 +344,61 @@ mod tests {
         assert!(install_claude_hooks(json!({ "hooks": "nope" })).is_err());
         assert!(install_claude_hooks(json!({ "hooks": { "Stop": {} } })).is_err());
         assert!(uninstall_claude_hooks(json!({ "hooks": 1 })).is_err());
+    }
+
+    fn other_antigravity_hooks() -> Value {
+        json!({
+            "herdr": {
+                "PreInvocation": [
+                    {
+                        "command": "bash '/home/u/.gemini/config/hooks/herdr-agent-state.sh' session",
+                        "timeout": 10,
+                        "type": "command"
+                    }
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn antigravity_install_preserves_other_hooks_and_uses_flat_handlers() {
+        let installed = install_antigravity_hooks(other_antigravity_hooks()).unwrap();
+        assert_eq!(installed["herdr"], other_antigravity_hooks()["herdr"]);
+
+        let ours = installed["conductty"].as_object().unwrap();
+        for (event, status, stdout_json) in [
+            ("SessionStart", "wait", "{}"),
+            ("PreInvocation", "run", "{}"),
+            ("Stop", "done", r#"{"decision":"allow"}"#),
+        ] {
+            let handlers = ours[event].as_array().unwrap();
+            assert_eq!(handlers.len(), 1);
+            assert!(handlers[0].get("matcher").is_none());
+            assert_eq!(handlers[0]["type"], "command");
+            assert_eq!(handlers[0]["timeout"], 5);
+            let cmd = handlers[0]["command"].as_str().unwrap();
+            assert!(cmd.contains("CONDUCTTY_PANE_ID"), "{cmd}");
+            assert!(cmd.contains(&format!("--status {status}")), "{cmd}");
+            assert!(cmd.contains("--agent antigravity"), "{cmd}");
+            assert!(cmd.contains(stdout_json), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn antigravity_install_is_idempotent_and_uninstall_restores_original() {
+        let once = install_antigravity_hooks(other_antigravity_hooks()).unwrap();
+        let twice = install_antigravity_hooks(once.clone()).unwrap();
+        assert_eq!(once, twice);
+        assert_eq!(
+            uninstall_antigravity_hooks(twice).unwrap(),
+            other_antigravity_hooks()
+        );
+        assert!(install_antigravity_hooks(json!([])).is_err());
+        assert!(uninstall_antigravity_hooks(json!("nope")).is_err());
+        // 未登録状態で uninstall しても既存設定がそのまま残る
+        assert_eq!(
+            uninstall_antigravity_hooks(other_antigravity_hooks()).unwrap(),
+            other_antigravity_hooks()
+        );
     }
 }
