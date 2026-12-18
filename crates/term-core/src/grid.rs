@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -7,120 +7,15 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use vte::{Params, Parser, Perform};
 
+pub use crate::cell::{
+    Cell, Color, ColorOverrides, CursorStyle, DEFAULT_PALETTE, Rgb, Semantic, Underline,
+};
 use crate::config::ResolvedTheme;
 use crate::kitty::{KittySegment, KittyState};
+use crate::osc::OscAgentState;
+use crate::url::HoveredLink;
 
 const MAX_SCROLLBACK: usize = 2000;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Rgb {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-}
-
-/// セルの色。番号と既定色は描画のときにテーマで RGB に決めるため、テーマを変えると表示済みの文字の色も変わる
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum Color {
-    /// テーマの前景色・背景色（背景は塗らない）
-    #[default]
-    Default,
-    /// パレットの番号（0〜255）
-    Indexed(u8),
-    Rgb(Rgb),
-}
-
-/// 下線の種類 (SGR 4 / 4:N / 21)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum Underline {
-    #[default]
-    None,
-    Single,
-    Double,
-    Curly,
-    Dotted,
-    Dashed,
-}
-
-fn is_default<T: Default + PartialEq>(v: &T) -> bool {
-    *v == T::default()
-}
-
-// NOTE: server からは毎回全セルを JSON で送るため、既定値の項目は書き出さずに小さくする
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Cell {
-    pub ch: char,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub fg: Color,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub bg: Color,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub bold: bool,
-    /// 薄字 (SGR 2)
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub dim: bool,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub italic: bool,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub underline: Underline,
-    /// 下線の色 (SGR 58)。既定色なら文字色で引く
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub underline_color: Color,
-    /// 反転表示 (SGR 7)。前景と背景は描画のときに入れ替える
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub reverse: bool,
-    /// 非表示 (SGR 8)。文字を描かない
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub invisible: bool,
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub strikethrough: bool,
-    /// 上線 (SGR 53)
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub overline: bool,
-    /// OSC 8 のリンク。grid では grid.links、GridSnapshot では snapshot.links の番号
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub link: Option<u32>,
-    /// シェル連携 (OSC 133) で知らされた、プロンプト・入力・出力のどれか
-    /// NOTE: プロンプト間の移動は grid の中で済むので、server からアプリへは送らない
-    #[serde(skip)]
-    pub semantic: Semantic,
-    /// 結合文字・異体字セレクタ・ZWJ 等を含むセルの拡張文字列番号 (1 始まり、0 は単一 ch のみ)
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub grapheme_id: u32,
-}
-
-/// シェル連携 (OSC 133) でのセルの役割
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Semantic {
-    /// コマンドの出力（印の無いところも含む）
-    #[default]
-    Output,
-    Prompt,
-    /// プロンプトのあとに打ったコマンド
-    Input,
-}
-
-impl Default for Cell {
-    fn default() -> Self {
-        Self {
-            ch: ' ',
-            fg: Color::Default,
-            bg: Color::Default,
-            bold: false,
-            dim: false,
-            italic: false,
-            underline: Underline::None,
-            underline_color: Color::Default,
-            reverse: false,
-            invisible: false,
-            strikethrough: false,
-            overline: false,
-            link: None,
-            semantic: Semantic::Output,
-            grapheme_id: 0,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GridSnapshot {
@@ -168,7 +63,7 @@ pub struct GridSnapshot {
     pub command_finished: Option<(u64, Option<i32>, Duration)>,
     /// OSC 7501 (Program Status Protocol) で通知されたエージェント状態
     #[serde(default)]
-    pub agent_status: Option<crate::agent::OscAgentState>,
+    pub agent_status: Option<OscAgentState>,
     /// PTY で動くシェルの PID（エージェント検出のプロセスツリー走査の根）
     #[serde(default)]
     pub shell_pid: Option<u32>,
@@ -200,7 +95,7 @@ impl GridSnapshot {
     }
 
     /// 指定 `(col, row)` にあるリンク（OSC 8 優先 + プレーンテキスト URL）を返す。
-    pub fn link_at(&self, col: usize, row: usize) -> Option<crate::url::HoveredLink> {
+    pub fn link_at(&self, col: usize, row: usize) -> Option<HoveredLink> {
         if row >= self.rows {
             return None;
         }
@@ -299,18 +194,6 @@ pub enum MouseTracking {
     AnyEvent,
 }
 
-/// カーソルの形（Ghostty の cursor-style と同じ値）
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CursorStyle {
-    #[default]
-    Block,
-    Bar,
-    Underline,
-    /// 塗りつぶさない枠だけのブロック
-    BlockHollow,
-}
-
 /// アプリが CSI ? h / l で切り替える、キー・マウスの送り方のモード
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -349,58 +232,6 @@ impl Default for TerminalModes {
         }
     }
 }
-
-/// OSC 4 / 10 / 11 / 12 で変えた色。テーマの色より優先し、OSC 104 / 110 / 111 / 112 で戻す
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ColorOverrides {
-    pub palette: BTreeMap<u8, [u8; 3]>,
-    pub fg: Option<[u8; 3]>,
-    pub bg: Option<[u8; 3]>,
-    pub cursor: Option<[u8; 3]>,
-}
-
-/// 既定の256色。0〜15 は TokyoNight Moon、16〜231 は 6x6x6 の色の立方体、232〜255 はグレー（xterm と同じ計算）
-pub const DEFAULT_PALETTE: [[u8; 3]; 256] = {
-    const BASE: [[u8; 3]; 16] = [
-        [0x1b, 0x1d, 0x2b], // Black
-        [0xff, 0x75, 0x7f], // Red
-        [0xc3, 0xe8, 0x8d], // Green
-        [0xff, 0xc7, 0x77], // Yellow
-        [0x82, 0xaa, 0xff], // Blue
-        [0xc0, 0x99, 0xff], // Magenta
-        [0x86, 0xe1, 0xfc], // Cyan
-        [0x82, 0x8b, 0xb8], // White
-        [0x44, 0x4a, 0x73], // Bright Black
-        [0xff, 0x8d, 0x94], // Bright Red
-        [0xc7, 0xfb, 0x6d], // Bright Green
-        [0xff, 0xd8, 0xab], // Bright Yellow
-        [0x9a, 0xb8, 0xff], // Bright Blue
-        [0xca, 0xab, 0xff], // Bright Magenta
-        [0xb2, 0xeb, 0xff], // Bright Cyan
-        [0xc8, 0xd3, 0xf5], // Bright White
-    ];
-    const fn cube(v: usize) -> u8 {
-        if v == 0 { 0 } else { (55 + v * 40) as u8 }
-    }
-    let mut p = [[0u8; 3]; 256];
-    let mut i = 0;
-    while i < 16 {
-        p[i] = BASE[i];
-        i += 1;
-    }
-    let mut n = 0;
-    while n < 216 {
-        p[16 + n] = [cube(n / 36), cube((n % 36) / 6), cube(n % 6)];
-        n += 1;
-    }
-    let mut g = 0;
-    while g < 24 {
-        let v = (8 + g * 10) as u8;
-        p[232 + g] = [v, v, v];
-        g += 1;
-    }
-    p
-};
 
 /// SGR 38 / 48 / 58 の色を読み、使った引数のぶん i を進める
 /// `38;5;N` `38;2;R;G;B`（; 区切り）と `38:5:N` `38:2:R:G:B` `38:2::R:G:B`（: 区切り）を受け付ける
@@ -476,14 +307,40 @@ const MAX_TITLE_CHARS: usize = 1024;
 const MAX_NOTIFICATION_TITLE_CHARS: usize = 256;
 const MAX_NOTIFICATION_BODY_CHARS: usize = 1024;
 const MAX_LINKS: usize = 4096;
+/// OSC 8 の URI 1 つの長さの上限
+const MAX_LINK_URI_BYTES: usize = 8 * 1024;
+/// OSC 7 の URI の長さの上限
+const MAX_CWD_BYTES: usize = 4096;
+/// 1 つのセルに付ける結合文字などを含めた文字数の上限。超えた分は捨てる
+const MAX_GRAPHEME_CHARS: usize = 32;
+/// 結合文字列の表の大きさの上限
+const MAX_GRAPHEMES: usize = 16 * 1024;
+/// 表が満杯のとき、詰め直す（全セルを見る）のはこの回数の追加ごとに 1 度まで
+const TABLE_GC_INTERVAL: usize = 1024;
 /// OSC 52 で受け取る base64 の上限（元のデータで約 6MB）
 const MAX_CLIPBOARD_BASE64_BYTES: usize = 8 * 1024 * 1024;
 
-/// OSC 7 の `file://ホスト/パス` からパスを取り出す（%XX は戻す）
-/// NOTE: ホスト名は確かめない。ssh 先のパスが入ることもあるので、使う側で存在するディレクトリかを確かめる
-fn parse_osc7_path(uri: &str) -> Option<String> {
+/// OSC 7 の `file://ホスト/パス` からパスを取り出す（%XX は戻す）。
+/// ホストが空・localhost・このマシン（`local_host`、短い名前とも比べる）のときだけ受け付け、ssh 先などのパスは使わない
+fn parse_osc7_path(uri: &str, local_host: Option<&str>) -> Option<String> {
+    if uri.len() > MAX_CWD_BYTES {
+        return None;
+    }
     let rest = uri.strip_prefix("file://")?;
-    let path = &rest[rest.find('/')?..];
+    let slash = rest.find('/')?;
+    let host = &rest[..slash];
+    let short = |h: &str| h.split('.').next().unwrap_or_default().to_string();
+    let is_local = host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || local_host.is_some_and(|l| {
+            host.eq_ignore_ascii_case(l)
+                || host.eq_ignore_ascii_case(&short(l))
+                || short(host).eq_ignore_ascii_case(l)
+        });
+    if !is_local {
+        return None;
+    }
+    let path = &rest[slash..];
     let bytes = path.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -591,6 +448,8 @@ pub struct TerminalGrid {
     /// 結合文字・異体字セレクタ・ZWJ 等を含むセルの拡張文字列（1 始まり、grapheme_id - 1）
     pub graphemes: Vec<String>,
     grapheme_ids: HashMap<String, u32>,
+    /// 前にリンク・結合文字列の表を詰め直してから、表に入れようとした回数
+    table_inserts_since_gc: usize,
     last_cell_pos: Option<(usize, usize)>,
     /// OSC 52 でクリップボードに書くよう頼まれた最後の文字列と、その通し番号
     pub clipboard_write: Option<(u64, String)>,
@@ -602,11 +461,13 @@ pub struct TerminalGrid {
     /// OSC 133 で最後に終わったコマンド（通し番号、終了コード、C から D までの時間）
     pub command_finished: Option<(u64, Option<i32>, Duration)>,
     /// OSC 7501 (Program Status Protocol) で通知されたエージェント状態
-    pub agent_status: Option<crate::agent::OscAgentState>,
+    pub agent_status: Option<OscAgentState>,
     /// PTY で動くシェルの PID（ペイン生成時に設定する）
     pub shell_pid: Option<u32>,
     /// OSC 133 ; C でコマンドが動き出した時刻
     command_started: Option<Instant>,
+    /// いま処理しているバイト列を受け取った時刻。`feed_bytes_at` が入れ、OSC 133 の時間計測はこれだけを使う
+    fed_at: Option<Instant>,
     /// これから書く文字の色と属性（SGR で変わる）。ch は使わない
     pen: Cell,
     pending_wrap: bool,
@@ -662,6 +523,7 @@ impl TerminalGrid {
             link_ids: HashMap::new(),
             graphemes: Vec::new(),
             grapheme_ids: HashMap::new(),
+            table_inserts_since_gc: 0,
             last_cell_pos: None,
             clipboard_write: None,
             clipboard_seq: 0,
@@ -671,6 +533,7 @@ impl TerminalGrid {
             agent_status: None,
             shell_pid: None,
             command_started: None,
+            fed_at: None,
             pen: Cell::default(),
             pending_wrap: false,
             autowrap: true,
@@ -689,7 +552,14 @@ impl TerminalGrid {
         }
     }
 
+    /// 時刻を取る唯一の境界。状態遷移そのものは `feed_bytes_at` に任せる
     pub fn feed_bytes(&mut self, bytes: &[u8]) {
+        self.feed_bytes_at(bytes, Instant::now());
+    }
+
+    /// `now` をバイト列を受け取った時刻として処理する（時計を読まない純粋な状態遷移）
+    pub fn feed_bytes_at(&mut self, bytes: &[u8], now: Instant) {
+        self.fed_at = Some(now);
         let mut replies = Vec::new();
         let segments = self.kitty.split_stream(bytes);
         let mut parser = std::mem::replace(&mut self.parser, Parser::new());
@@ -729,8 +599,8 @@ impl TerminalGrid {
     }
 
     /// `conductty agent-report` 等で直接報告されたエージェント状態を OSC 7501 と同じ枠に入れる（OSC 133;A で消える）
-    pub fn set_agent_status(&mut self, status: Option<crate::agent::OscAgentState>) {
-        self.agent_status = status;
+    pub fn set_agent_status(&mut self, status: Option<OscAgentState>) {
+        self.agent_status = status.map(OscAgentState::capped);
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -968,21 +838,75 @@ impl TerminalGrid {
 
     /// リンクの URI の番号。同じ URI は同じ番号にする
     fn link_id(&mut self, uri: String) -> Option<u32> {
-        if uri.is_empty() {
+        if uri.is_empty() || uri.len() > MAX_LINK_URI_BYTES {
             return None;
         }
         if let Some(&id) = self.link_ids.get(&uri) {
             return Some(id);
         }
-        // shortcut: 番号を振り直すとセルが別の URI を指してしまうため、上限を超えたリンクは記録しない。
-        //           長く開いたままの端末でリンクが効かなくなったら、使われなくなったリンクを捨てる仕組みを入れる
-        if self.links.len() >= MAX_LINKS {
+        if !self.table_has_room(|g| g.links.len(), MAX_LINKS) {
             return None;
         }
         let id = self.links.len() as u32;
         self.links.push(uri.clone());
         self.link_ids.insert(uri, id);
         Some(id)
+    }
+
+    /// 表に新しく入れる前に呼ぶ。満杯なら（間隔を空けて）使われていないものを捨てて詰め直し、それでも満杯なら false
+    fn table_has_room(&mut self, len: fn(&Self) -> usize, max: usize) -> bool {
+        self.table_inserts_since_gc = self.table_inserts_since_gc.saturating_add(1);
+        if len(self) >= max && self.table_inserts_since_gc >= TABLE_GC_INTERVAL {
+            self.compact_tables();
+        }
+        len(self) < max
+    }
+
+    /// 画面・履歴・退避中の画面・ペンが使っているリンクと結合文字列だけを残し、番号を振り直す
+    fn compact_tables(&mut self) {
+        self.table_inserts_since_gc = 0;
+        let old_links = std::mem::take(&mut self.links);
+        let old_graphemes = std::mem::take(&mut self.graphemes);
+        let mut link_map: HashMap<u32, Option<u32>> = HashMap::new();
+        let mut grapheme_map: HashMap<u32, u32> = HashMap::new();
+        let (links, graphemes) = (&mut self.links, &mut self.graphemes);
+        let mut remap = |cell: &mut Cell| {
+            if let Some(id) = cell.link {
+                cell.link = *link_map.entry(id).or_insert_with(|| {
+                    let uri = old_links.get(id as usize)?;
+                    links.push(uri.clone());
+                    Some(links.len() as u32 - 1)
+                });
+            }
+            let gid = cell.grapheme_id;
+            if gid > 0 {
+                cell.grapheme_id = *grapheme_map.entry(gid).or_insert_with(|| {
+                    old_graphemes.get(gid as usize - 1).map_or(0, |g| {
+                        graphemes.push(g.clone());
+                        graphemes.len() as u32
+                    })
+                });
+            }
+        };
+        let history = self
+            .scrollback
+            .iter_mut()
+            .flat_map(|(row, _)| row.iter_mut());
+        let saved = self
+            .alt_screen
+            .iter_mut()
+            .flat_map(|(cells, ..)| cells.iter_mut());
+        for cell in self
+            .cells
+            .iter_mut()
+            .chain(history)
+            .chain(saved)
+            .chain(std::iter::once(&mut self.pen))
+        {
+            remap(cell);
+        }
+        self.link_ids = (self.links.iter().cloned()).zip(0..).collect();
+        self.grapheme_ids = (self.graphemes.iter().cloned()).zip(1..).collect();
     }
 
     fn notify(&mut self, title: String, body: String) {
@@ -1004,10 +928,12 @@ impl TerminalGrid {
         }
         if let Ok(bytes) = BASE64.decode(data) {
             self.clipboard_seq += 1;
-            self.clipboard_write = Some((
-                self.clipboard_seq,
-                String::from_utf8_lossy(&bytes).into_owned(),
-            ));
+            // NUL などの制御文字は JSON で 6 バイトに膨らむので、改行とタブ以外は入れない
+            let text = String::from_utf8_lossy(&bytes)
+                .chars()
+                .filter(|&c| matches!(c, '\t' | '\n' | '\r') || !c.is_control())
+                .collect();
+            self.clipboard_write = Some((self.clipboard_seq, text));
         }
     }
 
@@ -1212,7 +1138,7 @@ impl TerminalGrid {
     }
 
     /// 指定 `(col, row)` にあるリンク（OSC 8 優先 + プレーンテキスト URL）を返す。
-    pub fn link_at(&self, col: usize, row: usize) -> Option<crate::url::HoveredLink> {
+    pub fn link_at(&self, col: usize, row: usize) -> Option<HoveredLink> {
         if row >= self.rows {
             return None;
         }
@@ -1657,14 +1583,17 @@ fn char_display_width(c: char) -> usize {
 }
 
 impl TerminalGrid {
-    fn intern_grapheme(&mut self, s: &str) -> u32 {
+    fn intern_grapheme(&mut self, s: &str) -> Option<u32> {
         if let Some(&id) = self.grapheme_ids.get(s) {
-            return id;
+            return Some(id);
+        }
+        if !self.table_has_room(|g| g.graphemes.len(), MAX_GRAPHEMES) {
+            return None;
         }
         let id = self.graphemes.len() as u32 + 1;
         self.graphemes.push(s.to_string());
         self.grapheme_ids.insert(s.to_string(), id);
-        id
+        Some(id)
     }
 
     fn cell_grapheme_str(&self, cell: &Cell) -> Option<&str> {
@@ -1706,13 +1635,19 @@ impl TerminalGrid {
         if !should_attach {
             return false;
         }
+        // 結合文字を際限なく付けてメモリを使い切らせないよう、上限を超えた分は捨てる
+        if current.map_or(1, |g| g.chars().count()) >= MAX_GRAPHEME_CHARS {
+            return true;
+        }
 
         let mut next_str = match current {
             Some(g) => g.to_string(),
             None => cell.ch.to_string(),
         };
         next_str.push(c);
-        let new_id = self.intern_grapheme(&next_str);
+        let Some(new_id) = self.intern_grapheme(&next_str) else {
+            return true;
+        };
         if let Some(target) = self.cells.get_mut(idx) {
             target.grapheme_id = new_id;
         }
@@ -1838,8 +1773,11 @@ impl Perform for TerminalGrid {
         };
         match params.first().and_then(|p| parse_number::<u16>(p)) {
             // タイトル（1 はアイコン名なので使わない）
-            Some(0 | 2) => self.title = Some(rest(1).chars().take(MAX_TITLE_CHARS).collect()),
-            Some(7) => self.cwd = parse_osc7_path(&rest(1)),
+            Some(0 | 2) => {
+                let title = crate::sanitize::clean_display_text(&rest(1));
+                self.title = Some(title.chars().take(MAX_TITLE_CHARS).collect());
+            }
+            Some(7) => self.cwd = parse_osc7_path(&rest(1), crate::proc::local_hostname()),
             // OSC 8 ; 引数 ; URI。URI が空ならリンクを閉じる
             Some(8) => self.pen.link = self.link_id(rest(2)),
             Some(52) => self.handle_clipboard_osc(params),
@@ -1864,7 +1802,7 @@ impl Perform for TerminalGrid {
                 Some(b'B') => self.pen.semantic = Semantic::Input,
                 Some(b'C') => {
                     self.pen.semantic = Semantic::Output;
-                    self.command_started = Some(Instant::now());
+                    self.command_started = self.fed_at;
                 }
                 // D ; 終了コード。C の無い D（空のコマンド）は数えない
                 Some(b'D') => {
@@ -1872,15 +1810,18 @@ impl Perform for TerminalGrid {
                     if let Some(started) = self.command_started.take() {
                         let seq = self.command_finished.map_or(0, |c| c.0) + 1;
                         let code = params.get(2).and_then(|p| parse_number(p));
-                        self.command_finished = Some((seq, code, started.elapsed()));
+                        let took = self
+                            .fed_at
+                            .map_or(Duration::ZERO, |now| now.saturating_duration_since(started));
+                        self.command_finished = Some((seq, code, took));
                     }
                 }
                 _ => {}
             },
             // OSC 7501 (Program Status Protocol): AI Agent 等の状態通知
             Some(7501) => {
-                if let Some(parsed) = crate::agent::parse_osc_7501(params) {
-                    self.agent_status = parsed;
+                if let Some(parsed) = crate::osc::parse_osc_7501(params) {
+                    self.agent_status = parsed.map(OscAgentState::capped);
                 }
             }
             _ => self.handle_color_osc(params, bell_terminated),
@@ -1934,6 +1875,9 @@ impl Perform for TerminalGrid {
                 self.scroll_bottom = self.rows.saturating_sub(1);
                 self.pending_wrap = false;
                 self.reset_sgr();
+                self.pen.link = None;
+                self.last_printed = None;
+                self.compact_tables();
             }
             _ => {}
         }
@@ -2077,7 +2021,8 @@ impl Perform for TerminalGrid {
             // REP: 直前の文字を N 回繰り返す
             'b' if !is_private => {
                 if let Some(c) = self.last_printed {
-                    for _ in 0..first.max(1) {
+                    // 画面を埋める回数より多く繰り返しても見た目は変わらない
+                    for _ in 0..first.max(1).min(self.cols * self.rows) {
                         self.print(c);
                     }
                 }
@@ -2509,7 +2454,7 @@ mod tests {
     #[test]
     fn osc_sets_title_and_cwd() {
         let mut grid = TerminalGrid::new(4, 1);
-        grid.feed_bytes(b"\x1b]2;vim; main.rs\x07\x1b]7;file://mac.local/Users/me/my%20dir\x1b\\");
+        grid.feed_bytes(b"\x1b]2;vim; main.rs\x07\x1b]7;file://localhost/Users/me/my%20dir\x1b\\");
         assert_eq!(grid.title.as_deref(), Some("vim; main.rs"));
         assert_eq!(grid.cwd.as_deref(), Some("/Users/me/my dir"));
         grid.feed_bytes(b"\x1b]0;zsh\x07\x1b]7;not-a-file-uri\x07");
@@ -2546,6 +2491,128 @@ mod tests {
         grid.feed_bytes(b"\x1b]52;c;?\x07\x1b]52;c;!!!\x07");
         assert_eq!(grid.clipboard_write.as_ref().map(|w| w.0), Some(1));
         assert!(grid.take_replies().is_empty());
+        // NUL などは入れない（mux の JSON で膨らむ）。改行とタブは残す
+        let data = BASE64.encode("a\0b\tc\nd\x1b");
+        grid.feed_bytes(format!("\x1b]52;c;{data}\x07").as_bytes());
+        assert_eq!(grid.clipboard_write, Some((2, "ab\tc\nd".to_string())));
+    }
+
+    #[test]
+    fn combining_marks_per_cell_are_capped() {
+        let mut grid = TerminalGrid::new(4, 1);
+        let mut s = String::from("a");
+        s.extend(std::iter::repeat_n('\u{301}', 500));
+        grid.feed_bytes(s.as_bytes());
+        let snap = grid.snapshot();
+        let g = snap.cell_grapheme(&snap.cells[0]).unwrap();
+        assert_eq!(g.chars().count(), MAX_GRAPHEME_CHARS);
+        assert!(grid.graphemes.len() <= MAX_GRAPHEME_CHARS);
+        assert_eq!(grid.cursor_col, 1);
+    }
+
+    #[test]
+    fn rep_is_capped_to_screen_size() {
+        let mut grid = TerminalGrid::new(10, 3);
+        grid.feed_bytes(b"x\x1b[65535b");
+        // 1 + 30 文字までしか書かないので、履歴へ押し出されるのは 1 行だけ
+        assert!(grid.scrollback.len() <= 1);
+        // 結合文字を繰り返しても 1 セルの文字列は上限で止まる
+        let mut grid = TerminalGrid::new(10, 3);
+        grid.feed_bytes("a\u{301}\x1b[65535b".as_bytes());
+        let snap = grid.snapshot();
+        let g = snap.cell_grapheme(&snap.cells[0]).unwrap();
+        assert_eq!(g.chars().count(), MAX_GRAPHEME_CHARS);
+    }
+
+    #[test]
+    fn grapheme_table_is_compacted_and_bounded() {
+        let mut grid = TerminalGrid::new(4, 1);
+        let marks: Vec<char> = (0x300..0x370).filter_map(char::from_u32).collect();
+        // 毎回違う結合文字列を (0,0) に書き、古いものは画面から消える
+        let total = MAX_GRAPHEMES + 5000;
+        for i in 0..total {
+            let s = format!(
+                "\x1b[Ha{}{}{}",
+                marks[i % marks.len()],
+                marks[(i / marks.len()) % marks.len()],
+                marks[i / (marks.len() * marks.len())]
+            );
+            grid.feed_bytes(s.as_bytes());
+        }
+        assert!(grid.graphemes.len() <= MAX_GRAPHEMES);
+        assert_eq!(grid.graphemes.len(), grid.grapheme_ids.len());
+        let snap = grid.snapshot();
+        assert_eq!(
+            snap.cell_grapheme(&snap.cells[0]).unwrap().chars().count(),
+            4
+        );
+    }
+
+    #[test]
+    fn reset_frees_unused_links_and_graphemes() {
+        let mut grid = TerminalGrid::new(10, 2);
+        grid.feed_bytes("\x1b]8;;https://a.example\x07A\u{301}\x1b]8;;\x07\r\n".as_bytes());
+        grid.feed_bytes("\x1b]8;;https://b.example\x07B\u{302}\x1b]8;;\x07".as_bytes());
+        assert_eq!((grid.links.len(), grid.graphemes.len()), (2, 2));
+        // 1 行目は履歴に押し出されてから ESC c で画面が消える。履歴のぶんは残す
+        grid.feed_bytes(b"\r\n\x1bc");
+        assert_eq!(grid.links, vec!["https://a.example".to_string()]);
+        assert_eq!(grid.graphemes, vec!["A\u{301}".to_string()]);
+        let (row, _) = &grid.scrollback[0];
+        assert_eq!(row[0].link, Some(0));
+        assert_eq!(row[0].grapheme_id, 1);
+    }
+
+    #[test]
+    fn link_table_is_compacted_when_full() {
+        let mut grid = TerminalGrid::new(4, 1);
+        for i in 0..(MAX_LINKS + 100) {
+            grid.feed_bytes(
+                format!("\x1b[H\x1b]8;;https://e.example/{i}\x07A\x1b]8;;\x07").as_bytes(),
+            );
+        }
+        assert!(grid.links.len() <= MAX_LINKS);
+        let last = format!("https://e.example/{}", MAX_LINKS + 99);
+        assert_eq!(grid.link_at(0, 0).map(|l| l.url), Some(last));
+    }
+
+    #[test]
+    fn osc_8_ignores_overlong_uri() {
+        let mut grid = TerminalGrid::new(4, 1);
+        let uri = format!("https://e.example/{}", "a".repeat(MAX_LINK_URI_BYTES));
+        grid.feed_bytes(format!("\x1b]8;;{uri}\x07A").as_bytes());
+        assert_eq!(grid.cell(0, 0).unwrap().link, None);
+        assert!(grid.links.is_empty());
+    }
+
+    #[test]
+    fn osc_7_checks_host_and_length() {
+        let host = Some("MyMac.local");
+        let p = |uri: &str| parse_osc7_path(uri, host);
+        assert_eq!(p("file:///tmp/a").as_deref(), Some("/tmp/a"));
+        assert_eq!(p("file://localhost/tmp/a").as_deref(), Some("/tmp/a"));
+        assert_eq!(p("file://mymac/tmp/a").as_deref(), Some("/tmp/a"));
+        assert_eq!(p("file://MyMac.local/tmp/a").as_deref(), Some("/tmp/a"));
+        assert_eq!(p("file://evil.example/tmp/a"), None);
+        assert_eq!(parse_osc7_path("file://mymac/tmp/a", None), None);
+        let long = format!("file:///{}", "a".repeat(MAX_CWD_BYTES));
+        assert_eq!(p(&long), None);
+    }
+
+    #[test]
+    fn title_strips_c1_and_bidi_controls() {
+        let mut grid = TerminalGrid::new(4, 1);
+        grid.feed_bytes("\x1b]2;a\u{202e}b\u{2066}c\u{9b}d\u{200f}e\x07".as_bytes());
+        assert_eq!(grid.title.as_deref(), Some("abcde"));
+    }
+
+    #[test]
+    fn osc_7501_message_is_capped() {
+        let mut grid = TerminalGrid::new(4, 1);
+        let msg = "あ".repeat(3_000);
+        grid.feed_bytes(format!("\x1b]7501;working;{msg}\x07").as_bytes());
+        let m = grid.agent_status.unwrap().message.unwrap();
+        assert_eq!(m.chars().count(), crate::agent::MAX_AGENT_MESSAGE_CHARS);
     }
 
     fn row_text(grid: &TerminalGrid, row: usize) -> String {
@@ -2710,12 +2777,13 @@ mod tests {
         grid.feed_bytes(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]133;D;0\x07");
         assert_eq!(grid.command_finished, None);
 
-        grid.feed_bytes(b"\x1b]133;C\x07");
-        grid.command_started = grid.command_started.map(|t| t - Duration::from_secs(12));
-        grid.feed_bytes(b"\x1b]133;D;1\x07");
+        // 時刻は呼び出し側から渡すので、経過時間はちょうど渡した差になる
+        let t0 = Instant::now();
+        grid.feed_bytes_at(b"\x1b]133;C\x07", t0);
+        grid.feed_bytes_at(b"\x1b]133;D;1\x07", t0 + Duration::from_secs(12));
         let (seq, code, took) = grid.snapshot().command_finished.unwrap();
         assert_eq!((seq, code), (1, Some(1)));
-        assert!(took >= Duration::from_secs(12));
+        assert_eq!(took, Duration::from_secs(12));
 
         // 終了コードが無くても記録する。D は一度だけ数える
         grid.feed_bytes(b"\x1b]133;C\x07\x1b]133;D\x07\x1b]133;D;0\x07");
@@ -2724,6 +2792,15 @@ mod tests {
         // D の来なかったコマンドは、次のプロンプトで捨てる
         grid.feed_bytes(b"\x1b]133;C\x07\x1b]133;A\x07\x1b]133;D;0\x07");
         assert_eq!(grid.command_finished.map(|c| c.0), Some(2));
+    }
+
+    #[test]
+    fn osc_133_duration_saturates_when_clock_goes_backwards() {
+        let mut grid = TerminalGrid::new(10, 3);
+        let t0 = Instant::now();
+        grid.feed_bytes_at(b"\x1b]133;C\x07", t0 + Duration::from_secs(5));
+        grid.feed_bytes_at(b"\x1b]133;D;0\x07", t0);
+        assert_eq!(grid.command_finished, Some((1, Some(0), Duration::ZERO)));
     }
 
     #[test]

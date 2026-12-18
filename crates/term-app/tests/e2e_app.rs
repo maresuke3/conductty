@@ -16,7 +16,7 @@ use term_mux::{
     AgentInfo, AuthEnvelope, MAX_IPC_RESPONSE_BYTES, MUX_PROTOCOL_VERSION, MuxRequest, MuxResponse,
     SpawnKind, read_bounded_line, read_or_create_ipc_token_at,
 };
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 fn conductty_bin_path() -> PathBuf {
@@ -1891,6 +1891,69 @@ fn run_e2e_suite(
         Ok(())
     })();
     results.push(("OSC 8 ＋ プレーンテキスト URL 検出", case_url));
+
+    // セキュリティ境界: 認証前の巨大な行はすぐ切られ、長すぎる OSC は捨てても表示が続く
+    println!("[e2e:{mode_label}] verifying pre-auth line limit and oversized OSC handling...");
+    let case_sec = (|| -> Result<(), String> {
+        let addrs: Vec<String> = std::iter::once(app.ipc_addr.clone())
+            .chain(app.mux_addr.clone())
+            .collect();
+        for addr in addrs {
+            app.rt.block_on(async {
+                let mut stream = TcpStream::connect(&addr)
+                    .await
+                    .map_err(|e| format!("connect {addr} failed: {e}"))?;
+                // 相手が途中で切るので書き込みの失敗は気にしない
+                let _ = stream.write_all(&vec![b'x'; 64 * 1024]).await;
+                let mut buf = [0u8; 256];
+                // 認証前のタイムアウト (5 秒) より前に、長さの上限で切られる
+                match tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {}
+                        }
+                    }
+                })
+                .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(_) => Err(format!("{addr} kept an oversized pre-auth line open")),
+                }
+            })?;
+        }
+        match app.send_action(&MuxRequest::ListPanes)? {
+            MuxResponse::Panes { .. } => {}
+            other => return Err(format!("unexpected ListPanes after junk: {other:?}")),
+        }
+
+        let r = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: "printf '\\033]2;%020000d\\007OSCLIMITOK\\n' 0\r".to_string(),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r, "SendKeys oversized OSC printf")?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match app.send_action(&MuxRequest::CapturePane {
+                pane_id: initial_pane,
+            })? {
+                MuxResponse::Captured { text, .. }
+                    if text.lines().any(|l| l.trim() == "OSCLIMITOK") =>
+                {
+                    return Ok(());
+                }
+                MuxResponse::Captured { text, .. } if Instant::now() >= deadline => {
+                    return Err(format!("output after oversized OSC not shown:\n{text}"));
+                }
+                _ if Instant::now() >= deadline => {
+                    return Err("timed out waiting for output after oversized OSC".to_string());
+                }
+                _ => std::thread::sleep(Duration::from_millis(80)),
+            }
+        }
+    })();
+    results.push(("認証前の行の上限 & 長すぎる OSC の破棄", case_sec));
 
     // Case 14: タブ / ペイン終了 & 右ドロワープラグイン稼働後のプロセス生存確認
     println!(

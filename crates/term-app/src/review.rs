@@ -213,11 +213,17 @@ pub fn save_review_state(review_file: &Path, state: &ReviewState) -> Result<(), 
     fs::rename(&tmp, review_file).map_err(|e| format!("rename {}: {e}", review_file.display()))
 }
 
-fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .arg("-C")
+/// Untrusted repos can set `core.fsmonitor` to an arbitrary command; never let git run it.
+fn git_command(cwd: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args(["-c", "core.fsmonitor=false", "-C"])
         .arg(cwd)
-        .args(args)
+        .args(args);
+    cmd
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let out = git_command(cwd, args)
         .output()
         .map_err(|e| format!("failed to run git: {e}"))?;
     if !out.status.success() {
@@ -376,6 +382,7 @@ fn load_last_commit_diff(top: &Path) -> Vec<DiffFile> {
         &[
             "diff",
             "--no-ext-diff",
+            "--no-textconv",
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "HEAD~1..HEAD",
@@ -388,6 +395,7 @@ fn load_last_commit_diff(top: &Path) -> Vec<DiffFile> {
             &[
                 "show",
                 "--no-ext-diff",
+                "--no-textconv",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
                 "--format=",
@@ -430,6 +438,7 @@ fn load_working_tree_diff(top: &Path) -> Vec<DiffFile> {
         &[
             "diff",
             "--no-ext-diff",
+            "--no-textconv",
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "HEAD",
@@ -442,6 +451,7 @@ fn load_working_tree_diff(top: &Path) -> Vec<DiffFile> {
             &[
                 "diff",
                 "--no-ext-diff",
+                "--no-textconv",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
                 "--unified=3",
@@ -1595,6 +1605,57 @@ fn render_draft_box(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_command_disables_fsmonitor() {
+        let cmd = git_command(Path::new("/repo"), &["status"]);
+        assert_eq!(cmd.get_program(), "git");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            ["-c", "core.fsmonitor=false", "-C", "/repo", "status"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_diff_never_runs_repo_textconv() {
+        let dir = std::env::temp_dir().join(format!("conductty-textconv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("textconv-ran");
+        let git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "config",
+            "diff.evil.textconv",
+            &format!("touch '{}'; cat", marker.display()),
+        ]);
+        fs::write(dir.join(".gitattributes"), "*.txt diff=evil\n").unwrap();
+        fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "1"]);
+        fs::write(dir.join("a.txt"), "two\n").unwrap();
+        git(&["commit", "-q", "-am", "2"]);
+        fs::write(dir.join("a.txt"), "three\n").unwrap();
+
+        let working = load_review_snapshot(&dir, DiffScope::WorkingTree);
+        let last = load_review_snapshot(&dir, DiffScope::LastCommit);
+        let marker_exists = marker.exists();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!working.files.is_empty() && !last.files.is_empty());
+        assert!(!marker_exists, "git ran the repo's textconv command");
+    }
 
     #[test]
     fn parses_unified_diff_with_line_numbers() {

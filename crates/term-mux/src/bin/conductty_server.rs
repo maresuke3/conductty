@@ -10,9 +10,9 @@ use term_core::grid::{GridSnapshot, TerminalGrid};
 use term_core::layout::{PaneId, WorkspaceManager};
 use term_core::pty::PtySession;
 use term_mux::{
-    AgentInfo, MAX_IPC_REQUEST_BYTES, MUX_PROTOCOL_VERSION, MuxRequest, MuxResponse, PaneInfo,
-    SpaceInfo, SpawnKind, mux_server_addr, parse_authenticated_request, read_bounded_line,
-    read_or_create_ipc_token, split_dir_for_spawn,
+    AgentInfo, MAX_IPC_CONNECTIONS, MUX_PROTOCOL_VERSION, MuxRequest, MuxResponse, PaneInfo,
+    SpaceInfo, SpawnKind, mux_server_addr, parse_authenticated_request, read_ipc_request_line,
+    read_or_create_ipc_token, serve_ipc_connections, split_dir_for_spawn,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -175,6 +175,8 @@ impl ServerState {
                 }
                 if client_gen != Some(g.generation) {
                     snapshots.push((id, g.snapshot()));
+                    // OSC 52 の大きな文字列を、この後の差分に載せ続けない（アプリは通し番号で 1 度だけ使う）
+                    g.clipboard_write = None;
                 }
             }
         }
@@ -400,10 +402,11 @@ impl ServerState {
             MuxRequest::ScrollPane { pane_id, delta } => {
                 if let Some(pane) = self.panes.get(&pane_id) {
                     if let Ok(mut g) = pane.grid.lock() {
+                        // unsigned_abs: isize::MIN の符号反転でオーバーフローさせない
                         if delta > 0 {
-                            g.scroll_up(delta as usize);
+                            g.scroll_up(delta.unsigned_abs());
                         } else if delta < 0 {
-                            g.scroll_down((-delta) as usize);
+                            g.scroll_down(delta.unsigned_abs());
                         }
                     }
                     MuxResponse::State {
@@ -671,25 +674,20 @@ async fn main() {
 
     eprintln!("[conductty-server] listening on {mux_addr}");
 
-    loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            break;
-        };
+    serve_ipc_connections(listener, MAX_IPC_CONNECTIONS, "[conductty-server]", |stream| {
         let state = Arc::clone(&state);
         let ipc_token = Arc::clone(&ipc_token);
-        tokio::spawn(async move {
+        async move {
             let (reader, mut writer) = stream.into_split();
             let mut buf_reader = BufReader::new(reader);
+            let mut first = true;
             loop {
-                let read_res = tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
-                    read_bounded_line(&mut buf_reader, MAX_IPC_REQUEST_BYTES),
-                )
-                .await;
+                let read_res = read_ipc_request_line(&mut buf_reader, &ipc_token, first).await;
+                first = false;
                 let line = match read_res {
-                    Ok(Ok(Some(line))) => line,
-                    Ok(Ok(None)) => break,
-                    Ok(Err(e)) => {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(e) => {
                         if let Ok(mut json) =
                             serde_json::to_string(&MuxResponse::Error { message: e })
                         {
@@ -698,7 +696,6 @@ async fn main() {
                         }
                         break;
                     }
-                    Err(_) => break,
                 };
                 let (resp, should_close) = match parse_authenticated_request(&line, &ipc_token) {
                     Ok(MuxRequest::PollUpdates {
@@ -756,6 +753,7 @@ async fn main() {
                     break;
                 }
             }
-        });
-    }
+        }
+    })
+    .await;
 }

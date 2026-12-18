@@ -1,10 +1,13 @@
 pub mod agent;
+pub mod cell;
 pub mod config;
 pub mod grid;
 pub mod input;
 pub mod kitty;
 pub mod layout;
 pub mod mouse;
+pub mod osc;
 pub mod proc;
 pub mod pty;
+pub mod sanitize;
 pub mod url;

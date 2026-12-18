@@ -37,6 +37,7 @@ titlebar_status_badges = true       # macOS タイトルバー右端にステー
 tab_agent_badges = true             # タブに AI Agent の状態ドットを表示する
 url_open_target = "floating"        # URL の開き先: "floating" (既定) | "drawer" | "external"
 floating_browser_position = "center" # Floating Browser の表示位置: "center" | "top" | "bottom" | "left" | "right"
+osc52_write = "focused"             # OSC 52 のクリップボード書き込み: "focused" (既定、フォーカス中のペインのみ) | "allow" | "deny"
 
 [appearance]
 font_families = ["Cica", "FiraCode Nerd Font", "Fira Code"]

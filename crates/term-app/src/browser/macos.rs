@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_void};
+use std::marker::PhantomData;
 use std::rc::Rc;
 
 type Id = *mut c_void;
@@ -177,6 +178,8 @@ pub fn send_action(action: &CStr) -> bool {
 /// 登録中のみ有効。drop で登録解除し、最後の 1 件ならモニター自体も外す
 pub struct KeyMonitorGuard {
     ns_window: usize,
+    // REGISTRY はスレッドローカルなので、別スレッドで drop されないよう !Send / !Sync にする
+    _not_send: PhantomData<*const ()>,
 }
 
 impl Drop for KeyMonitorGuard {
@@ -224,6 +227,7 @@ pub fn register(ns_view: *mut c_void, handler: KeyHandler) -> Option<KeyMonitorG
                     r.entries.push((ns_window as usize, handler));
                     KeyMonitorGuard {
                         ns_window: ns_window as usize,
+                        _not_send: PhantomData,
                     }
                 })
             })

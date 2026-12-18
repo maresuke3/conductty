@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::grid::{Cell, Color, ColorOverrides, CursorStyle, DEFAULT_PALETTE};
+use crate::cell::{Cell, Color, ColorOverrides, CursorStyle, DEFAULT_PALETTE};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -123,6 +123,29 @@ pub enum UrlOpenTarget {
     External,
 }
 
+/// アプリが OSC 52 でクリップボードに書き込むのを許す範囲
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Osc52Write {
+    /// どのペインからでも書き込める
+    Allow,
+    /// フォーカスしているペインからだけ書き込める（裏のペインで動くプログラムに書き換えられない）
+    #[default]
+    Focused,
+    /// 書き込ませない
+    Deny,
+}
+
+impl Osc52Write {
+    pub fn allows(self, pane_is_focused: bool) -> bool {
+        match self {
+            Self::Allow => true,
+            Self::Focused => pane_is_focused,
+            Self::Deny => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FeaturesConfig {
@@ -166,6 +189,8 @@ pub struct FeaturesConfig {
     pub url_open_target: UrlOpenTarget,
     /// Floating Browser の表示位置: "center" / "top" / "bottom" / "left" / "right"
     pub floating_browser_position: FloatingTerminalPosition,
+    /// OSC 52 のクリップボードへの書き込み: "focused"（既定）/ "allow" / "deny"
+    pub osc52_write: Osc52Write,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,6 +411,7 @@ impl Default for FeaturesConfig {
             quick_terminal_position: FloatingTerminalPosition::Top,
             url_open_target: UrlOpenTarget::Floating,
             floating_browser_position: FloatingTerminalPosition::Center,
+            osc52_write: Osc52Write::Focused,
         }
     }
 }
@@ -848,7 +874,16 @@ fn apply_os_overrides(
 }
 
 fn update_theme_in_toml_text(raw: &str, theme_name: &str) -> String {
-    let escaped = theme_name.replace('\\', "\\\\").replace('"', "\\\"");
+    // 改行や制御文字で行を足して別の設定を書き込まれないよう、TOML の basic string としてエスケープする
+    let escaped: String = theme_name
+        .chars()
+        .map(|c| match c {
+            '\\' => "\\\\".to_string(),
+            '"' => "\\\"".to_string(),
+            c if c.is_control() => format!("\\u{:04X}", c as u32),
+            c => c.to_string(),
+        })
+        .collect();
     let new_line = format!("theme = \"{escaped}\"");
     let mut out = Vec::new();
     let mut in_appearance = false;
@@ -993,22 +1028,44 @@ fn normalize_theme_key(name: &str) -> String {
 }
 
 /// テーマ名からテーマを決める。プリセットに無い名前は Ghostty 形式のテーマファイルとして探す
-/// （`~/.config/conductty/themes/<名前>`、または絶対パス）
+/// （`~/.config/conductty/themes/<名前>`）
 pub fn find_theme(name: &str) -> Option<(String, ResolvedTheme)> {
     if let Some((canonical, theme)) = resolve_theme_preset(name) {
         return Some((canonical.to_string(), theme));
     }
-    let text = std::fs::read_to_string(theme_file_path(name)?).ok()?;
+    let text = read_theme_file(&theme_file_path(name)?)?;
     Some((name.to_string(), parse_ghostty_theme(&text)))
 }
 
-fn theme_file_path(name: &str) -> Option<PathBuf> {
-    let path = Path::new(name);
-    if path.is_absolute() {
-        return Some(path.to_path_buf());
+const MAX_THEME_FILE_BYTES: u64 = 1024 * 1024;
+
+/// テーマファイルを読む。普通のファイル（/dev/zero や FIFO ではない）で、大きすぎないものだけ
+fn read_theme_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    // open() on a FIFO blocks until a writer appears, so reject non-regular files before opening
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
     }
-    // 名前は themes の中のファイルだけを指す（IPC からも渡るため、外のファイルへ出られないようにする）
-    if name.is_empty() || name.contains(['/', '\\']) || name == ".." {
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_THEME_FILE_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_THEME_FILE_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+fn theme_file_path(name: &str) -> Option<PathBuf> {
+    // 名前は themes の中のファイルだけを指す（IPC からも渡るため、絶対パスや外のファイルへ出られないようにする）
+    if name.is_empty()
+        || name.contains(['/', '\\', ':'])
+        || name == "."
+        || name == ".."
+        || name.chars().any(char::is_control)
+    {
         return None;
     }
     resolve_home_dir().map(|home| home.join(".config/conductty/themes").join(name))
@@ -1581,7 +1638,7 @@ mod tests {
 
     #[test]
     fn cell_colors_resolve_with_theme_palette_and_reverse() {
-        use crate::grid::Rgb;
+        use crate::cell::Rgb;
         let mut theme = ResolvedTheme::default();
         theme.palette[1] = [0xff, 0x00, 0x55];
         let cell = |fg, bg, reverse| Cell {
@@ -1639,22 +1696,59 @@ mod tests {
     }
 
     #[test]
-    fn theme_file_path_stays_in_themes_dir_unless_absolute() {
+    fn theme_file_path_stays_in_themes_dir() {
         assert_eq!(theme_file_path(""), None);
+        assert_eq!(theme_file_path("."), None);
         assert_eq!(theme_file_path(".."), None);
         assert_eq!(theme_file_path("../config.conductty"), None);
         assert_eq!(theme_file_path("a/b"), None);
         assert_eq!(theme_file_path("a\\b"), None);
-        // Windows はドライブ名の無いパスを絶対パスとみなさない
-        let absolute = if cfg!(windows) {
-            "C:\\themes\\my-theme"
-        } else {
-            "/tmp/my-theme"
-        };
-        assert_eq!(theme_file_path(absolute), Some(PathBuf::from(absolute)));
+        assert_eq!(theme_file_path("/tmp/my-theme"), None);
+        assert_eq!(theme_file_path("C:\\themes\\my-theme"), None);
+        assert_eq!(theme_file_path("C:my-theme"), None);
         assert!(
             theme_file_path("cyberpunk-icy")
                 .is_some_and(|p| p.ends_with(".config/conductty/themes/cyberpunk-icy"))
+        );
+    }
+
+    #[test]
+    fn theme_file_must_be_small_regular_file() {
+        let dir = std::env::temp_dir().join(format!("conductty-theme-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = dir.join("ok");
+        std::fs::write(&ok, "background = #000000\n").unwrap();
+        assert!(read_theme_file(&ok).is_some());
+        let big = dir.join("big");
+        std::fs::write(&big, vec![b'#'; MAX_THEME_FILE_BYTES as usize + 1]).unwrap();
+        assert_eq!(read_theme_file(&big), None);
+        assert_eq!(read_theme_file(&dir), None);
+        assert_eq!(read_theme_file(&dir.join("missing")), None);
+        #[cfg(unix)]
+        {
+            assert_eq!(read_theme_file(Path::new("/dev/zero")), None);
+            // opening a FIFO with no writer would block forever, so it must be rejected before open
+            let fifo = dir.join("fifo");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert_eq!(read_theme_file(&fifo), None);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_theme_escapes_newlines_and_controls() {
+        let out = update_theme_in_toml_text("", "x\"\n[evil]\nkey = 1\u{7}");
+        let val: toml::Value = out.parse().unwrap();
+        assert_eq!(val.as_table().unwrap().len(), 1);
+        assert_eq!(
+            val["appearance"]["theme"].as_str(),
+            Some("x\"\n[evil]\nkey = 1\u{7}")
         );
     }
 
@@ -2237,6 +2331,27 @@ surface = "bogus_surface"
             let toml_str = format!("[features]\nfloating_browser_position = \"{raw}\"\n");
             let cfg: AppConfig = toml::from_str(&toml_str).unwrap();
             assert_eq!(cfg.features.floating_browser_position, expected);
+        }
+    }
+
+    #[test]
+    fn osc52_write_defaults_to_focused_and_parses_variants() {
+        assert_eq!(
+            AppConfig::default().features.osc52_write,
+            Osc52Write::Focused
+        );
+        for (raw, expected, focused, background) in [
+            ("allow", Osc52Write::Allow, true, true),
+            ("focused", Osc52Write::Focused, true, false),
+            ("deny", Osc52Write::Deny, false, false),
+        ] {
+            let cfg: AppConfig =
+                toml::from_str(&format!("[features]\nosc52_write = \"{raw}\"\n")).unwrap();
+            assert_eq!(cfg.features.osc52_write, expected);
+            assert_eq!(
+                (expected.allows(true), expected.allows(false)),
+                (focused, background)
+            );
         }
     }
 

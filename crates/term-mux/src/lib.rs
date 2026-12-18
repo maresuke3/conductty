@@ -1,31 +1,102 @@
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Once};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use term_core::agent::OscAgentState;
 use term_core::grid::GridSnapshot;
 use term_core::layout::{NavDirection, PaneId, SplitDirection, WorkspaceManager};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 
 pub const DEFAULT_IPC_ADDR: &str = "127.0.0.1:47321";
 pub const DEFAULT_MUX_SERVER_ADDR: &str = "127.0.0.1:47322";
 
-/// GUI IPC サーバーの待ち受け・接続先アドレス（`CONDUCTTY_IPC_ADDR` でテスト用に上書き可能）
-pub fn ipc_addr() -> String {
-    std::env::var("CONDUCTTY_IPC_ADDR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_IPC_ADDR.to_string())
+/// IPC / mux サーバーが同時に受け付ける接続数の上限
+pub const MAX_IPC_CONNECTIONS: usize = 64;
+/// 認証前（接続の最初の行）に読む長さの上限。これを超える行は先頭でトークンを示せた場合だけ読み続ける
+pub const MAX_PREAUTH_LINE_BYTES: usize = 4096;
+/// 接続してから最初の要求行を受け取るまでの猶予
+pub const PREAUTH_TIMEOUT: Duration = Duration::from_secs(5);
+/// 認証済み接続で次の要求行を待つ時間
+pub const IPC_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+/// `host:port` がループバック（127.0.0.0/8, ::1, localhost）を指すか
+pub fn is_loopback_addr(addr: &str) -> bool {
+    if let Ok(sa) = addr.parse::<std::net::SocketAddr>() {
+        return sa.ip().is_loopback();
+    }
+    addr.rsplit_once(':').is_some_and(|(host, port)| {
+        host.eq_ignore_ascii_case("localhost") && port.parse::<u16>().is_ok()
+    })
 }
 
-/// マルチプレクササーバーの待ち受け・接続先アドレス（`CONDUCTTY_MUX_ADDR` でテスト用に上書き可能）
+/// 環境変数の値を検証する。未設定・空は既定値、非ループバックは既定値を `Err` で返す（呼び出し側で警告する）
+fn loopback_addr_or_default(raw: Option<String>, default: &str) -> Result<String, String> {
+    match raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        Some(addr) if is_loopback_addr(&addr) => Ok(addr),
+        Some(_) => Err(default.to_string()),
+        None => Ok(default.to_string()),
+    }
+}
+
+fn loopback_addr_from_env(var: &str, default: &str, warned: &Once) -> String {
+    let raw = std::env::var(var).ok();
+    loopback_addr_or_default(raw.clone(), default).unwrap_or_else(|fallback| {
+        warned.call_once(|| {
+            eprintln!(
+                "[conductty] {var}={} is not a loopback address; using {fallback}",
+                raw.unwrap_or_default()
+            );
+        });
+        fallback
+    })
+}
+
+/// GUI IPC サーバーの待ち受け・接続先アドレス（`CONDUCTTY_IPC_ADDR` でテスト用に上書き可能。ループバックのみ）
+pub fn ipc_addr() -> String {
+    static WARNED: Once = Once::new();
+    loopback_addr_from_env("CONDUCTTY_IPC_ADDR", DEFAULT_IPC_ADDR, &WARNED)
+}
+
+/// マルチプレクササーバーの待ち受け・接続先アドレス（`CONDUCTTY_MUX_ADDR` でテスト用に上書き可能。ループバックのみ）
 pub fn mux_server_addr() -> String {
-    std::env::var("CONDUCTTY_MUX_ADDR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_MUX_SERVER_ADDR.to_string())
+    static WARNED: Once = Once::new();
+    loopback_addr_from_env("CONDUCTTY_MUX_ADDR", DEFAULT_MUX_SERVER_ADDR, &WARNED)
+}
+
+/// IPC の accept ループ。accept 失敗では止まらず、同時接続数を `max_conns` に制限する
+/// （上限超過の接続は即座に閉じる）。permit は接続を処理するタスクが終わるまで保持する
+pub async fn serve_ipc_connections<F, Fut>(
+    listener: TcpListener,
+    max_conns: usize,
+    log_tag: &str,
+    mut handle: F,
+) where
+    F: FnMut(TcpStream) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let limit = Arc::new(tokio::sync::Semaphore::new(max_conns));
+    loop {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                eprintln!("{log_tag} IPC accept failed: {e}");
+                tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                continue;
+            }
+        };
+        let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {
+            continue;
+        };
+        let conn = handle(stream);
+        tokio::spawn(async move {
+            let _permit = permit;
+            conn.await;
+        });
+    }
 }
 /// conductty-server とアプリでやり取りするデータの版。GridSnapshot などの形を変えたら上げる
 /// 3: セルの色を番号・既定色のまま送るようにした
@@ -44,8 +115,10 @@ pub struct AuthEnvelope {
 }
 
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
+    constant_time_eq_bytes(a.as_bytes(), b.as_bytes())
+}
+
+fn constant_time_eq_bytes(ab: &[u8], bb: &[u8]) -> bool {
     if ab.len() != bb.len() {
         return false;
     }
@@ -89,9 +162,13 @@ fn read_verified_token_file(path: &Path) -> Result<Option<String>, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        // 他ユーザーに読まれた可能性のあるトークンは使い回さず、消して 0600 で作り直させる
+        if meta.permissions().mode() & 0o077 != 0 {
+            match std::fs::remove_file(path) {
+                Ok(()) => return Ok(None),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(format!("failed to remove insecure IPC token: {e}")),
+            }
         }
     }
     let content =
@@ -156,45 +233,93 @@ pub fn read_or_create_ipc_token_at(path: &Path) -> Result<String, String> {
     }
 }
 
-pub async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+/// 改行か EOF まで `buf` に追記する。`buf` の合計が `max_bytes` を超える場合は上限ぶんだけ追記してエラーを返す
+async fn read_line_into<R: AsyncBufRead + Unpin>(
     reader: &mut R,
+    buf: &mut Vec<u8>,
     max_bytes: usize,
-) -> Result<Option<String>, String> {
-    let mut buf = Vec::new();
-    let mut total = 0usize;
+) -> Result<(), String> {
     loop {
         let avail = reader
             .fill_buf()
             .await
             .map_err(|e| format!("IPC 受信失敗: {e}"))?;
         if avail.is_empty() {
-            if buf.is_empty() {
-                return Ok(None);
-            }
-            break;
+            return Ok(());
         }
-        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
-            let take = pos + 1;
-            total = total.saturating_add(take);
-            if total > max_bytes {
-                return Err(format!("IPC line exceeds max {max_bytes} bytes"));
-            }
-            buf.extend_from_slice(&avail[..take]);
-            reader.consume(take);
-            break;
-        } else {
-            let len = avail.len();
-            total = total.saturating_add(len);
-            if total > max_bytes {
-                return Err(format!("IPC line exceeds max {max_bytes} bytes"));
-            }
-            buf.extend_from_slice(avail);
-            reader.consume(len);
+        let (take, done) = match avail.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (avail.len(), false),
+        };
+        let room = max_bytes.saturating_sub(buf.len());
+        if take > room {
+            buf.extend_from_slice(&avail[..room]);
+            reader.consume(room);
+            return Err(format!("IPC line exceeds max {max_bytes} bytes"));
         }
+        buf.extend_from_slice(&avail[..take]);
+        reader.consume(take);
+        if done {
+            return Ok(());
+        }
+    }
+}
+
+fn line_from_bytes(buf: Vec<u8>) -> Result<Option<String>, String> {
+    if buf.is_empty() {
+        return Ok(None);
     }
     String::from_utf8(buf)
         .map(Some)
         .map_err(|e| format!("IPC UTF-8 error: {e}"))
+}
+
+pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    let mut buf = Vec::new();
+    read_line_into(reader, &mut buf, max_bytes).await?;
+    line_from_bytes(buf)
+}
+
+/// 認証前の最初の行を読む。`MAX_PREAUTH_LINE_BYTES` を超える行は、先頭が正しいトークン
+/// （`{"token":"<token>"`、本クレートのクライアントは常にこの形で送る）のときだけ `MAX_IPC_REQUEST_BYTES` まで読み続ける
+pub async fn read_preauth_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    expected_token: &str,
+) -> Result<Option<String>, String> {
+    let mut buf = Vec::new();
+    if let Err(e) = read_line_into(reader, &mut buf, MAX_PREAUTH_LINE_BYTES).await {
+        let prefix = format!("{{\"token\":\"{expected_token}\"");
+        let authed = buf
+            .get(..prefix.len())
+            .is_some_and(|p| constant_time_eq_bytes(p, prefix.as_bytes()));
+        if !authed {
+            return Err(e);
+        }
+        read_line_into(reader, &mut buf, MAX_IPC_REQUEST_BYTES).await?;
+    }
+    line_from_bytes(buf)
+}
+
+/// サーバー側で接続ごとの次の要求行を読む。最初の行（未認証）は `PREAUTH_TIMEOUT` と長さ上限付き、
+/// 以降は `IPC_IDLE_TIMEOUT`。タイムアウトは `Ok(None)`（黙って切断）として返す
+pub async fn read_ipc_request_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    expected_token: &str,
+    first: bool,
+) -> Result<Option<String>, String> {
+    let res = if first {
+        tokio::time::timeout(PREAUTH_TIMEOUT, read_preauth_line(reader, expected_token)).await
+    } else {
+        tokio::time::timeout(
+            IPC_IDLE_TIMEOUT,
+            read_bounded_line(reader, MAX_IPC_REQUEST_BYTES),
+        )
+        .await
+    };
+    res.unwrap_or(Ok(None))
 }
 
 pub fn parse_authenticated_request(line: &str, expected_token: &str) -> Result<MuxRequest, String> {
@@ -598,5 +723,174 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ipc_token_with_loose_permissions_is_regenerated_as_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "conductty_test_ipc_token_loose_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let token_path = dir.join(".ipc_token");
+        let leaked = "a".repeat(64);
+        std::fs::write(&token_path, &leaked).unwrap();
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let fresh = read_or_create_ipc_token_at(&token_path).unwrap();
+        assert_ne!(fresh, leaked, "loose-permission token must not be reused");
+        assert_eq!(fresh.len(), 64);
+        let mode = std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(read_or_create_ipc_token_at(&token_path).unwrap(), fresh);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loopback_addr_validation() {
+        for ok in [
+            "127.0.0.1:47321",
+            "127.1.2.3:1",
+            "[::1]:47322",
+            "localhost:47321",
+            "LOCALHOST:80",
+        ] {
+            assert!(is_loopback_addr(ok), "{ok} should be accepted");
+        }
+        for ng in [
+            "0.0.0.0:47321",
+            "[::]:47321",
+            "192.168.1.10:47321",
+            "10.0.0.1:47321",
+            "8.8.8.8:53",
+            "example.com:47321",
+            "localhost.evil.com:47321",
+            "127.0.0.1",
+            "localhost",
+            "localhost:99999",
+            "::1:47321",
+            "garbage",
+            "",
+        ] {
+            assert!(!is_loopback_addr(ng), "{ng} should be rejected");
+        }
+    }
+
+    #[test]
+    fn loopback_addr_or_default_falls_back_on_non_loopback() {
+        assert_eq!(
+            loopback_addr_or_default(Some("127.0.0.1:5000".into()), DEFAULT_IPC_ADDR),
+            Ok("127.0.0.1:5000".to_string())
+        );
+        assert_eq!(
+            loopback_addr_or_default(Some("  ".into()), DEFAULT_IPC_ADDR),
+            Ok(DEFAULT_IPC_ADDR.to_string())
+        );
+        assert_eq!(
+            loopback_addr_or_default(None, DEFAULT_IPC_ADDR),
+            Ok(DEFAULT_IPC_ADDR.to_string())
+        );
+        assert_eq!(
+            loopback_addr_or_default(Some("0.0.0.0:5000".into()), DEFAULT_IPC_ADDR),
+            Err(DEFAULT_IPC_ADDR.to_string())
+        );
+    }
+
+    fn envelope_line(token: &str, req: MuxRequest) -> String {
+        let mut line = serde_json::to_string(&AuthEnvelope {
+            token: token.to_string(),
+            req,
+        })
+        .unwrap();
+        line.push('\n');
+        line
+    }
+
+    #[tokio::test]
+    async fn preauth_line_is_capped_unless_token_prefix_matches() {
+        let token = "t".repeat(64);
+        // 短い要求はそのまま通す
+        let small = envelope_line(&token, MuxRequest::Ping);
+        let mut r = BufReader::new(std::io::Cursor::new(small.clone().into_bytes()));
+        assert_eq!(
+            read_preauth_line(&mut r, &token).await.unwrap().as_deref(),
+            Some(small.as_str())
+        );
+
+        // 上限超えの未認証行は拒否する
+        let junk = format!("{}\n", "x".repeat(MAX_PREAUTH_LINE_BYTES * 4));
+        let mut r = BufReader::new(std::io::Cursor::new(junk.into_bytes()));
+        assert!(read_preauth_line(&mut r, &token).await.is_err());
+
+        // 誤ったトークンの長い行も拒否する
+        let big_text = "あ".repeat(MAX_PREAUTH_LINE_BYTES);
+        let wrong = envelope_line(
+            &"w".repeat(64),
+            MuxRequest::SendKeys {
+                pane_id: None,
+                text: big_text.clone(),
+                broadcast: false,
+            },
+        );
+        let mut r = BufReader::new(std::io::Cursor::new(wrong.into_bytes()));
+        assert!(read_preauth_line(&mut r, &token).await.is_err());
+
+        // 正しいトークンで始まる長い要求（大きな貼り付け等）は最後まで読む
+        let big = envelope_line(
+            &token,
+            MuxRequest::SendKeys {
+                pane_id: None,
+                text: big_text,
+                broadcast: false,
+            },
+        );
+        let mut r = BufReader::new(std::io::Cursor::new(big.clone().into_bytes()));
+        assert_eq!(
+            read_preauth_line(&mut r, &token).await.unwrap().as_deref(),
+            Some(big.as_str())
+        );
+
+        // 接続直後の EOF は None
+        let mut r = BufReader::new(std::io::Cursor::new(Vec::new()));
+        assert_eq!(read_preauth_line(&mut r, &token).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn serve_ipc_connections_drops_connections_over_limit() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_ipc_connections(
+            listener,
+            1,
+            "[test]",
+            |mut stream| {
+                async move {
+                    // 接続を保持し続けて permit を占有する
+                    let _ = stream.write_all(b"hi\n").await;
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                }
+            },
+        ));
+
+        let mut first = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 3];
+        first.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hi\n");
+
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        let mut rest = Vec::new();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            second.read_to_end(&mut rest),
+        )
+        .await
+        .expect("over-limit connection must be closed promptly")
+        .unwrap_or(0);
+        assert_eq!(n, 0, "over-limit connection must not be served");
     }
 }

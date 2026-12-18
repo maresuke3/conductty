@@ -1,5 +1,10 @@
 use super::ProcessInfo;
 
+pub(super) fn hostname() -> Option<String> {
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    Some(host.trim().to_string())
+}
+
 /// `/proc/<pid>/stat` から全プロセスの PID / PPID / 名前を列挙する（argv は空のまま）
 pub(super) fn list_processes() -> Vec<ProcessInfo> {
     let Ok(dir) = std::fs::read_dir("/proc") else {

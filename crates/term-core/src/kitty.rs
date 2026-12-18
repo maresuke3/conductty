@@ -9,6 +9,10 @@ const MAX_KITTY_DIM: u32 = 4096;
 const MAX_KITTY_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_KITTY_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_KITTY_PLACEMENTS: usize = 256;
+/// OSC 52（クリップボード）以外の OSC の長さの上限。超えた OSC は終わりまで読み捨てる
+const MAX_OSC_BYTES: usize = 16 * 1024;
+/// OSC 52 の長さの上限（grid が受け取る base64 の 8MB と `52;c;` の分）
+const MAX_OSC52_BYTES: usize = 8 * 1024 * 1024 + 64;
 
 #[derive(Debug, Clone)]
 pub struct KittyImage {
@@ -42,7 +46,12 @@ enum ApcScanState {
     InApcStart,
     InKittyApc,
     InKittyEsc,
-    InOscStart(usize),
+    /// `ESC ]` の後。OSC を終わりまでためてから vte に渡す（vte は OSC の長さを制限しないため）
+    InOsc,
+    InOscEsc,
+    /// 長すぎる OSC を終わりまで読み捨てる
+    OscDiscard,
+    OscDiscardEsc,
     InITermOsc,
     InITermEsc,
 }
@@ -53,6 +62,7 @@ enum ApcScanState {
 pub struct KittyState {
     scan_state: Option<ApcScanState>,
     apc_buf: Vec<u8>,
+    osc_buf: Vec<u8>,
     chunk_buf: Vec<u8>,
     chunk_params: HashMap<String, String>,
     next_auto_id: u32,
@@ -87,36 +97,54 @@ impl KittyState {
                         normal_buf.push(b);
                     }
                 }
-                ApcScanState::EscSeen => {
-                    if b == b'_' {
-                        state = ApcScanState::InApcStart;
-                    } else if b == b']' {
-                        state = ApcScanState::InOscStart(0);
-                    } else {
-                        normal_buf.push(0x1b);
-                        normal_buf.push(b);
+                ApcScanState::EscSeen => state = self.after_esc(b, &mut normal_buf),
+                ApcScanState::InOsc => match b {
+                    0x07 => {
+                        self.flush_osc(&mut normal_buf, &[0x07]);
                         state = ApcScanState::Normal;
                     }
-                }
-                ApcScanState::InOscStart(pos) => {
-                    const PREFIX: &[u8] = b"1337;";
-                    if b == PREFIX[pos] {
-                        if pos + 1 == PREFIX.len() {
+                    0x1b => state = ApcScanState::InOscEsc,
+                    // CAN / SUB は OSC を取り消す（vte と同じ）。続きは普通の文字になる
+                    0x18 | 0x1a => {
+                        self.flush_osc(&mut normal_buf, &[b]);
+                        state = ApcScanState::Normal;
+                    }
+                    _ => {
+                        self.osc_buf.push(b);
+                        if self.osc_buf == b"1337;" {
                             if !normal_buf.is_empty() {
                                 segments
                                     .push(KittySegment::Normal(std::mem::take(&mut normal_buf)));
                             }
+                            self.osc_buf.clear();
                             self.apc_buf.clear();
                             state = ApcScanState::InITermOsc;
-                        } else {
-                            state = ApcScanState::InOscStart(pos + 1);
+                        } else if self.osc_buf.len() > osc_limit(&self.osc_buf) {
+                            self.osc_buf = Vec::new();
+                            state = ApcScanState::OscDiscard;
                         }
-                    } else {
-                        normal_buf.extend_from_slice(&[0x1b, b']']);
-                        normal_buf.extend_from_slice(&PREFIX[..pos]);
-                        normal_buf.push(b);
-                        state = ApcScanState::Normal;
                     }
+                },
+                // ST（ESC \）でも、ほかの ESC でも OSC は終わる。後者は続きを ESC の後として読む
+                ApcScanState::InOscEsc => {
+                    self.flush_osc(&mut normal_buf, b"\x1b\\");
+                    state = if b == b'\\' {
+                        ApcScanState::Normal
+                    } else {
+                        self.after_esc(b, &mut normal_buf)
+                    };
+                }
+                ApcScanState::OscDiscard => match b {
+                    0x07 | 0x18 | 0x1a => state = ApcScanState::Normal,
+                    0x1b => state = ApcScanState::OscDiscardEsc,
+                    _ => {}
+                },
+                ApcScanState::OscDiscardEsc => {
+                    state = if b == b'\\' {
+                        ApcScanState::Normal
+                    } else {
+                        self.after_esc(b, &mut normal_buf)
+                    };
                 }
                 ApcScanState::InITermOsc => {
                     if b == 0x07 {
@@ -190,6 +218,28 @@ impl KittyState {
         }
         self.scan_state = Some(state);
         segments
+    }
+
+    /// ESC の次のバイトで、APC・OSC の始まりか普通のエスケープかを分ける
+    fn after_esc(&mut self, b: u8, normal_buf: &mut Vec<u8>) -> ApcScanState {
+        match b {
+            b'_' => ApcScanState::InApcStart,
+            b']' => {
+                self.osc_buf.clear();
+                ApcScanState::InOsc
+            }
+            _ => {
+                normal_buf.extend_from_slice(&[0x1b, b]);
+                ApcScanState::Normal
+            }
+        }
+    }
+
+    /// ためた OSC を、終わりの印を付けて vte へ渡す
+    fn flush_osc(&mut self, normal_buf: &mut Vec<u8>, terminator: &[u8]) {
+        normal_buf.extend_from_slice(b"\x1b]");
+        normal_buf.append(&mut self.osc_buf);
+        normal_buf.extend_from_slice(terminator);
     }
 
     /// 入力バイト列から Kitty APC を分離し、通常の VT バイト列を返す。
@@ -528,6 +578,14 @@ fn decode_kitty_image(
     }
 }
 
+fn osc_limit(buf: &[u8]) -> usize {
+    if buf.starts_with(b"52;") {
+        MAX_OSC52_BYTES
+    } else {
+        MAX_OSC_BYTES
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,6 +725,66 @@ mod tests {
         assert_eq!(grid.kitty.placements[0].col, 0);
         // 5 newlines total on a 4-row screen: image placed at row 2, then scrolled up by 2 rows -> row 0
         assert_eq!(grid.kitty.placements[0].row, 0);
+    }
+
+    fn normal_bytes(kitty: &mut KittyState, chunks: &[&[u8]]) -> Vec<u8> {
+        let mut replies = Vec::new();
+        chunks
+            .iter()
+            .flat_map(|c| kitty.filter_and_process(c, 0, 0, &mut replies))
+            .collect()
+    }
+
+    #[test]
+    fn passes_short_osc_through_even_across_chunks() {
+        let mut kitty = KittyState::new();
+        let out = normal_bytes(
+            &mut kitty,
+            &[b"a\x1b]0;ti", b"tle\x07b\x1b]2;x\x1b", b"\\c"],
+        );
+        assert_eq!(out, b"a\x1b]0;title\x07b\x1b]2;x\x1b\\c");
+    }
+
+    #[test]
+    fn esc_terminated_osc_does_not_hide_following_sequences() {
+        let mut kitty = KittyState::new();
+        // ESC で終わった OSC のすぐ後の OSC も長さを数える
+        let big = vec![b'a'; MAX_OSC_BYTES + 10];
+        let out = normal_bytes(&mut kitty, &[b"\x1b]0;x\x1b]0;", &big, b"\x07z\x1b[1m"]);
+        assert_eq!(out, b"\x1b]0;x\x1b\\z\x1b[1m");
+    }
+
+    #[test]
+    fn drops_overlong_osc_and_keeps_following_text() {
+        let mut kitty = KittyState::new();
+        let big = vec![b'a'; MAX_OSC_BYTES + 1];
+        let out = normal_bytes(&mut kitty, &[b"\x1b]0;", &big, &big, b"\x1b\\after"]);
+        assert_eq!(out, b"after");
+        assert!(kitty.osc_buf.capacity() <= MAX_OSC_BYTES * 2);
+
+        let mut grid = crate::grid::TerminalGrid::new(10, 1);
+        grid.feed_bytes(b"\x1b]2;");
+        grid.feed_bytes(&big);
+        grid.feed_bytes(b"\x07ok");
+        assert_eq!(grid.title, None);
+        assert_eq!(grid.cell(0, 0).unwrap().ch, 'o');
+    }
+
+    #[test]
+    fn osc_52_gets_a_larger_limit() {
+        let mut kitty = KittyState::new();
+        let payload = BASE64.encode(vec![b'x'; MAX_OSC_BYTES * 2]);
+        let seq = format!("\x1b]52;c;{payload}\x07");
+        assert_eq!(normal_bytes(&mut kitty, &[seq.as_bytes()]), seq.as_bytes());
+        let big = vec![b'A'; MAX_OSC52_BYTES + 1];
+        assert!(normal_bytes(&mut kitty, &[b"\x1b]52;c;", &big, b"\x07"]).is_empty());
+    }
+
+    #[test]
+    fn can_aborts_osc_like_vte() {
+        let mut kitty = KittyState::new();
+        let out = normal_bytes(&mut kitty, &[b"\x1b]0;ab\x18rest"]);
+        assert_eq!(out, b"\x1b]0;ab\x18rest");
     }
 
     #[test]

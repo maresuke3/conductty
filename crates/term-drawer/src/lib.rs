@@ -337,7 +337,7 @@ async fn run_plugin_process(
     );
     apply_no_window(&mut cmd);
 
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) if cfg!(target_os = "windows") && e.kind() == std::io::ErrorKind::NotFound => {
             return run_plugin_via_wsl(command, args, request_line).await;
@@ -347,6 +347,15 @@ async fn run_plugin_process(
         }
     };
 
+    collect_plugin_output(child, request_line, &format!("プラグイン `{command}`")).await
+}
+
+/// Writes the request, then reads stdout up to `MAX_PLUGIN_STDOUT_BYTES` (shared by native and WSL runs).
+async fn collect_plugin_output(
+    mut child: tokio::process::Child,
+    request_line: &[u8],
+    label: &str,
+) -> Result<String, String> {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(request_line).await;
     }
@@ -379,7 +388,7 @@ async fn run_plugin_process(
         if !status.success() {
             let err_text = String::from_utf8_lossy(&err_buf).trim().to_string();
             return Err(if err_text.is_empty() {
-                format!("プラグイン `{command}` 終了コード: {status}")
+                format!("{label} 終了コード: {status}")
             } else {
                 err_text
             });
@@ -389,7 +398,7 @@ async fn run_plugin_process(
 
     tokio::time::timeout(PLUGIN_TIMEOUT, io_fut)
         .await
-        .map_err(|_| format!("プラグイン `{command}` がタイムアウトしました (15s)"))?
+        .map_err(|_| format!("{label} がタイムアウトしました (15s)"))?
 }
 
 async fn run_plugin_via_wsl(
@@ -418,31 +427,10 @@ async fn run_plugin_via_wsl(
         .kill_on_drop(true);
     apply_no_window(&mut wsl_cmd);
 
-    let mut child = wsl_cmd
+    let child = wsl_cmd
         .spawn()
         .map_err(|e| format!("WSL 経由のプラグイン `{command}` 起動失敗: {e}"))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(request_line).await;
-    }
-
-    let output = tokio::time::timeout(PLUGIN_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| format!("WSL プラグイン `{command}` がタイムアウトしました (15s)"))?
-        .map_err(|e| format!("WSL プラグイン `{command}` 待機失敗: {e}"))?;
-
-    if output.stdout.len() > MAX_PLUGIN_STDOUT_BYTES {
-        return Err("plugin output exceeded 1 MiB limit".to_string());
-    }
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            format!("WSL プラグイン `{command}` 終了コード: {}", output.status)
-        } else {
-            stderr
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    collect_plugin_output(child, request_line, &format!("WSL プラグイン `{command}`")).await
 }
 
 async fn execute_plugin_request(
@@ -523,6 +511,33 @@ pub async fn invoke_plugin_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn spawn_sh(script: &str) -> tokio::process::Child {
+        Command::new("sh")
+            .args(["-c", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    // The WSL fallback shares this reader, so it is bounded by the same limit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collect_plugin_output_enforces_stdout_limit() {
+        let ok = collect_plugin_output(spawn_sh("cat"), b"hello\n", "p").await;
+        assert_eq!(ok, Ok("hello\n".to_string()));
+
+        let script = format!("head -c {} /dev/zero", MAX_PLUGIN_STDOUT_BYTES + 1);
+        let err = collect_plugin_output(spawn_sh(&script), b"", "p").await;
+        assert_eq!(err, Err("plugin output exceeded 1 MiB limit".to_string()));
+
+        let err = collect_plugin_output(spawn_sh("echo boom >&2; exit 3"), b"", "p").await;
+        assert_eq!(err, Err("boom".to_string()));
+    }
 
     #[cfg(unix)]
     #[test]
