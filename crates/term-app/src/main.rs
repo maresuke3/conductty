@@ -175,6 +175,11 @@ fn rgb([r, g, b]: [u8; 3]) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+/// go_to / キーバインド一覧など前面モーダルの背景。`background_opacity` に関係なく常に不透明。
+fn opaque_modal_bg(bg: [u8; 3]) -> Color32 {
+    rgb(bg)
+}
+
 fn mix_rgb(a: [u8; 3], b: [u8; 3], k: f32) -> Color32 {
     rgb(std::array::from_fn(|i| {
         (a[i] as f32 + (b[i] as f32 - a[i] as f32) * k).round() as u8
@@ -534,6 +539,8 @@ struct App {
     go_to_filtering: bool,
     go_to_query: String,
     go_to_selected_idx: usize,
+    /// 開いた直後・キー操作後の 1 回だけ選択行へスクロール（毎フレームだとホイール操作を奪う）
+    go_to_scroll_pending: bool,
     palette_open: bool,
     palette_query: String,
     palette_selected_idx: usize,
@@ -3553,7 +3560,9 @@ impl App {
                     self.keybind_hints_open = false;
                     self.go_to_filtering = false;
                     self.go_to_query.clear();
-                    self.go_to_selected_idx = 0;
+                    let items = filtered_go_to_items(&self.manager, "");
+                    self.go_to_selected_idx = initial_go_to_selected_idx(&items);
+                    self.go_to_scroll_pending = true;
                 }
             }
             Action::ToggleFloatingPlugin(plugin_idx) => {
@@ -5346,6 +5355,7 @@ impl ApplicationHandler<UserEvent> for App {
                     if self.go_to_filtering {
                         self.go_to_query.push_str(&text);
                         self.go_to_selected_idx = 0;
+                        self.go_to_scroll_pending = true;
                         if let Some(window) = &self.window {
                             window.request_redraw();
                         }
@@ -5604,6 +5614,7 @@ impl ApplicationHandler<UserEvent> for App {
                 } else if self.go_to_open {
                     let items = filtered_go_to_items(&self.manager, &self.go_to_query);
                     let core_ev = to_core_key_event(&event, self.modifiers);
+                    self.go_to_scroll_pending = true;
                     if let Some(cmd) = core_ev
                         .as_ref()
                         .and_then(|ev| self.router.route_go_to(ev, self.go_to_filtering))
@@ -5946,6 +5957,7 @@ impl ApplicationHandler<UserEvent> for App {
                 } else {
                     self.go_to_selected_idx.min(go_to_items.len() - 1)
                 };
+                let go_to_scroll_to_selected = std::mem::take(&mut self.go_to_scroll_pending);
                 let mut go_to_click_target: Option<GoToItem> = None;
                 let palette_open = self.palette_open;
                 let palette_query = self.palette_query.clone();
@@ -7911,7 +7923,7 @@ impl ApplicationHandler<UserEvent> for App {
                             .fixed_size(Vec2::new(520.0, 420.0))
                             .frame(
                                 egui::Frame::window(ui.style())
-                                    .fill(panel_color(theme.drawer_bg, ui_opacity))
+                                    .fill(opaque_modal_bg(theme.drawer_bg))
                                     .stroke(Stroke::new(1.5_f32, pal.accent))
                                     .corner_radius(8.0)
                                     .inner_margin(egui::Margin::same(14)),
@@ -7944,7 +7956,7 @@ impl ApplicationHandler<UserEvent> for App {
                                 });
                                 ui.add_space(6.0);
                                 egui::Frame::NONE
-                                    .fill(panel_color(theme.drawer_bg, ui_opacity))
+                                    .fill(opaque_modal_bg(theme.drawer_bg))
                                     .stroke(Stroke::new(1.0_f32, pal.card_active))
                                     .corner_radius(4.0)
                                     .inner_margin(egui::Margin::symmetric(8, 6))
@@ -8050,8 +8062,8 @@ impl ApplicationHandler<UserEvent> for App {
                                                     });
                                                 })
                                                 .response;
-                                            if is_selected {
-                                                resp.scroll_to_me(None);
+                                            if is_selected && go_to_scroll_to_selected {
+                                                resp.scroll_to_me(Some(egui::Align::Center));
                                             }
                                             let row_resp = resp
                                                 .interact(egui::Sense::click())
@@ -8478,7 +8490,7 @@ impl ApplicationHandler<UserEvent> for App {
                             .fixed_size(Vec2::new(560.0, 460.0))
                             .frame(
                                 egui::Frame::window(ui.style())
-                                    .fill(panel_color(theme.drawer_bg, ui_opacity))
+                                    .fill(opaque_modal_bg(theme.drawer_bg))
                                     .stroke(Stroke::new(1.5_f32, Color32::from_rgb(0xff, 0x9e, 0x64)))
                                     .corner_radius(8.0)
                                     .inner_margin(egui::Margin::same(16)),
@@ -10892,6 +10904,11 @@ fn filtered_go_to_items(manager: &WorkspaceManager, query: &str) -> Vec<GoToItem
     items
 }
 
+/// go_to を開いた直後の選択位置（フォーカス中のペイン。無ければ先頭）
+fn initial_go_to_selected_idx(items: &[GoToItem]) -> usize {
+    items.iter().position(|item| item.is_focused).unwrap_or(0)
+}
+
 /// ホバー中のワークスペース／タブから、メイン画面にプレビュー表示すべき `(ws_idx, tab_idx)` を解決する。
 /// 現在表示中のワークスペースかつアクティブタブと同じ場合は `None` を返す。
 fn resolve_preview_target(
@@ -12840,6 +12857,7 @@ fn main() {
         go_to_filtering: false,
         go_to_query: String::new(),
         go_to_selected_idx: 0,
+        go_to_scroll_pending: false,
         palette_open: false,
         palette_query: String::new(),
         palette_selected_idx: 0,
@@ -13890,6 +13908,37 @@ mod tests {
         assert!(labels.contains(&"Pane: Dev / Tab 1 / Pane 1".to_string()));
         assert!(labels.contains(&"Pane: Dev / Tab 1 / Logs (Pane 2)".to_string()));
         assert!(!labels.iter().any(|l| l.contains("Pane 100")));
+    }
+
+    #[test]
+    fn initial_go_to_selected_idx_points_at_focused_pane() {
+        let mut manager = WorkspaceManager::new(1);
+        let ws_b = manager.add_workspace("Dev".to_string(), 100);
+        manager
+            .active_tab_mut()
+            .split_focused(150, SplitDirection::Horizontal);
+        manager.active_tab_mut().focused_pane = 150;
+
+        let items = filtered_go_to_items(&manager, "");
+        let idx = initial_go_to_selected_idx(&items);
+        assert!(idx > 0, "focused pane lives in the 2nd workspace");
+        assert_eq!((items[idx].ws_idx, items[idx].pane_id), (ws_b, 150));
+        assert!(items[idx].is_focused);
+
+        let mut unfocused = items.clone();
+        unfocused.iter_mut().for_each(|it| it.is_focused = false);
+        assert_eq!(initial_go_to_selected_idx(&unfocused), 0);
+        assert_eq!(initial_go_to_selected_idx(&[]), 0);
+    }
+
+    #[test]
+    fn opaque_modal_bg_ignores_background_opacity() {
+        for bg in [[0x1a, 0x1b, 0x26], [0xf5, 0xf5, 0xf5]] {
+            assert!(panel_color(bg, 0.5).a() < 255);
+            let c = opaque_modal_bg(bg);
+            assert_eq!(c.a(), 255);
+            assert_eq!((c.r(), c.g(), c.b()), (bg[0], bg[1], bg[2]));
+        }
     }
 
     #[test]
