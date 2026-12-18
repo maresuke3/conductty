@@ -13,6 +13,7 @@ use macos as os;
 mod windows;
 #[cfg(target_os = "windows")]
 use windows as os;
+pub mod wsl;
 
 /// OS 非依存のプロセス情報。`name` は実行ファイル名（`comm`）、`cmdline` は argv
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -21,6 +22,28 @@ pub struct ProcessInfo {
     pub ppid: u32,
     pub name: String,
     pub cmdline: Vec<String>,
+}
+
+/// `(pane_id, shell_pid)` の配列を受け取り、配下プロセスを収集する。
+/// Windows で `wsl.exe` を動かすペインがある場合は、WSL 側のプロセスツリーも合成する
+pub fn scan_pane_descendants(
+    panes: &[(crate::layout::PaneId, u32)],
+    instance_id: Option<&str>,
+) -> Vec<ProcessInfo> {
+    let roots: Vec<u32> = panes.iter().map(|&(_, pid)| pid).collect();
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut procs = scan_descendants(&roots);
+    #[cfg(target_os = "windows")]
+    {
+        let wsl_panes = wsl::wsl_pane_roots(&procs, panes);
+        if !wsl_panes.is_empty() {
+            let wsl_procs = os::scan_wsl_processes();
+            wsl::merge_wsl_processes(&mut procs, &wsl_panes, &wsl_procs, instance_id);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = instance_id;
+    procs
 }
 
 /// `roots`（各ペインのシェル PID）とその子孫だけを返す。全ペイン共通で 1 回だけ呼ぶ想定。

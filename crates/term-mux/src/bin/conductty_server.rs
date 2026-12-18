@@ -274,9 +274,14 @@ impl ServerState {
                 let mut next_states = HashMap::new();
                 let mut agents = Vec::new();
                 // 全ペイン共通で 1 回だけプロセスツリーを取る
-                let shell_pids: Vec<u32> =
-                    self.panes.values().filter_map(|p| p.pty.pid()).collect();
-                let procs = term_core::proc::scan_descendants(&shell_pids);
+                let pane_roots: Vec<(PaneId, u32)> = self
+                    .panes
+                    .iter()
+                    .filter_map(|(&id, p)| p.pty.pid().map(|pid| (id, pid)))
+                    .collect();
+                let inst = mux_server_addr();
+                let procs =
+                    term_core::proc::scan_pane_descendants(&pane_roots, Some(inst.as_str()));
                 for ws in &self.manager.workspaces {
                     for (t_idx, tab) in ws.tabs.iter().enumerate() {
                         for pid in tab.all_panes() {

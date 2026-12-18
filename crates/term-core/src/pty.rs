@@ -20,8 +20,8 @@ pub enum PtyError {
 }
 
 pub struct PtySession {
-    master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    master: Option<Box<dyn MasterPty + Send>>,
+    writer: Option<Box<dyn Write + Send>>,
     killer: Option<Box<dyn ChildKiller + Send + Sync>>,
     exited: Arc<AtomicBool>,
     pid: Option<u32>,
@@ -31,10 +31,23 @@ pub struct PtySession {
 
 impl Drop for PtySession {
     fn drop(&mut self) {
-        if !self.exited.load(Ordering::Acquire)
-            && let Some(mut killer) = self.killer.take()
+        let exited = self.exited.load(Ordering::Acquire);
+        let killer = self.killer.take();
+        #[cfg(target_os = "windows")]
         {
-            let _ = killer.kill();
+            let writer = self.writer.take();
+            let master = self.master.take();
+            thread::spawn(move || {
+                if !exited && let Some(mut k) = killer {
+                    let _ = k.kill();
+                }
+                drop(writer);
+                drop(master);
+            });
+        }
+        #[cfg(not(target_os = "windows"))]
+        if !exited && let Some(mut k) = killer {
+            let _ = k.kill();
         }
     }
 }
@@ -159,8 +172,8 @@ impl PtySession {
         });
 
         Ok(Self {
-            master: pair.master,
-            writer,
+            master: Some(pair.master),
+            writer: Some(writer),
             killer: Some(killer),
             exited,
             pid,
@@ -179,6 +192,7 @@ impl PtySession {
         #[cfg(unix)]
         {
             self.master
+                .as_ref()?
                 .process_group_leader()
                 .and_then(|pgid| u32::try_from(pgid).ok())
         }
@@ -189,20 +203,25 @@ impl PtySession {
     }
 
     pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), PtyError> {
-        self.writer.write_all(bytes)?;
-        self.writer.flush()?;
+        if let Some(writer) = self.writer.as_mut() {
+            writer.write_all(bytes)?;
+            writer.flush()?;
+        }
         Ok(())
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), PtyError> {
-        self.master
-            .resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| PtyError::Open(e.to_string()))
+        if let Some(master) = self.master.as_ref() {
+            master
+                .resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|e| PtyError::Open(e.to_string()))?;
+        }
+        Ok(())
     }
 }
 
@@ -377,8 +396,8 @@ mod tests {
         });
 
         let mut session = PtySession {
-            master: pair.master,
-            writer,
+            master: Some(pair.master),
+            writer: Some(writer),
             killer: Some(killer),
             exited,
             pid,
