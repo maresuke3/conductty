@@ -85,6 +85,26 @@ const DEFAULT_WINDOW_HEIGHT: f64 = 720.0;
 const FLOATING_PANE_ID: PaneId = PaneId::MAX;
 const QUICK_PANE_ID: PaneId = PaneId::MAX - 1;
 
+fn parse_no_focus_flag(val: Option<&str>) -> bool {
+    val.is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+}
+
+fn no_focus_window_mode() -> bool {
+    parse_no_focus_flag(std::env::var("CONDUCTTY_NO_FOCUS").ok().as_deref())
+}
+
+fn focus_window_if_allowed(window: &Window) {
+    if !no_focus_window_mode() {
+        window.focus_window();
+    }
+}
+
+fn request_attention_if_allowed(window: &Window, kind: Option<winit::window::UserAttentionType>) {
+    if !no_focus_window_mode() {
+        window.request_user_attention(kind);
+    }
+}
+
 #[derive(Debug)]
 enum UserEvent {
     PtyOutput,
@@ -956,14 +976,14 @@ impl App {
         self.pending_open_review_window = false;
         self.review.open = false;
         if let Some(window) = &self.window {
-            window.focus_window();
+            focus_window_if_allowed(window);
             window.request_redraw();
         }
     }
 
     fn create_review_window(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(rw) = &self.review_window {
-            rw.window.focus_window();
+            focus_window_if_allowed(&rw.window);
             rw.window.request_redraw();
             return;
         }
@@ -993,7 +1013,7 @@ impl App {
             &self.config.appearance.font_families,
         );
         window.set_ime_allowed(true);
-        window.focus_window();
+        focus_window_if_allowed(&window);
         window.request_redraw();
         self.review.open = true;
         self.review_window = Some(ReviewWindow {
@@ -1223,7 +1243,7 @@ impl App {
             self.review_window = None;
             self.review.open = false;
             if let Some(window) = &self.window {
-                window.focus_window();
+                focus_window_if_allowed(window);
                 window.request_redraw();
             }
         } else {
@@ -1304,7 +1324,7 @@ impl App {
         };
 
         window.set_outer_position(winit::dpi::LogicalPosition::new(win_x, win_y));
-        window.focus_window();
+        focus_window_if_allowed(&window);
         window.request_redraw();
         self.quick_window = Some(QuickTerminalWindow {
             window,
@@ -2221,7 +2241,7 @@ impl App {
             self.floating_browser_clear_url_focus = false;
             self.sync_floating_browser_visibility();
             if let Some(window) = &self.window {
-                window.focus_window();
+                focus_window_if_allowed(window);
                 window.request_redraw();
             }
         }
@@ -2244,7 +2264,7 @@ impl App {
         self.sync_floating_browser_url_bar();
         self.floating_browser_request_url_focus = true;
         if let Some(window) = &self.window {
-            window.focus_window();
+            focus_window_if_allowed(window);
             window.request_redraw();
         }
     }
@@ -2341,7 +2361,7 @@ impl App {
             BrowserShortcut::FocusUrlBar => {
                 self.floating_browser_request_url_focus = true;
                 if let Some(window) = &self.window {
-                    window.focus_window();
+                    focus_window_if_allowed(window);
                 }
             }
             BrowserShortcut::NewTab => self.open_new_floating_browser_tab(),
@@ -2635,9 +2655,10 @@ impl App {
                 if !self.window_focused
                     && let Some(window) = &self.window
                 {
-                    window.request_user_attention(Some(
-                        winit::window::UserAttentionType::Informational,
-                    ));
+                    request_attention_if_allowed(
+                        window,
+                        Some(winit::window::UserAttentionType::Informational),
+                    );
                 }
                 if !watching {
                     self.bell_pending.insert(pane_id);
@@ -3252,13 +3273,16 @@ impl App {
         let mut next_gens = HashMap::new();
         let mut alerts = AgentAlerts::default();
         // プロセスツリーは判定し直すペインが出たときに全ペイン分を 1 回だけ取る
-        let shell_pids: Vec<u32> = if self.config.features.multiplexer_mode {
+        let pane_roots: Vec<(PaneId, u32)> = if self.config.features.multiplexer_mode {
             self.mux_snapshots
-                .values()
-                .filter_map(|s| s.shell_pid)
+                .iter()
+                .filter_map(|(&id, s)| s.shell_pid.map(|pid| (id, pid)))
                 .collect()
         } else {
-            self.panes.values().filter_map(|rt| rt.pty.pid()).collect()
+            self.panes
+                .iter()
+                .filter_map(|(&id, rt)| rt.pty.pid().map(|pid| (id, pid)))
+                .collect()
         };
         let mut procs: Option<Vec<term_core::proc::ProcessInfo>> = None;
 
@@ -3327,7 +3351,14 @@ impl App {
                     };
                     let (lines, hash) = snapshot_visible_lines(&snap);
                     let pane_procs: &[term_core::proc::ProcessInfo] = if snap.shell_pid.is_some() {
-                        procs.get_or_insert_with(|| term_core::proc::scan_descendants(&shell_pids))
+                        procs.get_or_insert_with(|| {
+                            let inst = if self.config.features.multiplexer_mode {
+                                mux_server_addr()
+                            } else {
+                                ipc_addr()
+                            };
+                            term_core::proc::scan_pane_descendants(&pane_roots, Some(inst.as_str()))
+                        })
                     } else {
                         &[]
                     };
@@ -3373,7 +3404,10 @@ impl App {
         if effects.request_attention
             && let Some(window) = &self.window
         {
-            window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+            request_attention_if_allowed(
+                window,
+                Some(winit::window::UserAttentionType::Informational),
+            );
         }
         if let Some((pane_id, title, body)) = effects.notification {
             self.show_notification(&title, &body, pane_id);
@@ -3533,7 +3567,7 @@ impl App {
                     self.keybind_hints_open = false;
                     self.floating_plugin_idx = None;
                     if let Some(rw) = &self.review_window {
-                        rw.window.focus_window();
+                        focus_window_if_allowed(&rw.window);
                         rw.window.request_redraw();
                     } else {
                         self.pending_open_review_window = true;
@@ -3661,7 +3695,7 @@ impl App {
                 if self.browser.take().is_some() {
                     self.drawer_preview_item = None;
                     if let Some(window) = &self.window {
-                        window.focus_window();
+                        focus_window_if_allowed(window);
                     }
                     return;
                 }
@@ -3718,7 +3752,7 @@ impl App {
                     if self.browser.take().is_some()
                         && let Some(window) = &self.window
                     {
-                        window.focus_window();
+                        focus_window_if_allowed(window);
                     }
                     return;
                 }
@@ -4299,7 +4333,7 @@ impl ApplicationHandler<UserEvent> for App {
             let is_wslg =
                 cfg!(target_os = "linux") && std::env::var_os("WSL_DISTRO_NAME").is_some();
             let transparent = self.config.appearance.background_opacity < 0.999 && !is_wslg;
-            #[allow(unused_mut)]
+            let no_focus = no_focus_window_mode();
             let mut attrs = WindowAttributes::default()
                 .with_title("conductty")
                 .with_inner_size(winit::dpi::LogicalSize::new(
@@ -4308,10 +4342,20 @@ impl ApplicationHandler<UserEvent> for App {
                 ))
                 .with_transparent(transparent)
                 .with_window_icon(load_window_icon(32));
+            if no_focus {
+                attrs = attrs
+                    .with_active(false)
+                    .with_position(winit::dpi::PhysicalPosition::new(-32000, -32000));
+            }
             #[cfg(target_os = "windows")]
-            if transparent {
+            {
                 use winit::platform::windows::WindowAttributesExtWindows;
-                attrs = attrs.with_no_redirection_bitmap(true);
+                if transparent {
+                    attrs = attrs.with_no_redirection_bitmap(true);
+                }
+                if no_focus {
+                    attrs = attrs.with_skip_taskbar(true);
+                }
             }
             #[cfg(target_os = "macos")]
             {
@@ -4644,7 +4688,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.jump_to_pane(ws_idx, tab_idx, pane_id);
                 }
                 if let Some(window) = &self.window {
-                    window.focus_window();
+                    focus_window_if_allowed(window);
                     window.request_redraw();
                 }
             }
@@ -4925,7 +4969,7 @@ impl ApplicationHandler<UserEvent> for App {
             if should_close {
                 self.browser = None;
                 if let Some(window) = &self.window {
-                    window.focus_window();
+                    focus_window_if_allowed(window);
                     window.request_redraw();
                 }
             }
@@ -5096,7 +5140,7 @@ impl ApplicationHandler<UserEvent> for App {
                             self.focus_pane(pane_id);
                             if let Some(window) = &self.window {
                                 // WebView2 子ウィンドウにフォーカスが移っていた場合に親端末へ戻す
-                                window.focus_window();
+                                focus_window_if_allowed(window);
                                 window.request_redraw();
                             }
                         }
@@ -9205,7 +9249,7 @@ impl ApplicationHandler<UserEvent> for App {
                     if self.browser.take().is_some()
                         && let Some(w) = &self.window
                     {
-                        w.focus_window();
+                        focus_window_if_allowed(w);
                     }
                     self.router.mode = InputMode::Normal;
                     need_redraw = true;
@@ -9214,7 +9258,7 @@ impl ApplicationHandler<UserEvent> for App {
                     if self.browser.take().is_some()
                         && let Some(w) = &self.window
                     {
-                        w.focus_window();
+                        focus_window_if_allowed(w);
                     }
                     // Raw は本文テキスト表示へ、<- List はリストへ戻る
                     if close_browser_requested {
@@ -12114,8 +12158,8 @@ fn print_cli_help() {
   kill-space <idx_or_name>          Close a space (except Master Space)
   agent-report [--pane <id>] --status <run|ask|wait|done|clear> [--summary <text>] [--agent <name>]
                                     Report AI agent status (defaults to $CONDUCTTY_PANE_ID)
-  integration <install|uninstall> claude
-                                    Add/remove Claude Code hooks in ~/.claude/settings.json
+  integration <install|uninstall> <claude|antigravity> [--path <file>]
+                                    Add/remove AI agent hooks in ~/.claude/settings.json or ~/.gemini/config/hooks.json
   theme [list]                      Pick a theme with live preview (plain list when piped)
   theme <name>                      Save theme to config and apply it to running conductty
   update [--check] [--force]        Update conductty from the latest GitHub release
@@ -12589,27 +12633,82 @@ fn run_cli_subcommand(args: &[String], rt: &tokio::runtime::Runtime) -> Option<i
         ("integration", Some(action @ ("install" | "uninstall"))) => Some(run_integration_cli(
             action == "install",
             args.get(3).map(String::as_str),
+            args.get(4..).unwrap_or(&[]),
         )),
         _ => None,
     }
 }
 
-/// `conductty integration <install|uninstall> claude`: ~/.claude/settings.json の Hook を登録・解除する
-fn run_integration_cli(install: bool, target: Option<&str>) -> i32 {
-    if target != Some("claude") {
-        eprintln!("usage: conductty integration <install|uninstall> claude");
-        return 2;
+#[derive(Clone, Copy)]
+enum IntegrationTarget {
+    Claude,
+    Antigravity,
+}
+
+impl IntegrationTarget {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "claude" => Some(Self::Claude),
+            "antigravity" | "agy" => Some(Self::Antigravity),
+            _ => None,
+        }
     }
-    let home = if cfg!(target_os = "windows") {
-        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code hooks",
+            Self::Antigravity => "Antigravity CLI hooks",
+        }
+    }
+
+    fn default_path(self, home: &std::ffi::OsStr) -> PathBuf {
+        let root = PathBuf::from(home);
+        match self {
+            Self::Claude => root.join(".claude").join("settings.json"),
+            Self::Antigravity => root.join(".gemini").join("config").join("hooks.json"),
+        }
+    }
+}
+
+/// `conductty integration <install|uninstall> <claude|antigravity> [--path <file>]`
+fn run_integration_cli(install: bool, target: Option<&str>, extra_args: &[String]) -> i32 {
+    let usage =
+        "usage: conductty integration <install|uninstall> <claude|antigravity> [--path <file>]";
+    let Some(target) = target.and_then(IntegrationTarget::parse) else {
+        eprintln!("{usage}");
+        return 2;
+    };
+    let mut custom_path: Option<PathBuf> = None;
+    let mut it = extra_args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--path" => {
+                let Some(val) = it.next() else {
+                    eprintln!("error: --path requires a value");
+                    return 2;
+                };
+                custom_path = Some(PathBuf::from(val));
+            }
+            _ => {
+                eprintln!("{usage}");
+                return 2;
+            }
+        }
+    }
+    let path = if let Some(p) = custom_path {
+        p
     } else {
-        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        let home = if cfg!(target_os = "windows") {
+            std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+        } else {
+            std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        };
+        let Some(home) = home else {
+            eprintln!("error: cannot resolve home directory");
+            return 1;
+        };
+        target.default_path(&home)
     };
-    let Some(home) = home else {
-        eprintln!("error: cannot resolve home directory");
-        return 1;
-    };
-    let path = PathBuf::from(home).join(".claude").join("settings.json");
     // dotfiles 管理で symlink にしている場合もリンク自体を壊さず実体を書き換える
     let path = std::fs::canonicalize(&path).unwrap_or(path);
     let current = match std::fs::read_to_string(&path) {
@@ -12630,10 +12729,19 @@ fn run_integration_cli(install: bool, target: Option<&str>) -> i32 {
             return 1;
         }
     };
-    let updated = if install {
-        agent_integration::install_claude_hooks(current.clone())
-    } else {
-        agent_integration::uninstall_claude_hooks(current.clone())
+    let updated = match (target, install) {
+        (IntegrationTarget::Claude, true) => {
+            agent_integration::install_claude_hooks(current.clone())
+        }
+        (IntegrationTarget::Claude, false) => {
+            agent_integration::uninstall_claude_hooks(current.clone())
+        }
+        (IntegrationTarget::Antigravity, true) => {
+            agent_integration::install_antigravity_hooks(current.clone())
+        }
+        (IntegrationTarget::Antigravity, false) => {
+            agent_integration::uninstall_antigravity_hooks(current.clone())
+        }
     };
     let updated = match updated {
         Ok(v) => v,
@@ -12643,8 +12751,9 @@ fn run_integration_cli(install: bool, target: Option<&str>) -> i32 {
         }
     };
     let verb = if install { "installed" } else { "uninstalled" };
+    let label = target.label();
     if updated == current {
-        println!("Claude Code hooks already {verb}: {}", path.display());
+        println!("{label} already {verb}: {}", path.display());
         return 0;
     }
     let mut text = match serde_json::to_string_pretty(&updated) {
@@ -12671,7 +12780,7 @@ fn run_integration_cli(install: bool, target: Option<&str>) -> i32 {
         eprintln!("error: failed to write {}: {err}", path.display());
         return 1;
     }
-    println!("Claude Code hooks {verb}: {}", path.display());
+    println!("{label} {verb}: {}", path.display());
     0
 }
 
@@ -14127,5 +14236,16 @@ mod tests {
             ),
             DoubleTapOutcome::Consumed
         );
+    }
+
+    #[test]
+    fn parse_no_focus_flag_matches_truthy_values_only() {
+        assert!(parse_no_focus_flag(Some("1")));
+        assert!(parse_no_focus_flag(Some("true")));
+        assert!(parse_no_focus_flag(Some(" TRUE ")));
+        assert!(!parse_no_focus_flag(None));
+        assert!(!parse_no_focus_flag(Some("")));
+        assert!(!parse_no_focus_flag(Some("0")));
+        assert!(!parse_no_focus_flag(Some("false")));
     }
 }
