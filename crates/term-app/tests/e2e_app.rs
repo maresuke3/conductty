@@ -260,7 +260,7 @@ args = ["-c", "printf '{\"title\":\"E2E\",\"sections\":[{\"title\":\"S\",\"items
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 match send_ipc_raw(&rt, &m_addr, &token_path, &MuxRequest::Hello) {
-                    Ok(MuxResponse::Hello { protocol }) if protocol == MUX_PROTOCOL_VERSION => {
+                    Ok(MuxResponse::Hello { protocol, .. }) if protocol == MUX_PROTOCOL_VERSION => {
                         break;
                     }
                     Ok(other) => panic!("unexpected conductty-server Hello: {other:?}"),
@@ -2033,6 +2033,55 @@ fn print_e2e_report(title: &str, results: &[(&'static str, Result<(), String>)])
     println!();
 
     ng_count
+}
+
+#[test]
+#[ignore = "launches real conductty-server; run via `make e2e`"]
+fn e2e_mux_server_hello_reports_health_and_shutdown_exits() {
+    let mut app = E2eHarness::spawn(true);
+    // アプリが先にアタッチを終えてから止める（未アタッチだとアプリが server を起動し直す）
+    app.try_wait_ready(Duration::from_secs(30))
+        .expect("conductty did not become ready");
+    let m_addr = app.mux_addr.clone().expect("mux addr");
+    match send_ipc_raw(&app.rt, &m_addr, &app.token_path, &MuxRequest::Hello) {
+        Ok(MuxResponse::Hello {
+            protocol,
+            app_version,
+            session_healthy,
+            pane_count,
+        }) => {
+            assert_eq!(protocol, MUX_PROTOCOL_VERSION);
+            assert_eq!(app_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+            assert_eq!(session_healthy, Some(true));
+            assert!(
+                pane_count.is_some_and(|n| n >= 1),
+                "pane_count: {pane_count:?}"
+            );
+        }
+        other => panic!("unexpected Hello: {other:?}"),
+    }
+
+    match send_ipc_raw(&app.rt, &m_addr, &app.token_path, &MuxRequest::Shutdown) {
+        Ok(MuxResponse::Ok { delivered_to: 1 }) => {}
+        other => panic!("unexpected Shutdown response: {other:?}"),
+    }
+    let srv = app.mux_server_child.as_mut().expect("mux server child");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = srv.try_wait().expect("try_wait mux server") {
+            assert!(status.success(), "conductty-server exit status: {status}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "conductty-server did not exit after Shutdown"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        send_ipc_raw(&app.rt, &m_addr, &app.token_path, &MuxRequest::Ping).is_err(),
+        "port must be released after Shutdown"
+    );
 }
 
 #[test]

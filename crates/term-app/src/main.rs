@@ -54,9 +54,9 @@ use term_drawer::{
 };
 use term_mux::{
     AgentInfo, MAX_IPC_CONNECTIONS, MUX_PROTOCOL_VERSION, MuxRequest, MuxResponse, PaneInfo,
-    SpaceInfo, SpawnKind, ipc_addr, mux_server_addr, parse_authenticated_request,
-    read_ipc_request_line, read_or_create_ipc_token, send_request, serve_ipc_connections,
-    split_dir_for_spawn,
+    ServerHelloVerdict, SpaceInfo, SpawnKind, evaluate_server_hello, ipc_addr, mux_server_addr,
+    parse_authenticated_request, read_ipc_request_line, read_or_create_ipc_token, send_request,
+    serve_ipc_connections, split_dir_for_spawn,
 };
 use term_render::{DrawGlyphCell, GlyphStr, TermTextRenderer, bg_from_rgb};
 use terminal_mouse::{
@@ -534,6 +534,8 @@ struct App {
     mux_last_sizes: HashMap<PaneId, (usize, usize)>,
     /// conductty-server の版が合わずつながなかったときの案内
     mux_error: Option<String>,
+    /// 古い / セッションが失効した conductty-server につないだときの警告バナー
+    mux_warning: Option<String>,
     next_pane_id: PaneId,
     pane_mode_active: bool,
     go_to_open: bool,
@@ -2838,18 +2840,32 @@ impl App {
 
     fn ensure_mux_server_and_attach(&mut self) {
         let mux_addr = mux_server_addr();
+        let app_version = env!("CARGO_PKG_VERSION");
         // 起動したまま残った古い server とは画面のデータの形が違うため、つながずに案内を出す
-        match self
+        let verdict = match self
             .rt
             .block_on(send_request(&mux_addr, &MuxRequest::Hello))
         {
-            Ok(MuxResponse::Hello { protocol }) if protocol == MUX_PROTOCOL_VERSION => {}
-            Ok(resp) => {
-                // 版 1 の server は Hello を知らずエラーを返す
-                let server = match resp {
-                    MuxResponse::Hello { protocol } => protocol,
-                    _ => 1,
-                };
+            Ok(MuxResponse::Hello {
+                protocol,
+                app_version: server_version,
+                session_healthy,
+                pane_count,
+            }) => evaluate_server_hello(
+                protocol,
+                server_version.as_deref(),
+                session_healthy,
+                pane_count,
+                app_version,
+            ),
+            // 版 1 の server は Hello を知らずエラーを返す
+            Ok(_) => ServerHelloVerdict::ProtocolMismatch { server: 1 },
+            // server が起動していない。下の Attach の失敗で起動する
+            Err(_) => ServerHelloVerdict::Ok,
+        };
+        match verdict {
+            ServerHelloVerdict::Ok => {}
+            ServerHelloVerdict::ProtocolMismatch { server } => {
                 let msg = format!(
                     "conductty-server の版 ({server}) がアプリ ({MUX_PROTOCOL_VERSION}) と合いません。\n古い conductty-server を終了してから開き直してください"
                 );
@@ -2857,9 +2873,71 @@ impl App {
                 self.mux_error = Some(msg);
                 return;
             }
-            // server が起動していない。下の Attach の失敗で起動する
-            Err(_) => {}
+            ServerHelloVerdict::Stale {
+                reason,
+                can_auto_restart,
+            } => {
+                let warning = reason.warning(app_version);
+                eprintln!("[conductty-mux] {warning}");
+                // ペインが無ければ失う作業はないので黙って作り直す（下の Attach の失敗で新しい server を起動する）
+                let restarted = can_auto_restart && self.shutdown_mux_server().is_ok();
+                if !restarted {
+                    self.mux_warning = Some(warning);
+                }
+            }
         }
+        self.attach_or_spawn_mux_server();
+
+        // バックグラウンドでサーバーの変更差分をロングポーリング同期（変化がない間は再描画しない）
+        self.spawn_mux_poller();
+    }
+
+    /// 古い conductty-server に終了を頼み、ポートが空くまで最大 ~1 秒待つ
+    fn shutdown_mux_server(&self) -> Result<(), String> {
+        let mux_addr = mux_server_addr();
+        match self
+            .rt
+            .block_on(send_request(&mux_addr, &MuxRequest::Shutdown))?
+        {
+            MuxResponse::Ok { .. } => {}
+            MuxResponse::Error { message } => return Err(message),
+            other => return Err(format!("unexpected response: {other:?}")),
+        }
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if self
+                .rt
+                .block_on(send_request(&mux_addr, &MuxRequest::Ping))
+                .is_err()
+            {
+                return Ok(());
+            }
+        }
+        Err("conductty-server did not exit".to_string())
+    }
+
+    /// 警告バナーの「サーバー再起動」: 終了 → 新しい server を起動 → アタッチし直す（ポーリングは既存のものが再接続する）
+    fn restart_mux_server(&mut self) {
+        match self.shutdown_mux_server() {
+            Ok(()) => {
+                self.mux_warning = None;
+                self.attach_or_spawn_mux_server();
+            }
+            Err(e) => {
+                let kill = if cfg!(target_os = "windows") {
+                    "taskkill /IM conductty-server.exe /F"
+                } else {
+                    "pkill -x conductty-server"
+                };
+                self.mux_warning = Some(format!(
+                    "conductty-server を再起動できませんでした（{e}）。`{kill}` で手動で終了してからアプリを開き直してください。"
+                ));
+            }
+        }
+    }
+
+    fn attach_or_spawn_mux_server(&mut self) {
+        let mux_addr = mux_server_addr();
         if let Ok(MuxResponse::State { manager, snapshots }) = self
             .rt
             .block_on(send_request(&mux_addr, &MuxRequest::Attach))
@@ -2908,8 +2986,9 @@ impl App {
                 }
             }
         }
+    }
 
-        // バックグラウンドでサーバーの変更差分をロングポーリング同期（変化がない間は再描画しない）
+    fn spawn_mux_poller(&self) {
         let proxy = self.proxy.clone();
         let mux_addr = mux_server_addr();
         self.rt.spawn(async move {
@@ -6115,6 +6194,8 @@ impl ApplicationHandler<UserEvent> for App {
                     .filter(|st| st.status != AgentStatus::Done)
                     .count();
                 let mut open_drawer_requested = false;
+                let mut mux_restart_requested = false;
+                let mut mux_warning_dismissed = false;
                 let mut switch_ws_target: Option<usize> = None;
                 let mut switch_tab_target: Option<(usize, usize)> = None;
                 let mut start_rename_idx: Option<usize> = None;
@@ -7361,6 +7442,31 @@ impl ApplicationHandler<UserEvent> for App {
                             )
                             .show(ui, |ui| {
                                 tab_strip(ui);
+                            });
+                    }
+
+                    if let Some(msg) = &self.mux_warning {
+                        egui::Panel::top("conductty_mux_warning")
+                            .frame(
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgb(0x5c, 0x45, 0x10))
+                                    .inner_margin(egui::Margin::symmetric(8, 4)),
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.colored_label(Color32::from_rgb(0xff, 0xd8, 0x80), msg);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.button("×").on_hover_text("閉じる").clicked() {
+                                                mux_warning_dismissed = true;
+                                            }
+                                            if ui.button("サーバー再起動").clicked() {
+                                                mux_restart_requested = true;
+                                            }
+                                        },
+                                    );
+                                });
                             });
                     }
 
@@ -9194,6 +9300,14 @@ impl ApplicationHandler<UserEvent> for App {
                             return;
                         }
                     }
+                    need_redraw = true;
+                }
+                if mux_warning_dismissed {
+                    self.mux_warning = None;
+                    need_redraw = true;
+                }
+                if mux_restart_requested {
+                    self.restart_mux_server();
                     need_redraw = true;
                 }
                 if open_drawer_requested {
@@ -11950,6 +12064,7 @@ fn main() {
         mux_snapshots: HashMap::new(),
         mux_last_sizes: HashMap::new(),
         mux_error: None,
+        mux_warning: None,
         next_pane_id: 1,
         pane_mode_active: false,
         go_to_open: false,
