@@ -10,6 +10,8 @@ use term_core::layout::{NavDirection, PaneId, SplitDirection, WorkspaceManager};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
+pub mod session;
+
 pub const DEFAULT_IPC_ADDR: &str = "127.0.0.1:47321";
 pub const DEFAULT_MUX_SERVER_ADDR: &str = "127.0.0.1:47322";
 
@@ -457,6 +459,8 @@ pub enum MuxRequest {
         pane_id: PaneId,
         state: Option<OscAgentState>,
     },
+    /// conductty-server を終了させる（応答を返してからプロセスを終える）。旧 server は知らずエラーを返す
+    Shutdown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -465,6 +469,13 @@ pub enum MuxResponse {
     Pong,
     Hello {
         protocol: u32,
+        /// 以下は旧 server が返さないため省略可能（None）
+        #[serde(default)]
+        app_version: Option<String>,
+        #[serde(default)]
+        session_healthy: Option<bool>,
+        #[serde(default)]
+        pane_count: Option<usize>,
     },
     Panes {
         panes: Vec<PaneInfo>,
@@ -521,6 +532,64 @@ pub async fn send_request(addr: &str, req: &MuxRequest) -> Result<MuxResponse, S
         .unwrap_or_default();
 
     serde_json::from_str(resp_line.trim()).map_err(|e| format!("IPC 応答パース失敗: {e}"))
+}
+
+/// 古い conductty-server をそのまま使ってよいかの判定結果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerHelloVerdict {
+    Ok,
+    /// 画面データの形が違うためつなげない
+    ProtocolMismatch {
+        server: u32,
+    },
+    /// つなげるが作り直したほうがよい。`can_auto_restart` はペインが 0 で作業を失う恐れがないとき
+    Stale {
+        reason: StaleReason,
+        can_auto_restart: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StaleReason {
+    SessionExpired,
+    VersionMismatch { server: Option<String> },
+}
+
+impl StaleReason {
+    pub fn warning(&self, app_version: &str) -> String {
+        match self {
+            Self::SessionExpired => "macOS セッションが失効した古い conductty-server に接続しています（DNS 解決等が失敗する場合があります）。".to_string(),
+            Self::VersionMismatch { server } => format!(
+                "古い conductty-server (v{}) に接続しています（アプリ: v{app_version}）。",
+                server.as_deref().unwrap_or("不明")
+            ),
+        }
+    }
+}
+
+pub fn evaluate_server_hello(
+    protocol: u32,
+    app_version: Option<&str>,
+    session_healthy: Option<bool>,
+    pane_count: Option<usize>,
+    current_app_version: &str,
+) -> ServerHelloVerdict {
+    if protocol != MUX_PROTOCOL_VERSION {
+        return ServerHelloVerdict::ProtocolMismatch { server: protocol };
+    }
+    let reason = if session_healthy == Some(false) {
+        StaleReason::SessionExpired
+    } else if app_version != Some(current_app_version) {
+        StaleReason::VersionMismatch {
+            server: app_version.map(str::to_string),
+        }
+    } else {
+        return ServerHelloVerdict::Ok;
+    };
+    ServerHelloVerdict::Stale {
+        reason,
+        can_auto_restart: pane_count == Some(0),
+    }
 }
 
 pub fn split_dir_for_spawn(kind: SpawnKind) -> Option<SplitDirection> {
@@ -664,6 +733,95 @@ mod tests {
         let mut reader2 = BufReader::new(std::io::Cursor::new(valid));
         let line = read_bounded_line(&mut reader2, 64).await.unwrap().unwrap();
         assert_eq!(line.trim(), "{\"type\":\"ping\"}");
+    }
+
+    #[test]
+    fn hello_from_old_server_deserializes_with_defaults() {
+        let resp: MuxResponse = serde_json::from_str(r#"{"type":"hello","protocol":6}"#).unwrap();
+        match resp {
+            MuxResponse::Hello {
+                protocol,
+                app_version,
+                session_healthy,
+                pane_count,
+            } => {
+                assert_eq!(protocol, 6);
+                assert_eq!(app_version, None);
+                assert_eq!(session_healthy, None);
+                assert_eq!(pane_count, None);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let line = serde_json::to_string(&MuxRequest::Shutdown).unwrap();
+        assert_eq!(line, r#"{"type":"shutdown"}"#);
+        assert!(matches!(
+            serde_json::from_str(&line).unwrap(),
+            MuxRequest::Shutdown
+        ));
+    }
+
+    #[test]
+    fn evaluate_server_hello_classifies_servers() {
+        let v = MUX_PROTOCOL_VERSION;
+        let ok = evaluate_server_hello(v, Some("1.0.0"), Some(true), Some(3), "1.0.0");
+        assert_eq!(ok, ServerHelloVerdict::Ok);
+
+        assert_eq!(
+            evaluate_server_hello(v - 1, Some("1.0.0"), Some(false), Some(0), "1.0.0"),
+            ServerHelloVerdict::ProtocolMismatch { server: v - 1 }
+        );
+
+        // 失効はバージョン不一致より優先して報告する
+        assert_eq!(
+            evaluate_server_hello(v, Some("0.9.0"), Some(false), Some(2), "1.0.0"),
+            ServerHelloVerdict::Stale {
+                reason: StaleReason::SessionExpired,
+                can_auto_restart: false,
+            }
+        );
+        assert_eq!(
+            evaluate_server_hello(v, Some("0.9.0"), Some(true), Some(0), "1.0.0"),
+            ServerHelloVerdict::Stale {
+                reason: StaleReason::VersionMismatch {
+                    server: Some("0.9.0".to_string())
+                },
+                can_auto_restart: true,
+            }
+        );
+        // 旧サーバー（新フィールドなし）はペイン数不明なので自動再起動しない
+        assert_eq!(
+            evaluate_server_hello(v, None, None, None, "1.0.0"),
+            ServerHelloVerdict::Stale {
+                reason: StaleReason::VersionMismatch { server: None },
+                can_auto_restart: false,
+            }
+        );
+        // 健全性が不明 (None) でもバージョンが合っていれば問題なし
+        assert_eq!(
+            evaluate_server_hello(v, Some("1.0.0"), None, Some(1), "1.0.0"),
+            ServerHelloVerdict::Ok
+        );
+    }
+
+    #[test]
+    fn stale_reason_warning_text() {
+        assert!(
+            StaleReason::SessionExpired
+                .warning("1.0.0")
+                .contains("macOS セッションが失効")
+        );
+        assert_eq!(
+            StaleReason::VersionMismatch {
+                server: Some("0.9.0".into())
+            }
+            .warning("1.0.0"),
+            "古い conductty-server (v0.9.0) に接続しています（アプリ: v1.0.0）。"
+        );
+        assert!(
+            StaleReason::VersionMismatch { server: None }
+                .warning("1.0.0")
+                .contains("(v不明)")
+        );
     }
 
     #[test]

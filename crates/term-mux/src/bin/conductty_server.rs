@@ -12,7 +12,8 @@ use term_core::pty::PtySession;
 use term_mux::{
     AgentInfo, MAX_IPC_CONNECTIONS, MUX_PROTOCOL_VERSION, MuxRequest, MuxResponse, PaneInfo,
     SpaceInfo, SpawnKind, mux_server_addr, parse_authenticated_request, read_ipc_request_line,
-    read_or_create_ipc_token, serve_ipc_connections, split_dir_for_spawn,
+    read_or_create_ipc_token, serve_ipc_connections, session::is_session_healthy,
+    split_dir_for_spawn,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -223,6 +224,7 @@ impl ServerState {
             req,
             MuxRequest::Ping
                 | MuxRequest::Hello
+                | MuxRequest::Shutdown
                 | MuxRequest::ListPanes
                 | MuxRequest::ListSpaces
                 | MuxRequest::ListAgents
@@ -235,7 +237,12 @@ impl ServerState {
             MuxRequest::Ping => MuxResponse::Pong,
             MuxRequest::Hello => MuxResponse::Hello {
                 protocol: MUX_PROTOCOL_VERSION,
+                app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                session_healthy: Some(is_session_healthy()),
+                pane_count: Some(self.panes.len()),
             },
+            // 実際の終了は接続ループが応答を書き終えてから行う
+            MuxRequest::Shutdown => MuxResponse::Ok { delivered_to: 1 },
             MuxRequest::ListPanes => {
                 let focused = self.manager.active_tab().focused_pane;
                 let mut panes = Vec::new();
@@ -681,6 +688,7 @@ async fn main() {
             let (reader, mut writer) = stream.into_split();
             let mut buf_reader = BufReader::new(reader);
             let mut first = true;
+            let mut shutdown = false;
             loop {
                 let read_res = read_ipc_request_line(&mut buf_reader, &ipc_token, first).await;
                 first = false;
@@ -732,6 +740,7 @@ async fn main() {
                         (r, false)
                     }
                     Ok(req) => {
+                        shutdown = matches!(req, MuxRequest::Shutdown);
                         let r = if let Ok(mut guard) = state.lock() {
                             guard.handle_request(req)
                         } else {
@@ -748,6 +757,11 @@ async fn main() {
                     if writer.write_all(json.as_bytes()).await.is_err() {
                         break;
                     }
+                }
+                if shutdown {
+                    let _ = writer.flush().await;
+                    eprintln!("[conductty-server] shutdown requested; exiting");
+                    std::process::exit(0);
                 }
                 if should_close {
                     break;
