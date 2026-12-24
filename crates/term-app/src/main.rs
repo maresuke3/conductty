@@ -1672,10 +1672,14 @@ impl App {
                 broadcast,
             } => {
                 let mut delivered = 0;
+                let mut agent_changed = false;
                 if broadcast {
                     for pane in self.panes.values_mut() {
                         if pane.pty.write_bytes(text.as_bytes()).is_ok() {
                             delivered += 1;
+                            if let Ok(mut g) = pane.grid.lock() {
+                                agent_changed |= g.on_pty_input(text.as_bytes());
+                            }
                         }
                     }
                 } else {
@@ -1683,12 +1687,18 @@ impl App {
                     if let Some(pane) = self.panes.get_mut(&target) {
                         if pane.pty.write_bytes(text.as_bytes()).is_ok() {
                             delivered = 1;
+                            if let Ok(mut g) = pane.grid.lock() {
+                                agent_changed |= g.on_pty_input(text.as_bytes());
+                            }
                         }
                     } else {
                         return MuxResponse::Error {
                             message: format!("pane {target} not found"),
                         };
                     }
+                }
+                if agent_changed {
+                    self.refresh_agent_states_inner(true);
                 }
                 MuxResponse::Ok {
                     delivered_to: delivered,
@@ -4165,6 +4175,7 @@ impl App {
                             q.keys_sent_to_pty.insert(event.physical_key);
                             if let Ok(mut g) = q.runtime.grid.lock() {
                                 g.reset_scroll();
+                                g.on_pty_input(&bytes);
                             }
                             let _ = q.runtime.pty.write_bytes(&bytes);
                         }
@@ -5820,6 +5831,7 @@ impl ApplicationHandler<UserEvent> for App {
                             if let Some(pane) = self.overlay_runtime_mut(focused) {
                                 if let Ok(mut g) = pane.grid.lock() {
                                     g.reset_scroll();
+                                    g.on_pty_input(&bytes);
                                 }
                                 let _ = pane.pty.write_bytes(&bytes);
                             } else if self.config.features.multiplexer_mode {
@@ -5836,10 +5848,15 @@ impl ApplicationHandler<UserEvent> for App {
                                     },
                                 ));
                             } else if let Some(pane) = self.panes.get_mut(&focused) {
+                                let mut agent_changed = false;
                                 if let Ok(mut g) = pane.grid.lock() {
                                     g.reset_scroll();
+                                    agent_changed = g.on_pty_input(&bytes);
                                 }
                                 let _ = pane.pty.write_bytes(&bytes);
+                                if agent_changed {
+                                    self.refresh_agent_states_inner(true);
+                                }
                             }
                         }
                         // 長押しのキーリピートでプラグインを多重起動しない
@@ -12715,7 +12732,11 @@ mod tests {
             let (_, theme) = resolve_theme_preset(name).unwrap();
             let expect_light = matches!(
                 *name,
-                "Solarized Light" | "GitHub Light" | "Gruvbox Light" | "Tokyo Night Day"
+                "Solarized Light"
+                    | "GitHub Light"
+                    | "Gruvbox Light"
+                    | "Tokyo Night Day"
+                    | "Chemical Light"
             );
             assert_eq!(theme.is_light(), expect_light, "{name}");
         }

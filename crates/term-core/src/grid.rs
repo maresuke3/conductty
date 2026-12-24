@@ -604,6 +604,22 @@ impl TerminalGrid {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    /// `ASK` 状態のペインへ Enter 入力が送られたとき、ユーザーが応答したとみなして `Running` に戻す。
+    /// 状態が変わったときだけ `true` を返し、再判定のため `generation` を進める
+    pub fn on_pty_input(&mut self, bytes: &[u8]) -> bool {
+        let Some(ref mut st) = self.agent_status else {
+            return false;
+        };
+        if st.status != crate::agent::AgentStatus::Ask || !crate::agent::input_contains_enter(bytes)
+        {
+            return false;
+        }
+        st.status = crate::agent::AgentStatus::Running;
+        st.message = None;
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
     pub fn take_replies(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.pending_replies)
     }
@@ -2843,6 +2859,46 @@ mod tests {
         // シェルプロンプト (OSC 133;A) に戻ったら直接報告された状態もクリアする
         grid.feed_bytes(b"\x1b]133;A\x07");
         assert_eq!(grid.snapshot().agent_status, None);
+    }
+
+    #[test]
+    fn pty_enter_transitions_ask_status_back_to_running() {
+        let mut grid = TerminalGrid::new(20, 4);
+        grid.set_agent_status(Some(crate::agent::OscAgentState {
+            status: crate::agent::AgentStatus::Ask,
+            message: Some("承認待ち".to_string()),
+            kind_hint: Some("claude".to_string()),
+        }));
+        let gen_ask = grid.generation;
+
+        // Enter 以外の入力や Shift+Enter では ASK のまま
+        assert!(!grid.on_pty_input(b"y"));
+        assert!(!grid.on_pty_input(b"\x1b[13;2u"));
+        assert_eq!(grid.generation, gen_ask);
+        assert_eq!(
+            grid.snapshot().agent_status.unwrap().status,
+            crate::agent::AgentStatus::Ask
+        );
+
+        // Enter 送信で Running に戻り、古い Ask 用サマリーは消える
+        assert!(grid.on_pty_input(b"\r"));
+        assert_ne!(grid.generation, gen_ask);
+        let st = grid.snapshot().agent_status.unwrap();
+        assert_eq!(st.status, crate::agent::AgentStatus::Running);
+        assert_eq!(st.message, None);
+        assert_eq!(st.kind_hint.as_deref(), Some("claude"));
+
+        // Running / Waiting / None では Enter を送っても変化しない
+        let gen_run = grid.generation;
+        assert!(!grid.on_pty_input(b"\r"));
+        assert_eq!(grid.generation, gen_run);
+
+        grid.set_agent_status(Some(crate::agent::OscAgentState {
+            status: crate::agent::AgentStatus::Waiting,
+            message: None,
+            kind_hint: None,
+        }));
+        assert!(!grid.on_pty_input(b"\r"));
     }
 
     #[test]

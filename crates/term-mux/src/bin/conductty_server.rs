@@ -352,6 +352,9 @@ impl ServerState {
                     for pane in self.panes.values_mut() {
                         if pane.pty.write_bytes(text.as_bytes()).is_ok() {
                             delivered += 1;
+                            if let Ok(mut g) = pane.grid.lock() {
+                                g.on_pty_input(text.as_bytes());
+                            }
                         }
                     }
                 } else {
@@ -359,6 +362,9 @@ impl ServerState {
                     if let Some(pane) = self.panes.get_mut(&target) {
                         if pane.pty.write_bytes(text.as_bytes()).is_ok() {
                             delivered = 1;
+                            if let Ok(mut g) = pane.grid.lock() {
+                                g.on_pty_input(text.as_bytes());
+                            }
                         }
                     } else {
                         return MuxResponse::Error {
@@ -380,6 +386,9 @@ impl ServerState {
             } => self.collect_delta(layout_seq, &pane_gens),
             MuxRequest::WriteBytes { pane_id, bytes } => {
                 if let Some(pane) = self.panes.get_mut(&pane_id) {
+                    if let Ok(mut g) = pane.grid.lock() {
+                        g.on_pty_input(&bytes);
+                    }
                     let _ = pane.pty.write_bytes(&bytes);
                     MuxResponse::Ok { delivered_to: 1 }
                 } else {

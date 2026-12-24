@@ -161,17 +161,58 @@ fn collect_codex_5h_usage() -> ProviderUsageOutcome {
     ProviderUsageOutcome::Unavailable
 }
 
-async fn read_claude_access_token() -> Option<String> {
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClaudeCredential {
+    access_token: String,
+    expires_at_ms: Option<i64>,
+}
+
+fn parse_claude_credential(raw: &str) -> Option<ClaudeCredential> {
+    let v: Value = serde_json::from_str(raw.trim()).ok()?;
+    let oauth = v.get("claudeAiOauth")?;
+    let access_token = oauth
+        .get("accessToken")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let expires_at_ms = oauth.get("expiresAt").and_then(|x| x.as_i64());
+    Some(ClaudeCredential {
+        access_token,
+        expires_at_ms,
+    })
+}
+
+/// 未期限切れ（有効期限が新しい順）→ 有効期限不明 → 期限切れ（新しい順）の順に並べ、重複トークンを除く
+fn pick_claude_credentials(mut candidates: Vec<ClaudeCredential>, now_ms: i64) -> Vec<String> {
+    candidates.sort_by_key(|c| match c.expires_at_ms {
+        Some(exp) if exp > now_ms => (0, std::cmp::Reverse(exp)),
+        None => (1, std::cmp::Reverse(0)),
+        Some(exp) => (2, std::cmp::Reverse(exp)),
+    });
+    let mut out = Vec::with_capacity(candidates.len());
+    for cred in candidates {
+        if !out.contains(&cred.access_token) {
+            out.push(cred.access_token);
+        }
+    }
+    out
+}
+
+async fn read_claude_access_tokens() -> Vec<String> {
+    let mut candidates = Vec::new();
     if let Some(home) = home_dir() {
         let cred_path = home.join(".claude").join(".credentials.json");
         if let Ok(raw) = fs::read_to_string(cred_path)
-            && let Ok(v) = serde_json::from_str::<Value>(&raw)
-            && let Some(tok) = v
-                .pointer("/claudeAiOauth/accessToken")
-                .and_then(|x| x.as_str())
-                .filter(|s| !s.is_empty())
+            && let Some(cred) = parse_claude_credential(&raw)
         {
-            return Some(tok.to_string());
+            candidates.push(cred);
         }
     }
     if cfg!(target_os = "macos")
@@ -187,16 +228,11 @@ async fn read_claude_access_token() -> Option<String> {
         && out.status.success()
     {
         let raw = String::from_utf8_lossy(&out.stdout);
-        if let Ok(v) = serde_json::from_str::<Value>(raw.trim())
-            && let Some(tok) = v
-                .pointer("/claudeAiOauth/accessToken")
-                .and_then(|x| x.as_str())
-                .filter(|s| !s.is_empty())
-        {
-            return Some(tok.to_string());
+        if let Some(cred) = parse_claude_credential(&raw) {
+            candidates.push(cred);
         }
     }
-    None
+    pick_claude_credentials(candidates, now_epoch_ms())
 }
 
 pub fn parse_claude_usage_json(raw: &str) -> Option<AgentUsageQuota> {
@@ -240,11 +276,8 @@ pub fn parse_claude_curl_output(stdout: &str) -> ProviderUsageOutcome {
     }
 }
 
-async fn collect_claude_5h_usage() -> ProviderUsageOutcome {
+async fn collect_claude_5h_usage_with_token(token: &str) -> ProviderUsageOutcome {
     use tokio::io::AsyncWriteExt;
-    let Some(token) = read_claude_access_token().await else {
-        return ProviderUsageOutcome::Unavailable;
-    };
     let Ok(mut child) = Command::new("curl")
         .args([
             "-sS",
@@ -284,6 +317,30 @@ async fn collect_claude_5h_usage() -> ProviderUsageOutcome {
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     parse_claude_curl_output(&stdout)
+}
+
+async fn collect_claude_5h_usage() -> ProviderUsageOutcome {
+    let tokens = read_claude_access_tokens().await;
+    if tokens.is_empty() {
+        return ProviderUsageOutcome::Unavailable;
+    }
+    let mut last = ProviderUsageOutcome::Unavailable;
+    for token in tokens {
+        let outcome = collect_claude_5h_usage_with_token(&token).await;
+        match outcome {
+            ProviderUsageOutcome::Updated(_) => return outcome,
+            ProviderUsageOutcome::Unavailable
+            | ProviderUsageOutcome::TransientError { rate_limited: true } => {
+                last = outcome;
+            }
+            ProviderUsageOutcome::TransientError {
+                rate_limited: false,
+            } => {
+                return outcome;
+            }
+        }
+    }
+    last
 }
 
 pub async fn collect_5h_usage() -> Vec<(&'static str, ProviderUsageOutcome)> {
@@ -452,6 +509,55 @@ mod tests {
         assert_eq!(
             next_usage_fetch_delay(5, true),
             std::time::Duration::from_secs(300)
+        );
+    }
+
+    #[test]
+    fn parse_claude_credential_extracts_token_and_expires_at() {
+        let raw = r#"{"claudeAiOauth":{"accessToken":"tok-abc","expiresAt":1798102316572}}"#;
+        let cred = parse_claude_credential(raw).unwrap();
+        assert_eq!(cred.access_token, "tok-abc");
+        assert_eq!(cred.expires_at_ms, Some(1798102316572));
+
+        let no_exp = r#"{"claudeAiOauth":{"accessToken":"tok-xyz"}}"#;
+        let cred = parse_claude_credential(no_exp).unwrap();
+        assert_eq!(cred.access_token, "tok-xyz");
+        assert_eq!(cred.expires_at_ms, None);
+
+        let empty_tok = r#"{"claudeAiOauth":{"accessToken":"","expiresAt":100}}"#;
+        assert!(parse_claude_credential(empty_tok).is_none());
+        assert!(parse_claude_credential("not json").is_none());
+    }
+
+    #[test]
+    fn pick_claude_credentials_prefers_unexpired_newest_and_deduplicates() {
+        let now_ms = 1_000_000;
+        let candidates = vec![
+            ClaudeCredential {
+                access_token: "expired-old".to_string(),
+                expires_at_ms: Some(now_ms - 5_000),
+            },
+            ClaudeCredential {
+                access_token: "valid-older".to_string(),
+                expires_at_ms: Some(now_ms + 1_000),
+            },
+            ClaudeCredential {
+                access_token: "valid-newest".to_string(),
+                expires_at_ms: Some(now_ms + 10_000),
+            },
+            ClaudeCredential {
+                access_token: "valid-newest".to_string(),
+                expires_at_ms: Some(now_ms + 2_000),
+            },
+            ClaudeCredential {
+                access_token: "unknown-exp".to_string(),
+                expires_at_ms: None,
+            },
+        ];
+
+        assert_eq!(
+            pick_claude_credentials(candidates, now_ms),
+            vec!["valid-newest", "valid-older", "unknown-exp", "expired-old"]
         );
     }
 }
