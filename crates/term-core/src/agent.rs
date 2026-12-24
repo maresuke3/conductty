@@ -46,6 +46,38 @@ pub struct PaneAgentState {
 
 pub const AGENT_RUNNING_GRACE: Duration = Duration::from_millis(2500);
 
+/// PTY へ送られたバイト列に確定の Enter（`\r`, `\n`, または修飾なしの Kitty CSI-u Enter）が含まれるか
+pub fn input_contains_enter(bytes: &[u8]) -> bool {
+    if bytes.iter().any(|&b| b == b'\r' || b == b'\n') {
+        return true;
+    }
+    // Kitty keyboard protocol: `\x1b[13u` / `\x1b[13;1u` / `\x1b[13;1:1u` 等（Shift+Enter や Release `:3u` は除く）
+    let mut i = 0;
+    while i + 5 <= bytes.len() {
+        if bytes[i..].starts_with(b"\x1b[13") {
+            let rest = &bytes[i + 4..];
+            if rest.first() == Some(&b'u') {
+                return true;
+            }
+            if rest.first() == Some(&b';')
+                && let Some(end) = rest[1..].iter().position(|&b| b == b'u')
+            {
+                let params = &rest[1..1 + end];
+                let valid =
+                    !params.is_empty() && params.iter().all(|b| b.is_ascii_digit() || *b == b':');
+                if valid && !params.ends_with(b":3") {
+                    let mod_part = params.split(|&b| b == b':').next().unwrap_or(b"");
+                    if mod_part.is_empty() || mod_part == b"1" {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// `GridSnapshot` から空行を除いたトリム済み行一覧と FNV-1a 64bit ハッシュを取り出す。
 /// ハッシュは出力が変わったか（Running 判定）にだけ使い、文言から種別・状態は推測しない
 pub fn snapshot_visible_lines(snap: &GridSnapshot) -> (Vec<String>, u64) {
@@ -712,5 +744,32 @@ mod tests {
                 kind_hint: None,
             }))
         );
+    }
+
+    #[test]
+    fn detects_enter_in_pty_input_bytes() {
+        for bytes in [
+            b"\r".as_slice(),
+            b"\n",
+            b"1\r",
+            b"\x1b[13u",
+            b"\x1b[13;1u",
+            b"\x1b[13;1:1u",
+        ] {
+            assert!(input_contains_enter(bytes), "expected enter in {bytes:?}");
+        }
+        for bytes in [
+            b"".as_slice(),
+            b"y",
+            b"\x1b",
+            b"\x1b[13;2u",
+            b"\x1b[13;1:3u",
+            b"\x1b[130u",
+        ] {
+            assert!(
+                !input_contains_enter(bytes),
+                "unexpected enter in {bytes:?}"
+            );
+        }
     }
 }

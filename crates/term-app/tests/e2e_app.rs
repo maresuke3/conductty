@@ -1176,7 +1176,7 @@ fn run_e2e_suite(
         #[cfg(not(target_os = "windows"))]
         let bin = conductty_bin.to_string_lossy().to_string();
         let script = format!(
-            "sh -c 'printf \"\\033[2J\\033[Hhook-driven agent session\\n\"; \"{bin}\" agent-report --status run --summary hook-run; sleep 2; \"{bin}\" agent-report --status ask --summary 承認待ち; sleep 2; \"{bin}\" agent-report --status done; sleep 8'\r"
+            "sh -c 'printf \"\\033[2J\\033[Hhook-driven agent session\\n\"; \"{bin}\" agent-report --status run --summary hook-run; sleep 2; \"{bin}\" agent-report --status ask --summary 承認待ち; sleep 3; \"{bin}\" agent-report --status done; sleep 8'\r"
         );
         let r = app.send_action(&MuxRequest::SendKeys {
             pane_id: Some(initial_pane),
@@ -1190,6 +1190,20 @@ fn run_e2e_suite(
             initial_pane,
             &["ask"],
             &["wait", "done"],
+            Duration::from_secs(5),
+        )?;
+        // ASK 中に人間が Enter を送ると、Hook なしでも即座に RUN へ戻る
+        let r_enter = app.send_action(&MuxRequest::SendKeys {
+            pane_id: Some(initial_pane),
+            text: "\r".to_string(),
+            broadcast: false,
+        })?;
+        expect_ok_or_state(r_enter, "SendKeys Enter during ASK")?;
+        wait_agent_status(
+            app,
+            initial_pane,
+            &["run"],
+            &["ask"],
             Duration::from_secs(5),
         )?;
         if app.mux_addr.is_none() {
@@ -1218,7 +1232,7 @@ fn run_e2e_suite(
                 app,
                 initial_pane,
                 &["wait", "done"],
-                &["run"],
+                &["ask"],
                 Duration::from_secs(5),
             )?;
             let r = app.send_action(&MuxRequest::FocusPane {
