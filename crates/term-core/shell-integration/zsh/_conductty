@@ -155,6 +155,8 @@ _conductty() {
           'Cyberpunk-icy:Cyberpunk-icy'
           'Dopagaki:Dopagaki'
           'Mesugaki:Mesugaki'
+          'Chemical\ Dark:Chemical Dark'
+          'Chemical\ Light:Chemical Light'
         )
         _describe -t themes 'theme' themes
       fi

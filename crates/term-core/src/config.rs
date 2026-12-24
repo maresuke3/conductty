@@ -1018,6 +1018,8 @@ pub const THEME_PRESETS: &[&str] = &[
     "Cyberpunk-icy",
     "Dopagaki",
     "Mesugaki",
+    "Chemical Dark",
+    "Chemical Light",
 ];
 
 fn normalize_theme_key(name: &str) -> String {
@@ -1393,6 +1395,70 @@ pub fn resolve_theme_preset(name: &str) -> Option<(&'static str, ResolvedTheme)>
                 ..ResolvedTheme::default()
             };
             theme.palette[..16].copy_from_slice(&MESUGAKI_ANSI);
+            theme
+        })),
+        "chemicaldark" | "chemical" => Some(("Chemical Dark", {
+            const CHEMICAL_DARK_ANSI: [[u8; 3]; 16] = [
+                [0x12, 0x1c, 0x15], // black
+                [0xff, 0x3b, 0x5c], // red (corrosive crimson)
+                [0x7a, 0xff, 0x00], // green (acid lime)
+                [0xe5, 0xff, 0x2e], // yellow (hazard amber)
+                [0x38, 0x9b, 0xff], // blue (reagent cobalt)
+                [0xd9, 0x46, 0xef], // magenta (phenolphthalein violet)
+                [0x00, 0xf5, 0xd4], // cyan (fluorescent beaker teal)
+                [0xc8, 0xe6, 0xc3], // white
+                [0x4c, 0x6b, 0x51], // bright black
+                [0xff, 0x6b, 0x85], // bright red
+                [0xa8, 0xff, 0x4d], // bright green
+                [0xf3, 0xff, 0x70], // bright yellow
+                [0x70, 0xb8, 0xff], // bright blue
+                [0xec, 0x79, 0xf9], // bright magenta
+                [0x64, 0xff, 0xe5], // bright cyan
+                [0xed, 0xff, 0xe9], // bright white
+            ];
+            let mut theme = ResolvedTheme {
+                bg: [0x0b, 0x11, 0x0d],
+                fg: [0xdc, 0xf2, 0xd8],
+                accent: [0x7a, 0xff, 0x00],
+                drawer_bg: [0x07, 0x0c, 0x09],
+                card_bg: [0x14, 0x20, 0x17],
+                cursor: [0xb4, 0xff, 0x00],
+                selection_bg: Some([0x1f, 0x3f, 0x1c]),
+                ..ResolvedTheme::default()
+            };
+            theme.palette[..16].copy_from_slice(&CHEMICAL_DARK_ANSI);
+            theme
+        })),
+        "chemicallight" => Some(("Chemical Light", {
+            const CHEMICAL_LIGHT_ANSI: [[u8; 3]; 16] = [
+                [0x1a, 0x2e, 0x1d], // black
+                [0xc4, 0x12, 0x3b], // red (corrosive acid red)
+                [0x2e, 0x8b, 0x00], // green (toxic reagent green)
+                [0x8a, 0x70, 0x00], // yellow (hazard sulfur)
+                [0x00, 0x5c, 0xb8], // blue (copper sulfate blue)
+                [0x9c, 0x19, 0xb5], // magenta (phenolphthalein magenta)
+                [0x00, 0x7d, 0x73], // cyan (fluorescent reagent teal)
+                [0xd5, 0xe3, 0xcd], // white
+                [0x56, 0x70, 0x59], // bright black
+                [0xe0, 0x28, 0x52], // bright red
+                [0x3f, 0xad, 0x00], // bright green
+                [0xa8, 0x89, 0x00], // bright yellow
+                [0x1a, 0x76, 0xd2], // bright blue
+                [0xba, 0x2e, 0xd4], // bright magenta
+                [0x00, 0x99, 0x8c], // bright cyan
+                [0xf7, 0xfc, 0xf4], // bright white
+            ];
+            let mut theme = ResolvedTheme {
+                bg: [0xf2, 0xf7, 0xee],
+                fg: [0x13, 0x24, 0x16],
+                accent: [0x2e, 0x8b, 0x00],
+                drawer_bg: [0xe5, 0xee, 0xdf],
+                card_bg: [0xff, 0xff, 0xf8],
+                cursor: [0x5a, 0xb8, 0x00],
+                selection_bg: Some([0xc9, 0xeb, 0xa8]),
+                ..ResolvedTheme::default()
+            };
+            theme.palette[..16].copy_from_slice(&CHEMICAL_LIGHT_ANSI);
             theme
         })),
         _ => None,
@@ -2090,6 +2156,20 @@ windows_default_prog = ["wsl.exe", "--cd", "~"]
             resolve_theme_preset("dopamine").map(|(n, _)| n),
             Some("Dopagaki")
         );
+        assert_eq!(
+            resolve_theme_preset("chemical").map(|(n, _)| n),
+            Some("Chemical Dark")
+        );
+        assert_eq!(
+            resolve_theme_preset("chemical-dark").map(|(n, _)| n),
+            Some("Chemical Dark")
+        );
+        assert_eq!(
+            resolve_theme_preset("chemical-light").map(|(n, _)| n),
+            Some("Chemical Light")
+        );
+        assert!(THEME_PRESETS.contains(&"Chemical Dark"));
+        assert!(THEME_PRESETS.contains(&"Chemical Light"));
 
         let raw = "[features]\nright_drawer = true\n\n[appearance]\ntheme = \"TokyoNight Moon\"\nfont_size = 18.0\n";
         let updated = update_theme_in_toml_text(raw, "Dracula");

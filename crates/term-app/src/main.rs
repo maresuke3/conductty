@@ -12732,7 +12732,11 @@ mod tests {
             let (_, theme) = resolve_theme_preset(name).unwrap();
             let expect_light = matches!(
                 *name,
-                "Solarized Light" | "GitHub Light" | "Gruvbox Light" | "Tokyo Night Day"
+                "Solarized Light"
+                    | "GitHub Light"
+                    | "Gruvbox Light"
+                    | "Tokyo Night Day"
+                    | "Chemical Light"
             );
             assert_eq!(theme.is_light(), expect_light, "{name}");
         }
