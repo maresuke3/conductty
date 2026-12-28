@@ -667,6 +667,9 @@ impl ServerState {
                     delivered_to: self.panes.len(),
                 }
             }
+            MuxRequest::PreviewFile { .. } => MuxResponse::Error {
+                message: "file preview is handled by the conductty GUI".to_string(),
+            },
         };
         if mutates_layout {
             self.layout_seq += 1;

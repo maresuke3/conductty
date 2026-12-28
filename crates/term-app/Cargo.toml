@@ -15,6 +15,7 @@ egui-wgpu.workspace = true
 egui-winit.workspace = true
 global-hotkey.workspace = true
 image.workspace = true
+pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 term-core = { path = "../term-core" }

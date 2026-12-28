@@ -43,6 +43,14 @@ pub fn open_url(safe_url: &str) {
         .spawn();
 }
 
+pub fn open_local_file(path: &std::path::Path) {
+    let _ = Command::new("rundll32.exe")
+        .arg("url.dll,FileProtocolHandler")
+        .arg(path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
 pub fn attach_parent_console() {
     // SAFETY: 親プロセスのコンソールへの接続を試すだけ。失敗（親にコンソールが無い）は無視してよい
     unsafe {

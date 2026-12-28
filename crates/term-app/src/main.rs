@@ -7,6 +7,7 @@ mod cli;
 mod markdown_html;
 mod notify;
 mod platform;
+mod preview;
 mod review;
 mod terminal_mouse;
 mod win_backdrop;
@@ -21,14 +22,16 @@ use agent_alert::{AgentAlerts, AgentNotice, PaneView, scan_agents_without_redraw
 use agent_usage::{AgentUsageQuota, ProviderUsageOutcome};
 use browser::{
     BrowserBounds, BrowserCallbacks, BrowserShortcut, EmbeddedBrowser, FloatingBrowserManager,
-    floating_browser_shortcut, tab_display_title,
+    PreviewProtocol, floating_browser_shortcut, tab_display_title,
 };
 use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect, Stroke, Vec2};
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{Code as HotKeyCode, HotKey, Modifiers as HotKeyModifiers},
 };
-use markdown_html::{markdown_contains_mermaid, render_markdown_to_html};
+use markdown_html::{
+    markdown_contains_mermaid, render_markdown_to_html, render_markdown_to_html_with_images,
+};
 use term_core::agent::{AgentStatus, PaneAgentState, detect_pane_agent, snapshot_visible_lines};
 use term_core::config::{
     AppConfig, FloatingTerminalPosition, LeftDrawerMode, ResolvedTheme, THEME_PRESETS,
@@ -132,6 +135,7 @@ enum UserEvent {
         tab_id: u64,
         shortcut: BrowserShortcut,
     },
+    RightDrawerBrowserShortcut(BrowserShortcut),
 }
 
 struct PaneRuntime {
@@ -633,6 +637,11 @@ struct App {
     browser: Option<EmbeddedBrowser>,
     pending_browser_url: Option<String>,
     pending_browser_html: Option<String>,
+    pending_browser_preview_url: Option<String>,
+    drawer_preview_file: Option<std::path::PathBuf>,
+    /// ファイルプレビュー起動時に右 Drawer 自体が閉じていたか（true なら Esc で右 Drawer も一緒に閉じる）
+    drawer_opened_for_preview: bool,
+    preview_registry: preview::PreviewRegistry,
     browser_error: Option<String>,
     floating_browser_mgr: FloatingBrowserManager,
     floating_browser_open: bool,
@@ -728,10 +737,17 @@ fn quick_hit_test_cell(q: &QuickTerminalWindow, pad_x: f32, pad_y: f32) -> Optio
 }
 
 fn update_quick_hovered_link(q: &mut QuickTerminalWindow, pad_x: f32, pad_y: f32) {
+    let cwd = q
+        .runtime
+        .grid
+        .lock()
+        .ok()
+        .and_then(|g| g.cwd.as_deref().map(std::path::PathBuf::from));
     let hovered = is_link_modifier_held(cfg!(target_os = "macos"), q.modifiers)
         .then(|| quick_hit_test_cell(q, pad_x, pad_y))
         .flatten()
-        .and_then(|(col, row)| q.runtime.grid.lock().ok().and_then(|g| g.link_at(col, row)));
+        .and_then(|(col, row)| q.runtime.grid.lock().ok().and_then(|g| g.link_at(col, row)))
+        .filter(|link| is_clickable_link_target(&link.url, cwd.as_deref()));
     if hovered == q.hovered_link {
         return;
     }
@@ -744,7 +760,129 @@ fn update_quick_hovered_link(q: &mut QuickTerminalWindow, pad_x: f32, pad_y: f32
     q.hovered_link = hovered;
 }
 
+enum PendingBrowserLoad {
+    Url,
+    Html,
+    PreviewUrl,
+}
+
+fn is_clickable_link_target(raw: &str, cwd: Option<&std::path::Path>) -> bool {
+    if term_core::url::validate_http_url(raw).is_ok() {
+        return true;
+    }
+    preview::resolve_preview_path(raw, cwd).is_ok()
+}
+
 impl App {
+    fn is_right_panel_wide(&self) -> bool {
+        self.browser.is_some()
+            || self.drawer_preview_item.is_some()
+            || self.drawer_preview_file.is_some()
+            || self.pending_browser_url.is_some()
+            || self.pending_browser_html.is_some()
+            || self.pending_browser_preview_url.is_some()
+    }
+
+    fn preview_protocol(&self) -> PreviewProtocol {
+        let registry = self.preview_registry.clone();
+        PreviewProtocol {
+            scheme: preview::PREVIEW_SCHEME,
+            handler: std::sync::Arc::new(move |uri, range| {
+                preview::build_preview_response(&registry, uri, range)
+            }),
+        }
+    }
+
+    fn right_drawer_browser_callbacks(&self) -> BrowserCallbacks {
+        let proxy = self.proxy.clone();
+        BrowserCallbacks {
+            on_shortcut: Some(Box::new(move |shortcut| {
+                let _ = proxy.send_event(UserEvent::RightDrawerBrowserShortcut(shortcut));
+            })),
+            ..BrowserCallbacks::default()
+        }
+    }
+
+    fn close_right_drawer_browser(&mut self) -> bool {
+        let closed_browser = self.browser.take().is_some();
+        let opened_for_preview = std::mem::take(&mut self.drawer_opened_for_preview);
+        self.drawer_preview_file = None;
+        if closed_browser {
+            self.drawer_preview_item = None;
+            if opened_for_preview {
+                self.right_drawer_open = false;
+                self.router.mode = InputMode::Normal;
+            }
+            if let Some(window) = &self.window {
+                focus_window_if_allowed(window);
+                window.request_redraw();
+            }
+        }
+        closed_browser
+    }
+
+    fn open_file_preview(
+        &mut self,
+        raw: &str,
+        source_pane: Option<PaneId>,
+        open_external: bool,
+    ) -> Result<(), String> {
+        let cwd = source_pane
+            .and_then(|pid| self.pane_title_and_cwd(pid).1)
+            .map(std::path::PathBuf::from);
+        let (canonical, kind) = preview::resolve_preview_path(raw, cwd.as_deref())?;
+        let supports_embedded = cfg!(any(target_os = "macos", target_os = "windows"));
+        if open_external || !supports_embedded || !self.config.features.embedded_browser {
+            platform::open_local_file(&canonical);
+            return Ok(());
+        }
+        let title = canonical
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| canonical.display().to_string());
+        match kind {
+            preview::PreviewFileKind::Markdown => {
+                let meta = std::fs::metadata(&canonical)
+                    .map_err(|e| format!("cannot stat {}: {e}", canonical.display()))?;
+                if meta.len() > preview::MAX_MARKDOWN_BYTES {
+                    return Err(format!("markdown file too large ({} bytes)", meta.len()));
+                }
+                let md = std::fs::read_to_string(&canonical)
+                    .map_err(|e| format!("failed to read {}: {e}", canonical.display()))?;
+                let base_dir = canonical.parent();
+                let reg = self.preview_registry.clone();
+                let html = render_markdown_to_html_with_images(&title, &md, &self.theme, |src| {
+                    let dir = base_dir?;
+                    let img_path = preview::resolve_relative_image(src, dir)?;
+                    Some(reg.register(img_path))
+                });
+                self.pending_browser_url = None;
+                self.pending_browser_preview_url = None;
+                self.pending_browser_html = Some(html);
+            }
+            preview::PreviewFileKind::Pdf => {
+                let meta = std::fs::metadata(&canonical)
+                    .map_err(|e| format!("cannot stat {}: {e}", canonical.display()))?;
+                if meta.len() > preview::MAX_BINARY_BYTES {
+                    return Err(format!("pdf file too large ({} bytes)", meta.len()));
+                }
+                let url = self.preview_registry.register(canonical.clone());
+                self.pending_browser_url = None;
+                self.pending_browser_html = None;
+                self.pending_browser_preview_url = Some(url);
+            }
+        }
+        let was_drawer_closed = !self.right_drawer_open;
+        self.drawer_preview_item = None;
+        self.drawer_preview_file = Some(canonical);
+        self.drawer_opened_for_preview = was_drawer_closed || self.drawer_opened_for_preview;
+        self.right_drawer_open = true;
+        self.browser_error = None;
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+        Ok(())
+    }
     fn terminal_area(&self) -> CoreRect {
         if let Some(area) = self.last_terminal_area {
             return area;
@@ -760,7 +898,7 @@ impl App {
             (1200.0, 800.0)
         };
 
-        let right_panel_wide = self.browser.is_some() || self.drawer_preview_item.is_some();
+        let right_panel_wide = self.is_right_panel_wide();
         let right_toggle_enabled =
             self.config.features.right_drawer && self.config.features.right_drawer_toggle_button;
         let is_macos_non_fullscreen = cfg!(target_os = "macos")
@@ -1729,6 +1867,10 @@ impl App {
                 self.apply_theme_to_grids();
                 MuxResponse::Ok { delivered_to: 1 }
             }
+            MuxRequest::PreviewFile { path } => match self.open_file_preview(&path, None, false) {
+                Ok(()) => MuxResponse::Ok { delivered_to: 1 },
+                Err(message) => MuxResponse::Error { message },
+            },
             _ => MuxResponse::Error {
                 message: "supported in conductty-server (--mux) mode only".to_string(),
             },
@@ -1849,6 +1991,15 @@ impl App {
                 DrawerEffect::OpenUrl { url } => platform::open_url(&url),
                 DrawerEffect::PreviewUrl { url } => {
                     self.open_url_by_config(url);
+                }
+                DrawerEffect::PreviewFile { path } => {
+                    if let Err(err) = self.open_file_preview(&path, None, false) {
+                        self.browser_error = Some(err);
+                        self.right_drawer_open = true;
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
+                    }
                 }
                 DrawerEffect::SendToPane { text } => {
                     self.send_text_to_focused_pane(&text);
@@ -1971,6 +2122,8 @@ impl App {
 
     /// 本文プレビューを開く。```mermaid を含む本文は WebView で図として描画する（Raw でテキスト表示に戻せる）
     fn open_body_preview(&mut self, item: DrawerItem) {
+        self.drawer_preview_file = None;
+        self.drawer_opened_for_preview = false;
         if self.config.features.embedded_browser
             && let Some(body) = item
                 .body
@@ -2509,7 +2662,27 @@ impl App {
         is_link_modifier_held(cfg!(target_os = "macos"), self.modifiers)
     }
 
-    /// 修飾キー＋クリックでリンクを開く（Shift ありまたは非対応時は外部ブラウザ、それ以外は `url_open_target` に従う）
+    /// 修飾キー＋クリックでリンクまたはプレビュー対象ファイルを開く（Shift ありまたは非対応時は外部アプリ）
+    fn open_terminal_link_from_pane(
+        &mut self,
+        pane_id: Option<PaneId>,
+        url: String,
+        shift_held: bool,
+    ) {
+        if term_core::url::validate_http_url(&url).is_err() {
+            if let Err(err) = self.open_file_preview(&url, pane_id, shift_held) {
+                self.browser_error = Some(err);
+                self.right_drawer_open = true;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            return;
+        }
+        self.open_terminal_link(url, shift_held);
+    }
+
+    /// 修飾キー＋クリックでリンクを開く（Shift なしなら内蔵ブラウザ、ありなら外部ブラウザ）
     fn open_terminal_link(&mut self, url: String, shift_held: bool) {
         let supports_embedded = cfg!(any(target_os = "macos", target_os = "windows"));
         match decide_link_open_target(
@@ -2523,6 +2696,8 @@ impl App {
             }
             LinkOpenTarget::RightDrawer => {
                 self.close_floating_browser();
+                self.drawer_preview_file = None;
+                self.drawer_opened_for_preview = false;
                 self.right_drawer_open = true;
                 self.pending_browser_url = Some(url);
                 if let Some(window) = &self.window {
@@ -2541,7 +2716,12 @@ impl App {
             .then(|| self.hit_test_cell(self.cursor_pos))
             .flatten()
             .and_then(|(pane_id, col, row)| {
-                self.link_at(pane_id, col, row).map(|link| (pane_id, link))
+                let link = self.link_at(pane_id, col, row)?;
+                let cwd = self
+                    .pane_title_and_cwd(pane_id)
+                    .1
+                    .map(std::path::PathBuf::from);
+                is_clickable_link_target(&link.url, cwd.as_deref()).then_some((pane_id, link))
             });
         if hovered == self.hovered_link {
             return;
@@ -3751,11 +3931,7 @@ impl App {
                 }
             }
             Action::CloseRightDrawer => {
-                if self.browser.take().is_some() {
-                    self.drawer_preview_item = None;
-                    if let Some(window) = &self.window {
-                        focus_window_if_allowed(window);
-                    }
+                if self.close_right_drawer_browser() {
                     return;
                 }
                 if self.drawer_preview_item.take().is_some()
@@ -3763,6 +3939,7 @@ impl App {
                 {
                     return;
                 }
+                self.drawer_opened_for_preview = false;
                 self.right_drawer_open = false;
                 self.router.mode = InputMode::Normal;
             }
@@ -3901,8 +4078,12 @@ impl App {
                 if !new_cfg.features.right_drawer {
                     self.right_drawer_open = false;
                     self.browser = None;
+                    self.drawer_preview_file = None;
+                    self.drawer_opened_for_preview = false;
                 } else if !new_cfg.features.embedded_browser {
                     self.browser = None;
+                    self.drawer_preview_file = None;
+                    self.drawer_opened_for_preview = false;
                 }
                 if !new_cfg.features.embedded_browser {
                     self.floating_browser_mgr = FloatingBrowserManager::new();
@@ -4009,40 +4190,58 @@ impl App {
                     q.window.request_redraw();
                 }
             }
-            WindowEvent::MouseInput { state, button, .. } => match (button, state) {
-                (MouseButton::Left, ElementState::Pressed) => {
-                    if let Some(link) = q.hovered_link.clone() {
-                        self.open_terminal_link(link.url, q.modifiers.shift_key());
-                    } else if let Some((col, row)) = quick_hit_test_cell(
-                        &q,
-                        self.config.appearance.window_padding_x,
-                        self.config.appearance.window_padding_y,
-                    ) {
-                        q.selection = Some(((col, row), (col, row)));
-                        q.selecting = true;
-                        q.window.request_redraw();
-                    }
-                }
-                (MouseButton::Left, ElementState::Released) if q.selecting => {
-                    q.selecting = false;
-                    if let Some((start, end)) = q.selection {
-                        if start == end {
-                            q.selection = None;
+            WindowEvent::MouseInput { state, button, .. } => {
+                match (button, state) {
+                    (MouseButton::Left, ElementState::Pressed) => {
+                        if let Some(link) = q.hovered_link.clone() {
+                            if term_core::url::validate_http_url(&link.url).is_err() {
+                                let cwd =
+                                    q.runtime.grid.lock().ok().and_then(|g| {
+                                        g.cwd.as_deref().map(std::path::PathBuf::from)
+                                    });
+                                if let Ok((canonical, _)) =
+                                    preview::resolve_preview_path(&link.url, cwd.as_deref())
+                                {
+                                    let _ = self.open_file_preview(
+                                        &canonical.to_string_lossy(),
+                                        None,
+                                        q.modifiers.shift_key(),
+                                    );
+                                }
+                            } else {
+                                self.open_terminal_link(link.url, q.modifiers.shift_key());
+                            }
+                        } else if let Some((col, row)) = quick_hit_test_cell(
+                            &q,
+                            self.config.appearance.window_padding_x,
+                            self.config.appearance.window_padding_y,
+                        ) {
+                            q.selection = Some(((col, row), (col, row)));
+                            q.selecting = true;
                             q.window.request_redraw();
-                        } else if self.config.features.copy_on_select
-                            && let Ok(g) = q.runtime.grid.lock()
-                        {
-                            let text = g.extract_text(start, end);
-                            if !text.is_empty()
-                                && let Some(cb) = &mut self.clipboard
+                        }
+                    }
+                    (MouseButton::Left, ElementState::Released) if q.selecting => {
+                        q.selecting = false;
+                        if let Some((start, end)) = q.selection {
+                            if start == end {
+                                q.selection = None;
+                                q.window.request_redraw();
+                            } else if self.config.features.copy_on_select
+                                && let Ok(g) = q.runtime.grid.lock()
                             {
-                                let _ = cb.set_text(text);
+                                let text = g.extract_text(start, end);
+                                if !text.is_empty()
+                                    && let Some(cb) = &mut self.clipboard
+                                {
+                                    let _ = cb.set_text(text);
+                                }
                             }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 let consume = |acc: &mut f64, d: f64| -> i32 {
                     *acc += d;
@@ -4785,6 +4984,38 @@ impl ApplicationHandler<UserEvent> for App {
                     self.handle_floating_browser_shortcut_from_webview(shortcut);
                 }
             }
+            UserEvent::RightDrawerBrowserShortcut(shortcut) => match shortcut {
+                BrowserShortcut::Close => {
+                    self.close_right_drawer_browser();
+                }
+                BrowserShortcut::Reload => {
+                    if let Some(path) = self.drawer_preview_file.clone() {
+                        if let Err(err) =
+                            self.open_file_preview(&path.to_string_lossy(), None, false)
+                        {
+                            self.browser_error = Some(err);
+                        }
+                    } else if let Some(b) = &self.browser {
+                        b.reload();
+                    }
+                }
+                BrowserShortcut::Back => {
+                    if let Some(b) = &self.browser {
+                        b.go_back();
+                    }
+                }
+                BrowserShortcut::Forward => {
+                    if let Some(b) = &self.browser {
+                        b.go_forward();
+                    }
+                }
+                BrowserShortcut::UnfocusUrlBar
+                | BrowserShortcut::FocusUrlBar
+                | BrowserShortcut::NewTab
+                | BrowserShortcut::CloseTab
+                | BrowserShortcut::NextTab
+                | BrowserShortcut::PrevTab => {}
+            },
         }
     }
 
@@ -4811,27 +5042,48 @@ impl ApplicationHandler<UserEvent> for App {
             self.pending_open_quick_window = false;
             self.create_quick_terminal_window(event_loop);
         }
-        let pending = (self.pending_browser_url.take().map(|u| (u, false)))
-            .or_else(|| self.pending_browser_html.take().map(|h| (h, true)));
-        if let Some((content, is_html)) = pending {
+        let pending = self
+            .pending_browser_preview_url
+            .take()
+            .map(|u| (u, PendingBrowserLoad::PreviewUrl))
+            .or_else(|| {
+                self.pending_browser_url
+                    .take()
+                    .map(|u| (u, PendingBrowserLoad::Url))
+            })
+            .or_else(|| {
+                self.pending_browser_html
+                    .take()
+                    .map(|h| (h, PendingBrowserLoad::Html))
+            });
+        if let Some((content, kind)) = pending {
             self.close_floating_browser();
             self.right_drawer_open = true;
             self.browser_error = None;
             let bounds = self.right_browser_bounds();
+            let protocol = self.preview_protocol();
             if let Some(browser) = &mut self.browser {
-                if is_html {
-                    browser.load_html(&content);
-                } else {
-                    browser.load_url(&content);
+                match kind {
+                    PendingBrowserLoad::Html => browser.load_html(&content),
+                    PendingBrowserLoad::Url => browser.load_url(&content),
+                    PendingBrowserLoad::PreviewUrl => {
+                        browser.load_preview_url(preview::PREVIEW_SCHEME, &content);
+                    }
                 }
                 if let Some(parent) = &self.window {
                     browser.sync_to_parent(parent, bounds);
                 }
             } else if let Some(parent) = &self.window {
-                let opened = if is_html {
-                    EmbeddedBrowser::open_html(event_loop, parent, &content, bounds)
-                } else {
-                    EmbeddedBrowser::open(event_loop, parent, &content, bounds)
+                let callbacks = self.right_drawer_browser_callbacks();
+                let opened = match kind {
+                    PendingBrowserLoad::Html => EmbeddedBrowser::open_html_with_protocol(
+                        event_loop, parent, &content, bounds, callbacks, protocol,
+                    ),
+                    PendingBrowserLoad::Url | PendingBrowserLoad::PreviewUrl => {
+                        EmbeddedBrowser::open_preview(
+                            event_loop, parent, &content, bounds, callbacks, protocol,
+                        )
+                    }
                 };
                 match opened {
                     Ok(b) => self.browser = Some(b),
@@ -5160,9 +5412,13 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 // Cmd（Mac 以外は Ctrl）+クリックでリンクを開く（Shift なしなら内蔵ブラウザ、ありなら外部ブラウザ）。マウスの報告や選択より先に見る
                 if (button, state) == (MouseButton::Left, ElementState::Pressed)
-                    && let Some((_, link)) = self.hovered_link.clone()
+                    && let Some((pane_id, link)) = self.hovered_link.clone()
                 {
-                    self.open_terminal_link(link.url, self.modifiers.shift_key());
+                    self.open_terminal_link_from_pane(
+                        Some(pane_id),
+                        link.url,
+                        self.modifiers.shift_key(),
+                    );
                     return;
                 }
                 let core_button = match button {
@@ -6197,6 +6453,9 @@ impl ApplicationHandler<UserEvent> for App {
                     None;
                 let mut cancel_action_prompt_pane: Option<usize> = None;
                 let drawer_preview_item = self.drawer_preview_item.clone();
+                let drawer_preview_file = self.drawer_preview_file.clone();
+                let mut reload_preview_file = false;
+                let mut open_preview_file_external: Option<std::path::PathBuf> = None;
                 let mut toggle_left_collapse = false;
                 let can_collapse_left =
                     self.config.features.left_drawer_mode == LeftDrawerMode::Collapsed;
@@ -6239,10 +6498,16 @@ impl ApplicationHandler<UserEvent> for App {
                 let mut open_url_target: Option<String> = None;
                 let mut preview_url_target: Option<String> = None;
                 let mut send_to_pane_text: Option<String> = None;
-                let browser_active = self.browser.is_some();
+                let pending_browser_active = self.pending_browser_url.is_some()
+                    || self.pending_browser_html.is_some()
+                    || self.pending_browser_preview_url.is_some();
+                let browser_active = self.browser.is_some()
+                    || drawer_preview_item.is_some()
+                    || drawer_preview_file.is_some()
+                    || pending_browser_active;
                 let browser_url = self.browser.as_ref().map(|b| b.url.clone());
                 let browser_error = self.browser_error.clone();
-                let drawer_panel_w = if browser_active || drawer_preview_item.is_some() {
+                let drawer_panel_w = if browser_active {
                     RIGHT_BROWSER_WIDTH.min((area.width + RIGHT_BROWSER_WIDTH) * 0.55)
                 } else {
                     RIGHT_DRAWER_WIDTH
@@ -6932,19 +7197,43 @@ impl ApplicationHandler<UserEvent> for App {
                                     .inner_margin(12.0),
                             )
                             .show(ui, |ui| {
-                                if let Some(url) = &browser_url {
+                                if browser_url.is_some()
+                                    || drawer_preview_file.is_some()
+                                    || pending_browser_active
+                                {
                                     ui.horizontal(|ui| {
                                         if ui.button("<- List").clicked() {
                                             close_browser_requested = true;
                                         }
-                                        if url.starts_with("http://") || url.starts_with("https://") {
-                                            if ui.button("External").clicked() {
-                                                open_url_target = Some(url.clone());
+                                        if let Some(file_path) = &drawer_preview_file {
+                                            if ui.button("Reload").clicked() {
+                                                reload_preview_file = true;
                                             }
-                                        } else if drawer_preview_item.is_some()
-                                            && ui.button("Raw").clicked()
-                                        {
-                                            show_raw_requested = true;
+                                            if ui.button("External").clicked() {
+                                                open_preview_file_external =
+                                                    Some(file_path.clone());
+                                            }
+                                            let label = file_path
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| file_path.display().to_string());
+                                            ui.label(
+                                                egui::RichText::new(label)
+                                                    .small()
+                                                    .color(pal.muted),
+                                            );
+                                        } else if let Some(url) = &browser_url {
+                                            if url.starts_with("http://")
+                                                || url.starts_with("https://")
+                                            {
+                                                if ui.button("External").clicked() {
+                                                    open_url_target = Some(url.clone());
+                                                }
+                                            } else if drawer_preview_item.is_some()
+                                                && ui.button("Raw").clicked()
+                                            {
+                                                show_raw_requested = true;
+                                            }
                                         }
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
@@ -6956,6 +7245,18 @@ impl ApplicationHandler<UserEvent> for App {
                                         );
                                     });
                                     ui.separator();
+                                    if let Some(err) = &browser_error {
+                                        ui.colored_label(
+                                            Color32::from_rgb(240, 113, 120),
+                                            format!("Preview error: {err}"),
+                                        );
+                                    } else if browser_url.is_none() {
+                                        ui.label(
+                                            egui::RichText::new("Loading preview...")
+                                                .small()
+                                                .color(pal.muted),
+                                        );
+                                    }
                                     return;
                                 }
 
@@ -9342,6 +9643,8 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if close_drawer_requested {
                     self.right_drawer_open = false;
+                    self.drawer_preview_file = None;
+                    self.drawer_opened_for_preview = false;
                     if self.browser.take().is_some()
                         && let Some(w) = &self.window
                     {
@@ -9349,6 +9652,15 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     self.router.mode = InputMode::Normal;
                     need_redraw = true;
+                }
+                if reload_preview_file && let Some(path) = self.drawer_preview_file.clone() {
+                    if let Err(err) = self.open_file_preview(&path.to_string_lossy(), None, false) {
+                        self.browser_error = Some(err);
+                    }
+                    need_redraw = true;
+                }
+                if let Some(path) = open_preview_file_external {
+                    platform::open_local_file(&path);
                 }
                 if close_browser_requested || show_raw_requested {
                     if self.browser.take().is_some()
@@ -9359,6 +9671,8 @@ impl ApplicationHandler<UserEvent> for App {
                     // Raw は本文テキスト表示へ、<- List はリストへ戻る
                     if close_browser_requested {
                         self.drawer_preview_item = None;
+                        self.drawer_preview_file = None;
+                        self.drawer_opened_for_preview = false;
                     }
                     need_redraw = true;
                 }
@@ -12164,6 +12478,10 @@ fn main() {
         browser: None,
         pending_browser_url: None,
         pending_browser_html: None,
+        pending_browser_preview_url: None,
+        drawer_preview_file: None,
+        drawer_opened_for_preview: false,
+        preview_registry: preview::PreviewRegistry::new(),
         browser_error: None,
         floating_browser_mgr: FloatingBrowserManager::new(),
         floating_browser_open: false,

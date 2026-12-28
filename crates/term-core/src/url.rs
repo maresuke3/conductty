@@ -38,7 +38,112 @@ pub fn validate_http_url(url: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
-/// 1行分のセルアクセス関数から、指定 `(row, col)` にあるリンク（OSC 8 優先 + プレーンテキスト URL）を返す。
+/// 安全なローカル `file://` URI（ホストが空または `localhost`）からパス文字列を取り出す。
+pub fn parse_file_uri(uri: &str) -> Option<String> {
+    let trimmed = uri.trim();
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
+    {
+        return None;
+    }
+    let after = trimmed.strip_prefix("file://")?;
+    let path_part = if let Some(rest) = after.strip_prefix("localhost/") {
+        format!("/{rest}")
+    } else if after.starts_with('/') {
+        after.to_string()
+    } else {
+        return None;
+    };
+    let no_query = path_part.split(['?', '#']).next()?;
+    let decoded = percent_decode(no_query)?;
+    // Windows の `file:///C:/...` を `C:/...` に整える
+    let bytes = decoded.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        Some(decoded[1..].to_string())
+    } else {
+        Some(decoded)
+    }
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Phase 1 のプレビュー対象拡張子（`.md` / `.markdown` / `.pdf`、末尾の `:line[:col]` / `#L...` を許容）か判定する。
+pub fn is_previewable_file_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let candidate = if trimmed.starts_with("file://") {
+        let Some(p) = parse_file_uri(trimmed) else {
+            return false;
+        };
+        p
+    } else {
+        strip_path_location_suffix(trimmed).to_string()
+    };
+    let Some(file_name) = candidate.rsplit(['/', '\\']).next() else {
+        return false;
+    };
+    let Some((stem, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && (ext.eq_ignore_ascii_case("md")
+            || ext.eq_ignore_ascii_case("markdown")
+            || ext.eq_ignore_ascii_case("pdf"))
+}
+
+fn strip_path_location_suffix(s: &str) -> &str {
+    let mut cur = s;
+    if let Some((base, frag)) = cur.rsplit_once('#')
+        && !base.is_empty()
+        && (frag.starts_with('L') || frag.starts_with('l'))
+        && frag.split('-').all(|part| {
+            let digits = part.strip_prefix(['L', 'l']).unwrap_or(part);
+            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        })
+    {
+        cur = base;
+    }
+    for _ in 0..2 {
+        let Some((base, tail)) = cur.rsplit_once(':') else {
+            break;
+        };
+        let is_drive = base.len() == 1 && base.as_bytes()[0].is_ascii_alphabetic();
+        if !is_drive && !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            cur = base;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+/// 1行分のセルアクセス関数から、指定 `(row, col)` にあるリンク（OSC 8 優先 + プレーンテキスト URL / プレビュー対象ファイルパス）を返す。
 pub fn link_at_in_row<'a, F>(
     cols: usize,
     row: usize,
@@ -56,7 +161,13 @@ where
     // OSC 8 リンクがあるセルでは OSC 8 を優先する
     if let Some(link_id) = cell_at(col).and_then(|c| c.link) {
         let uri = links.get(link_id as usize)?;
-        let safe_url = validate_http_url(uri).ok()?;
+        let safe_url = if let Ok(http) = validate_http_url(uri) {
+            http.to_string()
+        } else if is_previewable_file_path(uri) {
+            uri.trim().to_string()
+        } else {
+            return None;
+        };
         let mut start_col = col;
         while start_col > 0 && cell_at(start_col - 1).and_then(|c| c.link) == Some(link_id) {
             start_col -= 1;
@@ -69,7 +180,7 @@ where
             row,
             start_col,
             end_col,
-            url: safe_url.to_string(),
+            url: safe_url,
         });
     }
 
@@ -129,7 +240,51 @@ where
         i += 1;
     }
 
+    // プレーンテキストのプレビュー対象ファイルパス（.md / .markdown / .pdf）も検出する
+    let mut k = 0;
+    while k < row_chars.len() {
+        while k < row_chars.len() && is_path_delimiter(row_chars[k].1) {
+            k += 1;
+        }
+        let start = k;
+        while k < row_chars.len() && !is_path_delimiter(row_chars[k].1) {
+            k += 1;
+        }
+        if start == k {
+            continue;
+        }
+        let trimmed_len = trim_url_end(&row_chars[start..k]);
+        if trimmed_len == 0 {
+            continue;
+        }
+        let candidate: String = row_chars[start..start + trimmed_len]
+            .iter()
+            .map(|(_, ch)| *ch)
+            .collect();
+        if is_previewable_file_path(&candidate) {
+            let start_col = row_chars[start].0;
+            let end_col = row_chars[start + trimmed_len - 1].0;
+            if (start_col..=end_col).contains(&col) {
+                return Some(HoveredLink {
+                    row,
+                    start_col,
+                    end_col,
+                    url: candidate,
+                });
+            }
+        }
+    }
+
     None
+}
+
+fn is_path_delimiter(c: char) -> bool {
+    c.is_control()
+        || c.is_whitespace()
+        || matches!(
+            c,
+            '<' | '>' | '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | ',' | ';'
+        )
 }
 
 fn starts_with_ascii(slice: &[(usize, char)], prefix: &str) -> bool {
@@ -331,5 +486,54 @@ mod tests {
         assert_eq!(link.url, "https://example.com/ok");
         assert_eq!(link.start_col, 6);
         assert_eq!(link.end_col, 27);
+    }
+
+    #[test]
+    fn parses_file_uris_and_detects_previewable_paths() {
+        assert_eq!(
+            parse_file_uri("file:///tmp/hello%20world.md"),
+            Some("/tmp/hello world.md".to_string())
+        );
+        assert_eq!(
+            parse_file_uri("file://localhost/Users/me/spec.pdf"),
+            Some("/Users/me/spec.pdf".to_string())
+        );
+        assert_eq!(
+            parse_file_uri("file:///C:/docs/a.md"),
+            Some("C:/docs/a.md".to_string())
+        );
+        assert_eq!(parse_file_uri("file://evil.example/a.md"), None);
+
+        assert!(is_previewable_file_path("README.md"));
+        assert!(is_previewable_file_path("./docs/guide.markdown:12:4"));
+        assert!(is_previewable_file_path("/tmp/report.PDF#L3"));
+        assert!(is_previewable_file_path("file:///tmp/doc.pdf"));
+        assert!(!is_previewable_file_path(".md"));
+        assert!(!is_previewable_file_path("index.html"));
+        assert!(!is_previewable_file_path("https://example.com/a.md"));
+    }
+
+    #[test]
+    fn detects_plain_text_and_osc8_previewable_file_paths() {
+        let mut grid = TerminalGrid::new(90, 3);
+        grid.feed_bytes(b"See ./docs/guide.md:12 and report.pdf.\r\n");
+        grid.feed_bytes(b"\x1b]8;;file:///tmp/spec.pdf\x07Open Spec\x1b]8;;\x07\r\n");
+        grid.feed_bytes(b"Ignore index.html and .md");
+
+        let snap = grid.snapshot();
+        let md = snap.link_at(8, 0).expect("detect md path");
+        assert_eq!(md.url, "./docs/guide.md:12");
+        assert_eq!((md.start_col, md.end_col), (4, 21));
+
+        let pdf = snap.link_at(29, 0).expect("detect pdf path");
+        assert_eq!(pdf.url, "report.pdf");
+        assert_eq!((pdf.start_col, pdf.end_col), (27, 36));
+
+        let osc = snap.link_at(2, 1).expect("detect osc8 file uri");
+        assert_eq!(osc.url, "file:///tmp/spec.pdf");
+        assert_eq!((osc.start_col, osc.end_col), (0, 8));
+
+        assert!(snap.link_at(10, 2).is_none());
+        assert!(snap.link_at(23, 2).is_none());
     }
 }

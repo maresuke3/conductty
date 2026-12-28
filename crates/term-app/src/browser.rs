@@ -10,6 +10,30 @@ pub struct BrowserBounds {
 /// HTML プレビュー表示中の `EmbeddedBrowser::url`（http(s) ではないので External ボタンは出さない）
 pub const HTML_URL: &str = "about:blank";
 
+/// カスタムプロトコル（ローカル PDF / Markdown 画像配信用）のハンドラ型
+#[allow(dead_code)]
+pub type PreviewProtocolHandler = std::sync::Arc<
+    dyn Fn(&str, Option<&str>) -> (u16, &'static str, Vec<(String, String)>, Vec<u8>)
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// カスタムプロトコル（例: `conductty-preview`）の登録情報
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct PreviewProtocol {
+    pub scheme: &'static str,
+    pub handler: PreviewProtocolHandler,
+}
+
+#[allow(dead_code)]
+pub fn is_preview_scheme_url(scheme: &str, url: &str) -> bool {
+    url.starts_with(&format!("{scheme}://localhost/"))
+        || url.starts_with(&format!("http://{scheme}.localhost/"))
+        || url.starts_with(&format!("https://{scheme}.localhost/"))
+}
+
 #[allow(dead_code)]
 #[derive(Default)]
 pub struct BrowserCallbacks {
@@ -28,7 +52,7 @@ mod windows;
 mod imp {
     use std::sync::Arc;
 
-    use super::{BrowserBounds, BrowserCallbacks, HTML_URL};
+    use super::{BrowserBounds, BrowserCallbacks, HTML_URL, PreviewProtocol};
     use winit::dpi::{LogicalSize, PhysicalPosition};
     use winit::event_loop::ActiveEventLoop;
     use winit::window::{Window, WindowAttributes, WindowId};
@@ -44,6 +68,7 @@ mod imp {
     }
 
     impl EmbeddedBrowser {
+        #[allow(dead_code)]
         pub fn open(
             event_loop: &ActiveEventLoop,
             parent: &Window,
@@ -62,9 +87,37 @@ mod imp {
         ) -> Result<Self, String> {
             let safe_url = term_drawer::validate_http_url(url)?.to_string();
             let builder = WebViewBuilder::new().with_url(&safe_url);
-            Self::create(event_loop, parent, bounds, builder, safe_url, callbacks)
+            Self::create(
+                event_loop, parent, bounds, builder, safe_url, callbacks, None,
+            )
         }
 
+        pub fn open_preview(
+            event_loop: &ActiveEventLoop,
+            parent: &Window,
+            url: &str,
+            bounds: BrowserBounds,
+            callbacks: BrowserCallbacks,
+            protocol: PreviewProtocol,
+        ) -> Result<Self, String> {
+            let safe_url = if super::is_preview_scheme_url(protocol.scheme, url) {
+                url.to_string()
+            } else {
+                term_drawer::validate_http_url(url)?.to_string()
+            };
+            let builder = WebViewBuilder::new().with_url(&safe_url);
+            Self::create(
+                event_loop,
+                parent,
+                bounds,
+                builder,
+                safe_url,
+                callbacks,
+                Some(protocol),
+            )
+        }
+
+        #[allow(dead_code)]
         pub fn open_html(
             event_loop: &ActiveEventLoop,
             parent: &Window,
@@ -77,6 +130,26 @@ mod imp {
                 html,
                 bounds,
                 BrowserCallbacks::default(),
+            )
+        }
+
+        pub fn open_html_with_protocol(
+            event_loop: &ActiveEventLoop,
+            parent: &Window,
+            html: &str,
+            bounds: BrowserBounds,
+            callbacks: BrowserCallbacks,
+            protocol: PreviewProtocol,
+        ) -> Result<Self, String> {
+            let builder = WebViewBuilder::new().with_html(html);
+            Self::create(
+                event_loop,
+                parent,
+                bounds,
+                builder,
+                HTML_URL.to_string(),
+                callbacks,
+                Some(protocol),
             )
         }
 
@@ -95,6 +168,7 @@ mod imp {
                 builder,
                 HTML_URL.to_string(),
                 callbacks,
+                None,
             )
         }
 
@@ -105,6 +179,7 @@ mod imp {
             builder: WebViewBuilder<'_>,
             url: String,
             callbacks: BrowserCallbacks,
+            protocol: Option<PreviewProtocol>,
         ) -> Result<Self, String> {
             let scale = parent.scale_factor();
             let base = parent
@@ -149,10 +224,34 @@ mod imp {
                     .map_err(|e| format!("Preview ウィンドウ作成失敗: {e}"))?,
             );
 
+            let nav_scheme = protocol.as_ref().map(|p| p.scheme);
             let mut builder = builder
                 .with_focused(false)
                 .with_bounds(child_rect(bounds))
-                .with_navigation_handler(|nav_url| allow_navigation(&nav_url));
+                .with_navigation_handler(move |nav_url| allow_navigation(&nav_url, nav_scheme));
+
+            if let Some(proto) = protocol {
+                let handler = proto.handler;
+                builder =
+                    builder.with_custom_protocol(proto.scheme.to_string(), move |_id, req| {
+                        let uri = req.uri().to_string();
+                        let range = req.headers().get("range").and_then(|v| v.to_str().ok());
+                        let (status, mime, headers, body) = handler(&uri, range);
+                        let mut resp = wry::http::Response::builder()
+                            .status(status)
+                            .header("Content-Type", mime);
+                        for (k, v) in headers {
+                            resp = resp.header(k.as_str(), v.as_str());
+                        }
+                        resp.body(std::borrow::Cow::Owned(body))
+                            .unwrap_or_else(|_| {
+                                wry::http::Response::builder()
+                                    .status(500)
+                                    .body(std::borrow::Cow::Borrowed(b"Internal Error" as &[u8]))
+                                    .expect("static 500 response")
+                            })
+                    });
+            }
 
             if let Some(on_page_load) = callbacks.on_page_load {
                 builder = builder.with_on_page_load_handler(move |event, loaded_url| {
@@ -246,6 +345,13 @@ mod imp {
             }
         }
 
+        pub fn load_preview_url(&mut self, scheme: &str, url: &str) {
+            if super::is_preview_scheme_url(scheme, url) {
+                self.url = url.to_string();
+                let _ = self.webview.load_url(url);
+            }
+        }
+
         pub fn load_html(&mut self, html: &str) {
             self.url = HTML_URL.to_string();
             let _ = self.webview.load_html(html);
@@ -327,9 +433,10 @@ mod imp {
     }
 
     /// HTML 文字列のロードは macOS で about:blank、Windows(WebView2) で data:text/html として通知される
-    fn allow_navigation(url: &str) -> bool {
+    fn allow_navigation(url: &str, preview_scheme: Option<&str>) -> bool {
         url == HTML_URL
             || url.starts_with("data:text/html")
+            || preview_scheme.is_some_and(|scheme| super::is_preview_scheme_url(scheme, url))
             || term_drawer::validate_http_url(url).is_ok()
     }
 
@@ -353,6 +460,7 @@ mod imp {
     }
 
     impl EmbeddedBrowser {
+        #[allow(dead_code)]
         pub fn open(
             _event_loop: &ActiveEventLoop,
             _parent: &Window,
@@ -372,6 +480,29 @@ mod imp {
             Err("Embedded browser is not supported on this OS".to_string())
         }
 
+        pub fn open_preview(
+            _event_loop: &ActiveEventLoop,
+            _parent: &Window,
+            _url: &str,
+            _bounds: BrowserBounds,
+            _callbacks: BrowserCallbacks,
+            _protocol: PreviewProtocol,
+        ) -> Result<Self, String> {
+            Err("Embedded browser is not supported on this OS".to_string())
+        }
+
+        pub fn open_html_with_protocol(
+            _event_loop: &ActiveEventLoop,
+            _parent: &Window,
+            _html: &str,
+            _bounds: BrowserBounds,
+            _callbacks: BrowserCallbacks,
+            _protocol: PreviewProtocol,
+        ) -> Result<Self, String> {
+            Err("Embedded browser is not supported on this OS".to_string())
+        }
+
+        #[allow(dead_code)]
         pub fn open_html(
             _event_loop: &ActiveEventLoop,
             _parent: &Window,
@@ -400,6 +531,10 @@ mod imp {
         pub fn sync_to_parent(&self, _parent: &Window, _bounds: BrowserBounds) {}
 
         pub fn load_url(&mut self, url: &str) {
+            self.url = url.to_string();
+        }
+
+        pub fn load_preview_url(&mut self, _scheme: &str, url: &str) {
             self.url = url.to_string();
         }
 

@@ -1,7 +1,7 @@
-//! Drawer 本文プレビュー用の最小 Markdown → HTML 変換（```mermaid ブロックは Mermaid.js で描画）
-//!
-//! shortcut: 行単位の簡易パーサ（ネストしたリスト・リンク・画像は非対応）。必要になったら pulldown-cmark 等へ移行する。
+//! Drawer 本文プレビュー用の Markdown → HTML 変換（`pulldown-cmark` 使用・```mermaid ブロックは Mermaid.js で描画）。
+//! （一方向依存: `main.rs` -> `markdown_html`。親モジュールを逆参照しない。）
 
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd, html};
 use term_core::config::ResolvedTheme;
 
 const MERMAID_JS: &str = "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js";
@@ -13,6 +13,7 @@ body { background: var(--bg); color: var(--fg); margin: 0; padding: 16px 20px 40
 h1, h2, h3, h4, h5, h6 { margin: 1.2em 0 0.5em; line-height: 1.3; }
 h1, h2 { border-bottom: 1px solid var(--border); padding-bottom: 0.25em; }
 a { color: var(--accent); }
+img { max-width: 100%; height: auto; border-radius: 6px; }
 code { background: var(--card); border-radius: 4px; padding: 0.1em 0.35em;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.92em; }
 pre { background: var(--card); border: 1px solid var(--border); border-radius: 6px;
@@ -26,6 +27,8 @@ th, td { border: 1px solid var(--border); padding: 4px 10px; text-align: left; }
 th { background: var(--drawer); }
 tr:nth-child(even) td { background: var(--card); }
 hr { border: none; border-top: 1px solid var(--border); }
+input[type="checkbox"] { margin-right: 0.45em; }
+.footnote-definition { font-size: 0.9em; opacity: 0.9; margin-top: 0.6em; }
 "#;
 
 pub fn escape_html(s: &str) -> String {
@@ -43,14 +46,6 @@ pub fn escape_html(s: &str) -> String {
     out
 }
 
-/// コードフェンス行なら (マーカー, info 文字列) を返す
-fn fence(line: &str) -> Option<(&'static str, &str)> {
-    let t = line.trim_start();
-    ["```", "~~~"]
-        .into_iter()
-        .find_map(|m| t.strip_prefix(m).map(|info| (m, info.trim())))
-}
-
 fn is_mermaid_info(info: &str) -> bool {
     info.split_whitespace()
         .next()
@@ -58,194 +53,166 @@ fn is_mermaid_info(info: &str) -> bool {
 }
 
 pub fn markdown_contains_mermaid(md: &str) -> bool {
-    md.lines()
-        .any(|l| fence(l).is_some_and(|(_, info)| is_mermaid_info(info)))
-}
-
-/// `delim` で挟まれた区間を `<tag>` で囲む。対になっていない末尾の区切りはそのまま残す
-fn wrap_pairs(s: &str, delim: &str, tag: &str, outer: fn(&str) -> String) -> String {
-    let parts: Vec<&str> = s.split(delim).collect();
-    let mut out = String::new();
-    for (i, p) in parts.iter().enumerate() {
-        if i % 2 == 1 && i + 1 < parts.len() {
-            out.push_str(&format!("<{tag}>{p}</{tag}>"));
-        } else {
-            if i % 2 == 1 {
-                out.push_str(delim);
-            }
-            out.push_str(&outer(p));
-        }
-    }
-    out
-}
-
-/// インライン要素（`code` と **bold**）。エスケープ後に処理するので生 HTML は通らない
-fn inline(text: &str) -> String {
-    wrap_pairs(&escape_html(text), "`", "code", |s| {
-        wrap_pairs(s, "**", "strong", str::to_string)
+    let (_, rest) = split_frontmatter(md);
+    Parser::new_ext(rest, markdown_options()).any(|ev| match ev {
+        Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => is_mermaid_info(&info),
+        _ => false,
     })
 }
 
-fn list_item(t: &str) -> Option<(&'static str, &str)> {
-    if let Some(rest) = ["- ", "* ", "+ "].iter().find_map(|m| t.strip_prefix(m)) {
-        return Some(("ul", rest));
+fn markdown_options() -> Options {
+    Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_HEADING_ATTRIBUTES
+}
+
+/// 先頭の YAML フロントマター（`---` 〜 `---` / `...`）を本文と分離する
+fn split_frontmatter(md: &str) -> (Option<String>, &str) {
+    let mut offset = 0;
+    let mut lines = md.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return (None, md);
+    };
+    if first.trim_end_matches(['\r', '\n']).trim_end() != "---" {
+        return (None, md);
     }
-    let digits = t.bytes().take_while(u8::is_ascii_digit).count();
-    if digits == 0 {
+    offset += first.len();
+    let content_start = offset;
+    for line in lines {
+        let stripped = line.trim_end_matches(['\r', '\n']).trim_end();
+        if matches!(stripped, "---" | "...") {
+            let fm = md[content_start..offset]
+                .trim_end_matches(['\r', '\n'])
+                .to_string();
+            return (Some(fm), &md[offset + line.len()..]);
+        }
+        offset += line.len();
+    }
+    (None, md)
+}
+
+/// リンク URL の安全性検証（`http(s):` / `mailto:` / `#anchor` のみ許可し、`javascript:` 等を弾く）
+fn sanitize_link_url(url: &str) -> Option<String> {
+    let t = url.trim();
+    if t.is_empty() || t.chars().any(char::is_control) {
         return None;
     }
-    t[digits..]
-        .strip_prefix(". ")
-        .or_else(|| t[digits..].strip_prefix(") "))
-        .map(|rest| ("ol", rest))
-}
-
-fn is_hr(t: &str) -> bool {
-    let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.len() >= 3
-        && ['-', '*', '_']
-            .iter()
-            .any(|&m| compact.chars().all(|c| c == m))
-}
-
-fn table_cells(row: &str) -> Vec<&str> {
-    let r = row.trim();
-    let r = r.strip_prefix('|').unwrap_or(r);
-    let r = r.strip_suffix('|').unwrap_or(r);
-    r.split('|').map(str::trim).collect()
-}
-
-fn render_table(rows: &[&str], out: &mut String) {
-    let is_sep = |r: &str| {
-        table_cells(r)
-            .iter()
-            .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':')))
-    };
-    out.push_str("<table>\n");
-    let mut body = rows;
-    if rows.len() > 1 && is_sep(rows[1]) {
-        out.push_str("<thead><tr>");
-        for c in table_cells(rows[0]) {
-            out.push_str(&format!("<th>{}</th>", inline(c)));
-        }
-        out.push_str("</tr></thead>\n");
-        body = &rows[2..];
+    if t.starts_with('#') {
+        return Some(t.to_string());
     }
-    out.push_str("<tbody>\n");
-    for r in body {
-        out.push_str("<tr>");
-        for c in table_cells(r) {
-            out.push_str(&format!("<td>{}</td>", inline(c)));
-        }
-        out.push_str("</tr>\n");
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+    {
+        return Some(t.to_string());
     }
-    out.push_str("</tbody></table>\n");
+    None
 }
 
 fn css_hex(c: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
 }
 
+/// Markdown をテーマ配色の HTML に変換する（ローカル画像解決なし）
 pub fn render_markdown_to_html(title: &str, markdown: &str, theme: &ResolvedTheme) -> String {
-    let lines: Vec<&str> = markdown.lines().collect();
-    let mut body = String::new();
-    let mut i = 0;
+    render_markdown_to_html_with_images(title, markdown, theme, |_| None)
+}
 
-    if lines.first().is_some_and(|l| l.trim_end() == "---")
-        && let Some(end) = lines[1..]
-            .iter()
-            .position(|l| matches!(l.trim_end(), "---" | "..."))
-    {
+/// Markdown をテーマ配色の HTML に変換する。
+/// `resolve_image` は画像 `src` を安全なカスタムプロトコル URL 等へ差し替えるために使う（`None` なら外部 http(s) のみ許可）。
+pub fn render_markdown_to_html_with_images<F>(
+    title: &str,
+    markdown: &str,
+    theme: &ResolvedTheme,
+    mut resolve_image: F,
+) -> String
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let (frontmatter, content) = split_frontmatter(markdown);
+    let mut body = String::new();
+    if let Some(fm) = frontmatter {
         body.push_str(&format!(
             "<pre class=\"frontmatter\">{}</pre>\n",
-            escape_html(&lines[1..1 + end].join("\n"))
+            escape_html(&fm)
         ));
-        i = end + 2;
     }
 
-    let mut para: Vec<&str> = Vec::new();
-    let mut list: Option<&str> = None;
-    let flush = |body: &mut String, para: &mut Vec<&str>, list: &mut Option<&str>| {
-        if !para.is_empty() {
-            let text: Vec<String> = para.iter().map(|l| inline(l)).collect();
-            body.push_str(&format!("<p>{}</p>\n", text.join("\n")));
-            para.clear();
-        }
-        if let Some(tag) = list.take() {
-            body.push_str(&format!("</{tag}>\n"));
-        }
-    };
+    let mut events: Vec<Event<'_>> = Vec::new();
+    let mut in_mermaid = false;
+    let mut mermaid_buf = String::new();
 
-    while i < lines.len() {
-        let line = lines[i];
-        let t = line.trim();
-        i += 1;
-
-        if let Some((marker, info)) = fence(line) {
-            flush(&mut body, &mut para, &mut list);
-            let start = i;
-            while i < lines.len() && !lines[i].trim_start().starts_with(marker) {
-                i += 1;
-            }
-            let code = escape_html(&lines[start..i].join("\n"));
-            i += 1; // 閉じフェンス
-            if is_mermaid_info(info) {
-                body.push_str(&format!("<pre class=\"mermaid\">{code}</pre>\n"));
-            } else {
-                body.push_str(&format!("<pre><code>{code}</code></pre>\n"));
+    for ev in Parser::new_ext(content, markdown_options()) {
+        if in_mermaid {
+            match ev {
+                Event::End(TagEnd::CodeBlock) => {
+                    in_mermaid = false;
+                    let escaped = escape_html(mermaid_buf.trim_end_matches('\n'));
+                    mermaid_buf.clear();
+                    events.push(Event::Html(CowStr::from(format!(
+                        "<pre class=\"mermaid\">{escaped}</pre>\n"
+                    ))));
+                }
+                Event::Text(t) | Event::Code(t) => mermaid_buf.push_str(&t),
+                Event::SoftBreak | Event::HardBreak => mermaid_buf.push('\n'),
+                _ => {}
             }
             continue;
         }
-        if t.is_empty() {
-            flush(&mut body, &mut para, &mut list);
-            continue;
-        }
-        let level = t.bytes().take_while(|&b| b == b'#').count();
-        if (1..=6).contains(&level) && t[level..].starts_with(' ') {
-            flush(&mut body, &mut para, &mut list);
-            body.push_str(&format!(
-                "<h{level}>{}</h{level}>\n",
-                inline(t[level..].trim())
-            ));
-            continue;
-        }
-        if t.starts_with('|') {
-            flush(&mut body, &mut para, &mut list);
-            let start = i - 1;
-            while i < lines.len() && lines[i].trim().starts_with('|') {
-                i += 1;
+        match ev {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) if is_mermaid_info(&info) => {
+                in_mermaid = true;
+                mermaid_buf.clear();
             }
-            render_table(&lines[start..i], &mut body);
-            continue;
-        }
-        if is_hr(t) {
-            flush(&mut body, &mut para, &mut list);
-            body.push_str("<hr>\n");
-            continue;
-        }
-        if let Some((tag, text)) = list_item(t) {
-            if list != Some(tag) {
-                flush(&mut body, &mut para, &mut list);
-                body.push_str(&format!("<{tag}>\n"));
-                list = Some(tag);
+            // 生 HTML は XSS 防止のためエスケープしてテキストとして表示する
+            Event::Html(raw) | Event::InlineHtml(raw) => {
+                events.push(Event::Text(raw));
             }
-            body.push_str(&format!("<li>{}</li>\n", inline(text)));
-            continue;
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) => {
+                let safe_dest = sanitize_link_url(&dest_url).unwrap_or_default();
+                events.push(Event::Start(Tag::Link {
+                    link_type,
+                    dest_url: CowStr::from(safe_dest),
+                    title,
+                    id,
+                }));
+            }
+            Event::Start(Tag::Image {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) => {
+                let resolved = resolve_image(&dest_url).or_else(|| {
+                    let lower = dest_url.trim().to_ascii_lowercase();
+                    (lower.starts_with("https://") || lower.starts_with("http://"))
+                        .then(|| dest_url.trim().to_string())
+                });
+                events.push(Event::Start(Tag::Image {
+                    link_type,
+                    dest_url: CowStr::from(resolved.unwrap_or_default()),
+                    title,
+                    id,
+                }));
+            }
+            other => events.push(other),
         }
-        if let Some(quote) = t.strip_prefix('>') {
-            flush(&mut body, &mut para, &mut list);
-            body.push_str(&format!(
-                "<blockquote>{}</blockquote>\n",
-                inline(quote.trim())
-            ));
-            continue;
-        }
-        if list.is_some() {
-            flush(&mut body, &mut para, &mut list);
-        }
-        para.push(t);
     }
-    flush(&mut body, &mut para, &mut list);
+
+    if in_mermaid && !mermaid_buf.is_empty() {
+        let escaped = escape_html(mermaid_buf.trim_end_matches('\n'));
+        events.push(Event::Html(CowStr::from(format!(
+            "<pre class=\"mermaid\">{escaped}</pre>\n"
+        ))));
+    }
+
+    html::push_html(&mut body, events.into_iter());
 
     let mermaid_theme = if theme.is_light() { "default" } else { "dark" };
     let border = format!(
@@ -347,29 +314,40 @@ mod tests {
     }
 
     #[test]
-    fn renders_basic_blocks() {
+    fn renders_gfm_features_and_escapes_raw_html() {
         let md = "---\ntitle: <Doc>\n---\n# Head\n## Sub `c`\n### Third\n\n\
-                  - one\n- **two**\n\n1. first\n2. second\n\n\
+                  - one\n  - nested\n- [x] **done** *em* ~~old~~\n\n\
+                  [safe](https://example.com) [bad](javascript:alert(1))\n\n\
+                  ![diag](./arch.png)\n\n\
                   | A | B |\n|---|:-:|\n| 1 | <2> |\n\n\
-                  ```rust\nlet x = a < b;\n```\ntext <script>alert(1)</script>\n";
-        let html = render_markdown_to_html("<T>", md, &dark());
+                  ```rust\nlet x = a < b;\n```\n\
+                  text <script>alert(1)</script>\n\n\
+                  note[^1]\n\n[^1]: foot\n";
+        let html = render_markdown_to_html_with_images("T", md, &dark(), |src| {
+            (src == "./arch.png").then(|| "conductty-preview://localhost/f1".to_string())
+        });
         assert!(html.contains("<pre class=\"frontmatter\">title: &lt;Doc&gt;</pre>"));
         assert!(html.contains("<h1>Head</h1>"));
         assert!(html.contains("<h2>Sub <code>c</code></h2>"));
         assert!(html.contains("<h3>Third</h3>"));
-        assert!(html.contains("<ul>\n<li>one</li>\n<li><strong>two</strong></li>\n</ul>"));
-        assert!(html.contains("<ol>\n<li>first</li>\n<li>second</li>\n</ol>"));
-        assert!(html.contains("<thead><tr><th>A</th><th>B</th></tr></thead>"));
-        assert!(html.contains("<tr><td>1</td><td>&lt;2&gt;</td></tr>"));
-        assert!(html.contains("<pre><code>let x = a &lt; b;</code></pre>"));
-        assert!(html.contains("<p>text &lt;script&gt;alert(1)&lt;/script&gt;</p>"));
-        assert!(html.contains("<title>&lt;T&gt;</title>"));
+        assert!(html.contains("<ul>\n<li>one\n<ul>\n<li>nested</li>\n</ul>\n</li>"));
+        assert!(html.contains("type=\"checkbox\" checked=\"\""));
+        assert!(html.contains("<strong>done</strong>"));
+        assert!(html.contains("<em>em</em>"));
+        assert!(html.contains("<del>old</del>"));
+        assert!(html.contains("<a href=\"https://example.com\">safe</a>"));
+        assert!(!html.contains("javascript:alert"));
+        assert!(html.contains("<img src=\"conductty-preview://localhost/f1\" alt=\"diag\" />"));
+        assert!(
+            html.contains(
+                "<thead><tr><th>A</th><th style=\"text-align: center\">B</th></tr></thead>"
+            )
+        );
+        assert!(html.contains("<td style=\"text-align: center\">&lt;2&gt;</td>"));
+        assert!(
+            html.contains("<pre><code class=\"language-rust\">let x = a &lt; b;\n</code></pre>")
+        );
         assert!(!html.contains("<script>alert"));
-    }
-
-    #[test]
-    fn unclosed_inline_markers_stay_literal() {
-        assert_eq!(inline("a `b"), "a `b");
-        assert_eq!(inline("**x** and ** y"), "<strong>x</strong> and ** y");
+        assert!(html.contains("footnote-definition"));
     }
 }

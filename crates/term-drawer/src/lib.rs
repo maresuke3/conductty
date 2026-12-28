@@ -67,6 +67,7 @@ pub struct DrawerCustomAction {
 pub enum DrawerEffect {
     OpenUrl { url: String },
     PreviewUrl { url: String },
+    PreviewFile { path: String },
     SendToPane { text: String },
     CopyToClipboard { text: String },
     FocusPane { pane_id: u64 },
@@ -183,6 +184,15 @@ pub fn sanitize_plugin_view(mut view: DrawerPluginView) -> DrawerPluginView {
                 true
             } else {
                 false
+            }
+        }
+        DrawerEffect::PreviewFile { path } => {
+            let trimmed = path.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                false
+            } else {
+                *path = trimmed.to_string();
+                true
             }
         }
         DrawerEffect::SendToPane { text } => {
@@ -638,6 +648,25 @@ mod tests {
         );
         assert_eq!(view.sections[0].items[0].actions.len(), 1);
         assert_eq!(view.sections[0].items[1].url, "");
+    }
+
+    #[test]
+    fn sanitizes_preview_file_effect() {
+        let raw = r#"{
+            "title": "Docs",
+            "effects": [
+                { "type": "preview_file", "path": "  ~/notes/guide.md  " },
+                { "type": "preview_file", "path": "bad\npath.md" },
+                { "type": "preview_file", "path": "   " }
+            ]
+        }"#;
+        let view = parse_plugin_view_json(raw).unwrap();
+        assert_eq!(
+            view.effects,
+            vec![DrawerEffect::PreviewFile {
+                path: "~/notes/guide.md".to_string()
+            }]
+        );
     }
 
     #[test]
