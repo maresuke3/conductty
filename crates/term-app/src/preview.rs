@@ -395,10 +395,18 @@ mod tests {
         assert_eq!(kind_md, PreviewFileKind::Markdown);
         assert_eq!(got_md, std::fs::canonicalize(&md).unwrap());
 
-        let file_uri = format!("file://{}", std::fs::canonicalize(&pdf).unwrap().display());
+        let canonical_pdf = std::fs::canonicalize(&pdf).unwrap();
+        let pdf_str = canonical_pdf.to_string_lossy();
+        let stripped = pdf_str.strip_prefix(r"\\?\").unwrap_or(&pdf_str);
+        let slash_path = stripped.replace('\\', "/");
+        let file_uri = if slash_path.starts_with('/') {
+            format!("file://{slash_path}")
+        } else {
+            format!("file:///{slash_path}")
+        };
         let (got_pdf, kind_pdf) = resolve_preview_path(&file_uri, None).unwrap();
         assert_eq!(kind_pdf, PreviewFileKind::Pdf);
-        assert_eq!(got_pdf, std::fs::canonicalize(&pdf).unwrap());
+        assert_eq!(got_pdf, canonical_pdf);
 
         assert!(resolve_preview_path("index.html", Some(&dir)).is_err());
         assert!(resolve_preview_path("missing.md", Some(&dir)).is_err());

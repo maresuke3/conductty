@@ -451,7 +451,7 @@ mod imp {
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod imp {
-    use super::{BrowserBounds, BrowserCallbacks};
+    use super::{BrowserBounds, BrowserCallbacks, PreviewProtocol};
     use winit::event_loop::ActiveEventLoop;
     use winit::window::{Window, WindowId};
 
