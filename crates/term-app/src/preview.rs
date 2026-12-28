@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use term_core::url::parse_file_uri;
 
@@ -334,6 +335,11 @@ pub fn build_preview_response(
     (200, mime, headers, bytes)
 }
 
+/// ファイルの更新時刻が変わっていれば自動リロードすべきか判定する
+pub fn should_auto_reload_mtime(last: Option<SystemTime>, current: Option<SystemTime>) -> bool {
+    matches!((last, current), (Some(prev), Some(now)) if now != prev)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,5 +494,15 @@ mod tests {
         assert_eq!(parse_single_byte_range("bytes=5-3", 10), None);
         assert_eq!(parse_single_byte_range("bytes=0-1, 2-3", 10), None);
         assert_eq!(parse_single_byte_range("bytes=0-1", 0), None);
+    }
+
+    #[test]
+    fn should_auto_reload_mtime_triggers_only_on_change() {
+        let t1 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10);
+        let t2 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(11);
+        assert!(should_auto_reload_mtime(Some(t1), Some(t2)));
+        assert!(!should_auto_reload_mtime(Some(t1), Some(t1)));
+        assert!(!should_auto_reload_mtime(None, Some(t1)));
+        assert!(!should_auto_reload_mtime(Some(t1), None));
     }
 }

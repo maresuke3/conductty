@@ -639,6 +639,8 @@ struct App {
     pending_browser_html: Option<String>,
     pending_browser_preview_url: Option<String>,
     drawer_preview_file: Option<std::path::PathBuf>,
+    drawer_preview_mtime: Option<std::time::SystemTime>,
+    drawer_preview_last_poll: std::time::Instant,
     /// ファイルプレビュー起動時に右 Drawer 自体が閉じていたか（true なら Esc で右 Drawer も一緒に閉じる）
     drawer_opened_for_preview: bool,
     preview_registry: preview::PreviewRegistry,
@@ -807,6 +809,7 @@ impl App {
         let closed_browser = self.browser.take().is_some();
         let opened_for_preview = std::mem::take(&mut self.drawer_opened_for_preview);
         self.drawer_preview_file = None;
+        self.drawer_preview_mtime = None;
         if closed_browser {
             self.drawer_preview_item = None;
             if opened_for_preview {
@@ -873,6 +876,10 @@ impl App {
             }
         }
         let was_drawer_closed = !self.right_drawer_open;
+        self.drawer_preview_mtime = std::fs::metadata(&canonical)
+            .and_then(|m| m.modified())
+            .ok();
+        self.drawer_preview_last_poll = std::time::Instant::now();
         self.drawer_preview_item = None;
         self.drawer_preview_file = Some(canonical);
         self.drawer_opened_for_preview = was_drawer_closed || self.drawer_opened_for_preview;
@@ -2123,6 +2130,7 @@ impl App {
     /// 本文プレビューを開く。```mermaid を含む本文は WebView で図として描画する（Raw でテキスト表示に戻せる）
     fn open_body_preview(&mut self, item: DrawerItem) {
         self.drawer_preview_file = None;
+        self.drawer_preview_mtime = None;
         self.drawer_opened_for_preview = false;
         if self.config.features.embedded_browser
             && let Some(body) = item
@@ -2697,6 +2705,7 @@ impl App {
             LinkOpenTarget::RightDrawer => {
                 self.close_floating_browser();
                 self.drawer_preview_file = None;
+                self.drawer_preview_mtime = None;
                 self.drawer_opened_for_preview = false;
                 self.right_drawer_open = true;
                 self.pending_browser_url = Some(url);
@@ -4079,10 +4088,12 @@ impl App {
                     self.right_drawer_open = false;
                     self.browser = None;
                     self.drawer_preview_file = None;
+                    self.drawer_preview_mtime = None;
                     self.drawer_opened_for_preview = false;
                 } else if !new_cfg.features.embedded_browser {
                     self.browser = None;
                     self.drawer_preview_file = None;
+                    self.drawer_preview_mtime = None;
                     self.drawer_opened_for_preview = false;
                 }
                 if !new_cfg.features.embedded_browser {
@@ -5020,6 +5031,21 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.right_drawer_open
+            && self.drawer_preview_file.is_some()
+            && self.drawer_preview_last_poll.elapsed() >= std::time::Duration::from_millis(1000)
+        {
+            self.drawer_preview_last_poll = std::time::Instant::now();
+            if let Some(path) = self.drawer_preview_file.clone() {
+                let current_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                if preview::should_auto_reload_mtime(self.drawer_preview_mtime, current_mtime) {
+                    self.drawer_preview_mtime = current_mtime;
+                    if let Err(err) = self.open_file_preview(&path.to_string_lossy(), None, false) {
+                        self.browser_error = Some(err);
+                    }
+                }
+            }
+        }
         if self.review_window.is_some()
             && self.review.state.status == review::ReviewStatus::AiWorking
             && self.review.last_poll.elapsed() >= std::time::Duration::from_millis(1200)
@@ -6454,6 +6480,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let mut cancel_action_prompt_pane: Option<usize> = None;
                 let drawer_preview_item = self.drawer_preview_item.clone();
                 let drawer_preview_file = self.drawer_preview_file.clone();
+                let drawer_opened_for_preview = self.drawer_opened_for_preview;
                 let mut reload_preview_file = false;
                 let mut open_preview_file_external: Option<std::path::PathBuf> = None;
                 let mut toggle_left_collapse = false;
@@ -7202,7 +7229,9 @@ impl ApplicationHandler<UserEvent> for App {
                                     || pending_browser_active
                                 {
                                     ui.horizontal(|ui| {
-                                        if ui.button("<- List").clicked() {
+                                        if !drawer_opened_for_preview
+                                            && ui.button("<- List").clicked()
+                                        {
                                             close_browser_requested = true;
                                         }
                                         if let Some(file_path) = &drawer_preview_file {
@@ -9644,6 +9673,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if close_drawer_requested {
                     self.right_drawer_open = false;
                     self.drawer_preview_file = None;
+                    self.drawer_preview_mtime = None;
                     self.drawer_opened_for_preview = false;
                     if self.browser.take().is_some()
                         && let Some(w) = &self.window
@@ -9672,6 +9702,7 @@ impl ApplicationHandler<UserEvent> for App {
                     if close_browser_requested {
                         self.drawer_preview_item = None;
                         self.drawer_preview_file = None;
+                        self.drawer_preview_mtime = None;
                         self.drawer_opened_for_preview = false;
                     }
                     need_redraw = true;
@@ -12480,6 +12511,8 @@ fn main() {
         pending_browser_html: None,
         pending_browser_preview_url: None,
         drawer_preview_file: None,
+        drawer_preview_mtime: None,
+        drawer_preview_last_poll: std::time::Instant::now(),
         drawer_opened_for_preview: false,
         preview_registry: preview::PreviewRegistry::new(),
         browser_error: None,
