@@ -3655,7 +3655,7 @@ dependencies = [
 
 [[package]]
 name = "term-app"
-version = "0.8.6"
+version = "0.9.0"
 dependencies = [
  "arboard",
  "egui",
@@ -3680,7 +3680,7 @@ dependencies = [
 
 [[package]]
 name = "term-core"
-version = "0.8.6"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "image",
@@ -3696,7 +3696,7 @@ dependencies = [
 
 [[package]]
 name = "term-drawer"
-version = "0.8.6"
+version = "0.9.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3706,7 +3706,7 @@ dependencies = [
 
 [[package]]
 name = "term-mux"
-version = "0.8.6"
+version = "0.9.0"
 dependencies = [
  "getrandom 0.3.4",
  "serde",
@@ -3717,7 +3717,7 @@ dependencies = [
 
 [[package]]
 name = "term-render"
-version = "0.8.6"
+version = "0.9.0"
 dependencies = [
  "bytemuck",
  "cosmic-text",
