@@ -63,6 +63,7 @@ fn print_cli_help() {
                                     Add/remove AI agent hooks in ~/.claude/settings.json or ~/.gemini/config/hooks.json
   theme [list]                      Pick a theme with live preview (plain list when piped)
   theme <name>                      Save theme to config and apply it to running conductty
+  preview <path>                    Preview a Markdown (.md) or PDF (.pdf) file in the right drawer
   update [--check] [--force]        Update conductty from the latest GitHub release
   version | --version | -V          Print version"
     );
@@ -154,6 +155,65 @@ fn run_theme_cli(args: &[String], rt: &tokio::runtime::Runtime) -> i32 {
     0
 }
 
+fn run_preview_cli(args: &[String], rt: &tokio::runtime::Runtime) -> i32 {
+    let Some(raw) = args.get(2) else {
+        eprintln!("usage: conductty preview <path>");
+        return 2;
+    };
+    let path_str = match normalize_preview_arg(raw) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return 1;
+        }
+    };
+    // プレビューは GUI 側で描画するため、mux サーバーを経由せず GUI の IPC に直接送る
+    let req = MuxRequest::PreviewFile { path: path_str };
+    match rt.block_on(send_request(&ipc_addr(), &req)) {
+        Ok(MuxResponse::Ok { .. }) => {
+            println!("opened preview");
+            0
+        }
+        Ok(MuxResponse::Error { message }) => {
+            eprintln!("error: {}", clean_display_text(&message));
+            1
+        }
+        Ok(other) => {
+            eprintln!("unexpected response: {other:?}");
+            1
+        }
+        Err(err) => {
+            if cfg!(target_os = "linux")
+                && std::env::var_os("WSL_DISTRO_NAME").is_some()
+                && let Ok(status) = Command::new("conductty.exe").args(&args[1..]).status()
+            {
+                return status.code().unwrap_or(1);
+            }
+            eprintln!("error: {err}");
+            1
+        }
+    }
+}
+
+fn normalize_preview_arg(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("preview path is empty".to_string());
+    }
+    if trimmed.starts_with("file://") {
+        return Ok(trimmed.to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    let abs = if path.is_absolute() || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        path
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("failed to resolve current directory: {e}"))?
+            .join(path)
+    };
+    Ok(abs.to_string_lossy().into_owned())
+}
+
 pub fn run_cli_subcommand(args: &[String], rt: &tokio::runtime::Runtime) -> Option<i32> {
     let sub = args.get(1)?.as_str();
     let sub2 = args.get(2).map(String::as_str);
@@ -168,6 +228,7 @@ pub fn run_cli_subcommand(args: &[String], rt: &tokio::runtime::Runtime) -> Opti
         }
         ("update", _) => Some(updater::run(&args[2..])),
         ("theme", _) => Some(run_theme_cli(args, rt)),
+        ("preview", _) => Some(run_preview_cli(args, rt)),
         ("panes", _) | ("pane", Some("list")) => {
             match send_ipc_with_wsl_fallback(args, &MuxRequest::ListPanes, rt) {
                 Ok(MuxResponse::Panes { panes }) => {
@@ -715,6 +776,19 @@ fn write_private_new(path: &std::path::Path, text: &str) -> std::io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_preview_arg_handles_relative_tilde_and_file_uri() {
+        assert_eq!(
+            normalize_preview_arg("file:///tmp/a.md").unwrap(),
+            "file:///tmp/a.md"
+        );
+        assert_eq!(normalize_preview_arg("~/doc.pdf").unwrap(), "~/doc.pdf");
+        let rel = normalize_preview_arg("README.md").unwrap();
+        assert!(PathBuf::from(&rel).is_absolute());
+        assert!(rel.ends_with("README.md"));
+        assert!(normalize_preview_arg("   ").is_err());
+    }
 
     #[test]
     fn write_private_new_replaces_stale_file_with_owner_only_mode() {

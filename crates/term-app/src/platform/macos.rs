@@ -25,3 +25,7 @@ pub fn play_notification_sound() {
 pub fn open_url(safe_url: &str) {
     let _ = Command::new("open").args(["--", safe_url]).spawn();
 }
+
+pub fn open_local_file(path: &std::path::Path) {
+    let _ = Command::new("open").arg("--").arg(path).spawn();
+}

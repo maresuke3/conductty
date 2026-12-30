@@ -454,6 +454,10 @@ pub enum MuxRequest {
     SetTheme {
         theme: String,
     },
+    /// Right Drawer でローカルファイル（Phase 1: `.md` / `.pdf`）をプレビューする
+    PreviewFile {
+        path: String,
+    },
     /// Hook / 外部スクリプトからのエージェント状態の直接報告（None で解除）。画面解析より優先される
     AgentReport {
         pane_id: PaneId,

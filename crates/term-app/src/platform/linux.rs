@@ -38,3 +38,14 @@ pub fn open_url(safe_url: &str) {
         let _ = Command::new("xdg-open").arg(safe_url).spawn();
     }
 }
+
+pub fn open_local_file(path: &std::path::Path) {
+    if std::env::var_os("WSL_DISTRO_NAME").is_some() {
+        let _ = Command::new("rundll32.exe")
+            .arg("url.dll,FileProtocolHandler")
+            .arg(path)
+            .spawn();
+    } else {
+        let _ = Command::new("xdg-open").arg(path).spawn();
+    }
+}

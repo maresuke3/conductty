@@ -65,6 +65,26 @@ pub fn open_url(url: &str) {
     let _ = safe_url;
 }
 
+/// ローカルファイルを OS の既定アプリで開く（制御文字を含むパスは拒否）
+pub fn open_local_file(path: &std::path::Path) {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() || raw.chars().any(char::is_control) || !path.exists() {
+        return;
+    }
+
+    #[cfg(target_os = "macos")]
+    macos::open_local_file(path);
+
+    #[cfg(target_os = "linux")]
+    linux::open_local_file(path);
+
+    #[cfg(target_os = "windows")]
+    windows::open_local_file(path);
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let _ = path;
+}
+
 /// CLI サブコマンドのときだけ、GUI サブシステムの exe でも親のコンソールへ出力できるようにする（Windows 以外は何もしない）
 pub fn attach_parent_console_for_cli(args: &[String]) {
     #[cfg(target_os = "windows")]

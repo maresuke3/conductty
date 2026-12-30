@@ -2100,6 +2100,71 @@ fn e2e_mux_server_hello_reports_health_and_shutdown_exits() {
 
 #[test]
 #[ignore = "launches real conductty GUI window; run via `make e2e`"]
+fn e2e_preview_file_ipc_accepts_md_pdf_and_rejects_html() {
+    let mut app = E2eHarness::spawn(false);
+    app.try_wait_ready(Duration::from_secs(30))
+        .expect("conductty did not become ready");
+
+    let md = app.temp_home.join("note.md");
+    let pdf = app.temp_home.join("report.pdf");
+    let html = app.temp_home.join("page.html");
+    std::fs::write(&md, "# Preview\n\n- [x] ok\n").unwrap();
+    std::fs::write(&pdf, b"%PDF-1.4\n%%EOF\n").unwrap();
+    std::fs::write(&html, "<h1>nope</h1>").unwrap();
+
+    match send_ipc_raw(
+        &app.rt,
+        &app.ipc_addr,
+        &app.token_path,
+        &MuxRequest::PreviewFile {
+            path: md.to_string_lossy().into_owned(),
+        },
+    ) {
+        Ok(MuxResponse::Ok { delivered_to: 1 }) => {}
+        other => panic!("unexpected markdown preview response: {other:?}"),
+    }
+
+    match send_ipc_raw(
+        &app.rt,
+        &app.ipc_addr,
+        &app.token_path,
+        &MuxRequest::PreviewFile {
+            path: pdf.to_string_lossy().into_owned(),
+        },
+    ) {
+        Ok(MuxResponse::Ok { delivered_to: 1 }) => {}
+        other => panic!("unexpected pdf preview response: {other:?}"),
+    }
+
+    match send_ipc_raw(
+        &app.rt,
+        &app.ipc_addr,
+        &app.token_path,
+        &MuxRequest::PreviewFile {
+            path: html.to_string_lossy().into_owned(),
+        },
+    ) {
+        Ok(MuxResponse::Error { message }) => {
+            assert!(
+                message.contains("unsupported"),
+                "unexpected error message: {message}"
+            );
+        }
+        other => panic!("expected error for html in phase 1, got: {other:?}"),
+    }
+
+    let status = Command::new(conductty_bin_path())
+        .args(["preview", &md.to_string_lossy()])
+        .env("HOME", &app.temp_home)
+        .env("USERPROFILE", &app.temp_home)
+        .env("CONDUCTTY_IPC_ADDR", &app.ipc_addr)
+        .status()
+        .expect("run conductty preview cli");
+    assert!(status.success(), "conductty preview failed: {status}");
+}
+
+#[test]
+#[ignore = "launches real conductty GUI window; run via `make e2e`"]
 fn e2e_launch_shell_split_tab_theme_and_teardown() {
     let mut app_local = E2eHarness::spawn(false);
     let local_results = run_e2e_suite(&mut app_local, "local");
